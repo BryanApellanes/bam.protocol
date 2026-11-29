@@ -17,6 +17,8 @@ Security is handled by `ClientSessionState`, which manages the ECDH-derived AES 
 | `BamClient` | Core client supporting HTTP, TCP, and UDP transports with pluggable request builders and response handlers. |
 | `BamClient<T>` | Generic typed client that adds `Invoke<TR>` / `InvokeAsync<TR>` for RPC-style method invocation over HTTP. |
 | `BamServiceClient` | Extends `BamClient` with `StartSession` to establish authenticated sessions with a server. |
+| `IBamClientRequestDecorator` | A hook on `BamClient`'s HTTP path: sees each request after its body is serialized, and each answer; may ask for one resend. Absent by default. |
+| `ActorAuthRequestDecorator` | Sends the server token and a request proof so a host protected by `bam.protocol.aspnetcore` accepts the call; gets and renews the token itself. |
 | `IBamServiceClient` | Interface for service clients that can start sessions. |
 | `BamClientRequestBuilder` | Abstract fluent builder for constructing `IBamClientRequest` instances (base address, path, query string, method, content). |
 | `HttpBamClientRequestBuilder` | Builds `HttpClientRequest` instances targeting the HTTP port (default 8080). |
@@ -109,3 +111,33 @@ IBamClientRequest request = client.CreateRequestBuilder(BamClientProtocols.Http)
 - **TODO in `BamClient.ReceiveResponseAsync`** -- Contains a comment referencing legacy streaming client/server implementations from `Bam.Net` for improved request type dispatch. The current implementation dispatches by concrete request type, which works but could be more extensible.
 - **`ClientKeySetDataManager.cs` is excluded from compilation** -- The `.csproj` explicitly removes this file via `<Compile Remove="ClientKeySetDataManager.cs">`, suggesting it is a planned but incomplete feature for managing persisted client key sets.
 - **UDP responses are fire-and-forget** -- `SendUdpAsync` returns a hardcoded `"UDP_SENT"` response string with no actual response reception, by design for broadcast/event scenarios but limiting for request/response patterns.
+
+## Calling a host protected by actor authentication
+
+A host that uses `bam.protocol.aspnetcore` in its default mode wants two things on every call: a
+server token as `Authorization: Bearer`, and a request proof signed with the actor's ECC key
+(`spec/actor-auth.md`). `ActorAuthRequestDecorator` supplies both. Set it on the client's
+`RequestDecorator` and call as usual:
+
+```csharp
+ActorAuthRequestDecorator actorAuth = new ActorAuthRequestDecorator(
+    eccKey,                                   // IPrivateKeyProvider: the key the host has registered for the handle
+    "ada",                                    // the actor's key-set handle
+    new Uri("https://www.example.test"),      // the host
+    new ActorAuthRequestDecoratorOptions { Audience = "https://www.example.test" });
+
+BamClient<OrderService> client = new BamClient<OrderService>(new HostBinding("www.example.test", 443) { Ssl = true })
+{
+    RequestDecorator = actorAuth,
+};
+```
+
+- It asks the host's `/actor/token` for a server token with a short client-signed token, keeps the
+  server token until a minute before it expires, and gets a new one after any `401`, resending that
+  request once.
+- When the host issues no token it throws `ActorAuthException` with the host's status. The host does
+  not say which check failed: the handle, the key, the audience or the clock.
+- `Audience` is something the host's operator tells you, usually the host's public origin.
+- It applies to the HTTP path only, and to hosts that issue server tokens. A client with no
+  decorator sends exactly what it sent before.
+- It does not register the actor. Enrollment (`/actor/register`, `/actor/confirm`) is bam.protocol#117.
