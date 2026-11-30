@@ -109,6 +109,12 @@ public class BamClient : IBamClient
     public HostBinding UdpBaseAddress { get; set; }
 
     public IClientSessionState SessionState { get; set; } = null!;
+
+    /// <summary>
+    /// Gets or sets the hook that sees each outgoing HTTP request after its body is serialized, and each
+    /// answer. Null, the default, sends requests exactly as before. It applies to the HTTP path only.
+    /// </summary>
+    public IBamClientRequestDecorator? RequestDecorator { get; set; }
     private ClientRequestSecurityProvider SecurityProvider { get; } = new ClientRequestSecurityProvider();
 
     /// <summary>
@@ -172,10 +178,32 @@ public class BamClient : IBamClient
 
     public async Task<IBamClientResponse> ReceiveHttpResponseAsync(IBamClientRequest request)
     {
-        HttpRequestMessage requestMessage = CreateHttpRequestMessage(request);
         HttpClient client = this.HttpClient ?? new HttpClient();
+        IBamClientRequestDecorator? decorator = RequestDecorator;
+        HttpRequestMessage requestMessage = await CreateDecoratedHttpRequestMessageAsync(request, decorator);
         HttpResponseMessage responseMessage = await client.SendAsync(requestMessage);
+        if (decorator is not null && await decorator.ShouldResendAsync(requestMessage, responseMessage))
+        {
+            // A sent message cannot be sent again, so the request is built and decorated afresh. Once only.
+            responseMessage.Dispose();
+            requestMessage = await CreateDecoratedHttpRequestMessageAsync(request, decorator);
+            responseMessage = await client.SendAsync(requestMessage);
+        }
+
         return new BamClientResponse(responseMessage);
+    }
+
+    private async Task<HttpRequestMessage> CreateDecoratedHttpRequestMessageAsync(IBamClientRequest request, IBamClientRequestDecorator? decorator)
+    {
+        HttpRequestMessage requestMessage = CreateHttpRequestMessage(request);
+        if (decorator is not null)
+        {
+            // The bytes read here are the bytes sent: the content is already buffered.
+            byte[] body = requestMessage.Content is null ? Array.Empty<byte>() : await requestMessage.Content.ReadAsByteArrayAsync();
+            await decorator.DecorateAsync(requestMessage, body);
+        }
+
+        return requestMessage;
     }
     
     public async Task<IBamClientResponse> ReceiveTcpResponseAsync(IBamClientRequest bamRequest)
