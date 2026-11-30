@@ -249,13 +249,19 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
             {
                 Refusal(() => new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { Capacity = 0 })),
                 Refusal(() => new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { KeySetLifetime = TimeSpan.Zero })),
+                Refusal(() => new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { MaxHandleLength = 0 })),
+                Refusal(() => new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { MaxKeyLength = 0 })),
+                Refusal(() => new ServiceCollection().AddInMemoryActorStores(new ActorAuthenticationOptions(), new BoundedMemoryKeySetStoreOptions { Capacity = 0 })),
                 Refusal(() => new BoundedMemoryKeySetStore()),
             })
             .TheTest
             .ShouldPass<List<string>>((because, refusals) =>
             {
-                because.ItsTrue("bad bounds are refused and the defaults are accepted: " + string.Join(", ", refusals), refusals.SequenceEqual(new[] { nameof(ArgumentOutOfRangeException), nameof(ArgumentOutOfRangeException), "registered" }));
-                because.ItsTrue("the defaults are 1000 and 30 minutes", BoundedMemoryKeySetStoreOptions.DefaultCapacity == 1000 && BoundedMemoryKeySetStoreOptions.DefaultKeySetLifetime == TimeSpan.FromMinutes(30));
+                because.ItsTrue("bad bounds are refused, at registration time too, and the defaults are accepted: " + string.Join(", ", refusals),
+                    refusals.SequenceEqual(new[] { nameof(ArgumentOutOfRangeException), nameof(ArgumentOutOfRangeException), nameof(ArgumentOutOfRangeException), nameof(ArgumentOutOfRangeException), nameof(ArgumentOutOfRangeException), "registered" }));
+                because.ItsTrue("the defaults are 1000, 30 minutes, 256 characters and 16 KB",
+                    BoundedMemoryKeySetStoreOptions.DefaultCapacity == 1000 && BoundedMemoryKeySetStoreOptions.DefaultKeySetLifetime == TimeSpan.FromMinutes(30)
+                    && BoundedMemoryKeySetStoreOptions.DefaultMaxHandleLength == 256 && BoundedMemoryKeySetStoreOptions.DefaultMaxKeyLength == 16 * 1024);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -292,7 +298,7 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
     public void ServeRegistrationTokenAndAProvedCallOnTheInMemoryStoresAlone()
     {
         When.A<BoundedMemoryKeySetStoreShould>("runs a host on the in-memory stores: register ECC-only, token, proved call, then a taken handle and a full store",
-            (test) => RunAsync(async (host) =>
+            (test) => RunAsync(async (host, clock) =>
             {
                 EccKeyPair pair = TestKeys.NewEcc();
                 string body = "{\"KeySetHandle\":\"ada\",\"PublicRsaKeyPem\":\"\",\"PublicEccKeyPem\":" + Quote(pair.PublicPem) + "}";
@@ -306,7 +312,10 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
                 Answer full = await host.PostAsync("/actor/register", "{\"KeySetHandle\":\"cy\",\"PublicRsaKeyPem\":\"\",\"PublicEccKeyPem\":" + Quote(TestKeys.NewEcc().PublicPem) + "}", null);
                 Answer challenge = await host.PostAsync("/actor/challenge", "{\"PersonHandle\":\"ada\"}", null);
                 Answer confirm = await host.PostAsync("/actor/confirm", "{\"PersonHandle\":\"ada\",\"SignatureBase64\":\"AAAA\"}", null);
-                return new PipelineOutcome(registered, issued, fingerprint, PublicKeyFingerprint.Of(pair.PublicPem) ?? string.Empty, proved, taken, second, full, challenge, confirm);
+                clock.Now = clock.Now.AddMinutes(15);
+                Answer expired = await host.SendAsync("/things", "{}", token, pair);
+                Answer afterExpiry = await host.PostAsync("/actor/register", "{\"KeySetHandle\":\"ada\",\"PublicRsaKeyPem\":\"\",\"PublicEccKeyPem\":" + Quote(pair.PublicPem) + "}", null);
+                return new PipelineOutcome(registered, issued, fingerprint, PublicKeyFingerprint.Of(pair.PublicPem) ?? string.Empty, proved, taken, second, full, challenge, confirm, expired, afterExpiry);
             }))
             .TheTest
             .ShouldPass<PipelineOutcome>((because, outcome) =>
@@ -319,6 +328,9 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
                 because.ItsTrue("the second handle fills the store of two: " + outcome.Second, outcome.Second.Status == 200);
                 because.ItsTrue("a full store is 429 with the capacity message: " + outcome.Full,
                     outcome.Full.Status == 429 && outcome.Full.ContentType.StartsWith(JsonType, StringComparison.Ordinal) && outcome.Full.Body.Contains(ActorEnrollmentEndpoints.CapacityMessage, StringComparison.Ordinal));
+                because.ItsTrue("and Retry-After is the time until the earliest key set expires: " + outcome.Full.RetryAfter, outcome.Full.RetryAfter == "900");
+                because.ItsTrue("once the key set's lifetime passes, its token is refused: " + outcome.Expired, outcome.Expired.Status == 401);
+                because.ItsTrue("and the handle and key register again: " + outcome.AfterExpiry, outcome.AfterExpiry.Status == 200);
                 because.ItsTrue("with no confirmation registered by the host, /actor/challenge still answers: " + outcome.Challenge, outcome.Challenge.Status == 200);
                 because.ItsTrue("and /actor/confirm is the generic 401: " + outcome.Confirm, outcome.Confirm.Status == 401 && outcome.Confirm.Body.Contains("Confirmation was not accepted.", StringComparison.Ordinal));
             })
@@ -384,9 +396,163 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseAnOversizedHandleOrKeyBeforeStoringIt()
+    {
+        When.A<BoundedMemoryKeySetStoreShould>("registers a long handle, and a valid key padded before and after, against small limits",
+            (test) =>
+            {
+                BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { MaxHandleLength = 8, MaxKeyLength = 1024 }, new FixedClock(Start));
+                EccKeyPair pair = TestKeys.NewEcc();
+                List<string> refusals = new List<string>
+                {
+                    Refusal(() => store.Register(Ecc("ninechars", TestKeys.NewEcc()))),
+                    Refusal(() => store.Register(EccPem("padded", pair.PublicPem + new string('\n', 2000)))),
+                    Refusal(() => store.Register(EccPem("lead", new string('x', 2000) + pair.PublicPem))),
+                    Refusal(() => store.Register(new PublicKeySetData { KeySetHandle = "rsa", PublicRsaKey = new string('x', 1025), PublicEccKey = pair.PublicPem })),
+                };
+                int countAfterRefusals = store.Count;
+                string atLimit = Refusal(() => store.Register(Ecc("eightchr", pair)));
+                return new OversizeOutcome(refusals, countAfterRefusals, atLimit, store.ResolveByHandle("eightchr")?.PublicEccKey.Length ?? 0, pair.PublicPem.Length);
+            })
+            .TheTest
+            .ShouldPass<OversizeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a long handle, a padded key either side and a long RSA slot are each refused as invalid: " + string.Join(", ", outcome.Refusals),
+                    outcome.Refusals.All(refusal => refusal == nameof(InvalidPublicKeySetException)));
+                because.ItsTrue("nothing over a limit is stored", outcome.CountAfterRefusals == 0);
+                because.ItsTrue("a handle at the limit with an ordinary key registers, stored at its own length: " + outcome.AtLimit, outcome.AtLimit == "registered" && outcome.StoredKeyLength == outcome.OrdinaryKeyLength);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AnswerAFullStoreTheSameWhateverTheHandleOrKey()
+    {
+        When.A<BoundedMemoryKeySetStoreShould>("fills a store of one, then registers a taken handle, a claimed key and a free handle",
+            (test) =>
+            {
+                FixedClock clock = new FixedClock(Start);
+                BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { Capacity = 1, KeySetLifetime = TimeSpan.FromMinutes(15) }, clock);
+                EccKeyPair pair = TestKeys.NewEcc();
+                store.Register(Ecc("ada", pair));
+                clock.Now = Start.AddMinutes(5);
+                List<string> refusals = new List<string>
+                {
+                    Refusal(() => store.Register(Ecc("ada", TestKeys.NewEcc()))),
+                    Refusal(() => store.Register(Ecc("bob", pair))),
+                    Refusal(() => store.Register(Ecc("cy", TestKeys.NewEcc()))),
+                };
+                TimeSpan? retryAfter = null;
+                try
+                {
+                    store.Register(Ecc("di", TestKeys.NewEcc()));
+                }
+                catch (KeySetCapacityExceededException exception)
+                {
+                    retryAfter = exception.RetryAfter;
+                }
+                return new FullStoreOutcome(refusals, retryAfter);
+            })
+            .TheTest
+            .ShouldPass<FullStoreOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a full store refuses a taken handle, a claimed key and a free handle alike, for capacity: " + string.Join(", ", outcome.Refusals),
+                    outcome.Refusals.All(refusal => refusal == nameof(KeySetCapacityExceededException)));
+                because.ItsTrue("the refusal says when the earliest key set expires: " + outcome.RetryAfter, outcome.RetryAfter == TimeSpan.FromMinutes(10));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void TreatAReEncodedKeyAsTheSameKey()
+    {
+        When.A<BoundedMemoryKeySetStoreShould>("registers a key, then the same key with its line endings flipped under another handle",
+            (test) =>
+            {
+                BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions(), new FixedClock(Start));
+                EccKeyPair pair = TestKeys.NewEcc();
+                // Flip the line endings, whichever the platform wrote.
+                string crlf = pair.PublicPem.Contains("\r\n", StringComparison.Ordinal)
+                    ? pair.PublicPem.Replace("\r\n", "\n", StringComparison.Ordinal)
+                    : pair.PublicPem.Replace("\n", "\r\n", StringComparison.Ordinal);
+                store.Register(Ecc("ada", pair));
+                string again = Refusal(() => store.Register(EccPem("bob", crlf)));
+                string? resolved = store.ResolveByKeyMaterial(crlf)?.KeySetHandle;
+                List<string> claims = store.FindKeyMaterialClaims(EccPem("bob", crlf)).Select(claim => claim.KeySetHandle).ToList();
+                return new ReEncodedOutcome(crlf != pair.PublicPem, again, resolved, claims);
+            })
+            .TheTest
+            .ShouldPass<ReEncodedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the re-encoding differs as text", outcome.Differs);
+                because.ItsTrue("it conflicts with the stored key: " + outcome.Again, outcome.Again == nameof(PublicKeySetKeyMaterialConflictException));
+                because.ItsTrue("and resolves, and is claimed, as the stored handle", outcome.Resolved == "ada" && outcome.Claims.SequenceEqual(new[] { "ada" }));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NumberKeySetsItselfAndOrderClaimsByCreationThenId()
+    {
+        When.A<BoundedMemoryKeySetStoreShould>("registers two key sets at one instant, one with a caller-supplied id, then finds both as claims",
+            (test) =>
+            {
+                BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions(), new FixedClock(Start));
+                EccKeyPair first = TestKeys.NewEcc();
+                EccKeyPair second = TestKeys.NewEcc();
+                PublicKeySetData withId = Ecc("ada", first);
+                withId.Id = 999;
+                ulong firstId = store.Register(withId).Id;
+                ulong secondId = store.Register(Ecc("bob", second)).Id;
+                // The candidate lists the later key first, so the order comes from the sort, not the lookup.
+                List<string> claims = store.FindKeyMaterialClaims(new PublicKeySetData { KeySetHandle = "cy", PublicRsaKey = second.PublicPem, PublicEccKey = first.PublicPem })
+                    .Select(claim => claim.KeySetHandle).ToList();
+                return new NumberingOutcome(firstId, secondId, store.ResolveByHandle("ada")?.Id ?? 0, claims);
+            })
+            .TheTest
+            .ShouldPass<NumberingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the store numbers key sets itself, ignoring the caller's id", outcome.FirstId == 1 && outcome.SecondId == 2 && outcome.StoredFirstId == 1);
+                because.ItsTrue("claims made at one instant come back in id order: " + string.Join(", ", outcome.Claims), outcome.Claims.SequenceEqual(new[] { "ada", "bob" }));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepAKeySetWhoseLifetimeTheClockCannotAdd()
+    {
+        When.A<BoundedMemoryKeySetStoreShould>("registers with a lifetime of TimeSpan.MaxValue and moves the clock a century on",
+            (test) =>
+            {
+                FixedClock clock = new FixedClock(Start);
+                BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(new BoundedMemoryKeySetStoreOptions { KeySetLifetime = TimeSpan.MaxValue }, clock);
+                string registered = Refusal(() => store.Register(Ecc("ada", TestKeys.NewEcc())));
+                clock.Now = Start.AddYears(100);
+                return new LongLifetimeOutcome(registered, store.ResolveByHandle("ada") != null);
+            })
+            .TheTest
+            .ShouldPass<LongLifetimeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the registration succeeds rather than overflowing: " + outcome.Registered, outcome.Registered == "registered");
+                because.ItsTrue("and the key set still resolves", outcome.StillResolves);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static PublicKeySetData Ecc(string handle, EccKeyPair pair)
     {
-        return new PublicKeySetData { KeySetHandle = handle, PublicRsaKey = string.Empty, PublicEccKey = pair.PublicPem };
+        return EccPem(handle, pair.PublicPem);
+    }
+
+    private static PublicKeySetData EccPem(string handle, string publicPem)
+    {
+        return new PublicKeySetData { KeySetHandle = handle, PublicRsaKey = string.Empty, PublicEccKey = publicPem };
     }
 
     private static string Refusal(Action action)
@@ -413,18 +579,20 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
         return token.Encode(pair.PrivateKey.Value);
     }
 
-    private static T RunAsync<T>(Func<PipelineHost, Task<T>> calls)
+    private static T RunAsync<T>(Func<PipelineHost, FixedClock, Task<T>> calls)
     {
         return RunCoreAsync(calls).GetAwaiter().GetResult();
     }
 
-    private static async Task<T> RunCoreAsync<T>(Func<PipelineHost, Task<T>> calls)
+    private static async Task<T> RunCoreAsync<T>(Func<PipelineHost, FixedClock, Task<T>> calls)
     {
+        // The store's clock only: the token and proof checks keep the real clock, so proofs signed now stay fresh.
+        FixedClock clock = new FixedClock(DateTimeOffset.UtcNow);
         ActorAuthenticationOptions options = new ActorAuthenticationOptions { Enabled = true, OpenEnrollment = true, ClientTokenAudience = Audience };
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
-        builder.Services.AddInMemoryActorStores(options, new BoundedMemoryKeySetStoreOptions { Capacity = 2, KeySetLifetime = TimeSpan.FromMinutes(15) });
+        builder.Services.AddInMemoryActorStores(options, new BoundedMemoryKeySetStoreOptions { Capacity = 2, KeySetLifetime = TimeSpan.FromMinutes(15) }, clock);
         builder.Services.AddActorAuthentication(options);
         WebApplication app = builder.Build();
         app.UseRouting();
@@ -438,7 +606,7 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
         try
         {
             using HttpClient client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
-            return await calls(new PipelineHost(client));
+            return await calls(new PipelineHost(client), clock);
         }
         finally
         {
@@ -447,7 +615,7 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
         }
     }
 
-    private sealed record Answer(int Status, string ContentType, string Body);
+    private sealed record Answer(int Status, string ContentType, string Body, string? RetryAfter);
 
     private sealed record RegisterOutcome(PublicKeySetData? ByHandle, PublicKeySetData? ByKey, PublicKeySetData? OtherCase, string? Fingerprint, string Pem, int Count);
 
@@ -467,7 +635,17 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
 
     private sealed record NamedKeyOutcome(bool Accepted, byte[]? Stored, bool MissingIsNull, string BlankName);
 
-    private sealed record PipelineOutcome(Answer Registered, Answer Issued, string TokenFingerprint, string KeyFingerprint, Answer Proved, Answer Taken, Answer Second, Answer Full, Answer Challenge, Answer Confirm);
+    private sealed record PipelineOutcome(Answer Registered, Answer Issued, string TokenFingerprint, string KeyFingerprint, Answer Proved, Answer Taken, Answer Second, Answer Full, Answer Challenge, Answer Confirm, Answer Expired, Answer AfterExpiry);
+
+    private sealed record OversizeOutcome(List<string> Refusals, int CountAfterRefusals, string AtLimit, int StoredKeyLength, int OrdinaryKeyLength);
+
+    private sealed record FullStoreOutcome(List<string> Refusals, TimeSpan? RetryAfter);
+
+    private sealed record ReEncodedOutcome(bool Differs, string Again, string? Resolved, List<string> Claims);
+
+    private sealed record NumberingOutcome(ulong FirstId, ulong SecondId, ulong StoredFirstId, List<string> Claims);
+
+    private sealed record LongLifetimeOutcome(string Registered, bool StillResolves);
 
     private sealed class PipelineHost
     {
@@ -502,7 +680,8 @@ public class BoundedMemoryKeySetStoreShould : UnitTestMenuContainer
         private async Task<Answer> ReadAsync(HttpRequestMessage request)
         {
             using HttpResponseMessage response = await _client.SendAsync(request);
-            return new Answer((int)response.StatusCode, response.Content.Headers.ContentType?.ToString() ?? string.Empty, await response.Content.ReadAsStringAsync());
+            string? retryAfter = response.Headers.TryGetValues("Retry-After", out IEnumerable<string>? values) ? values.FirstOrDefault() : null;
+            return new Answer((int)response.StatusCode, response.Content.Headers.ContentType?.ToString() ?? string.Empty, await response.Content.ReadAsStringAsync(), retryAfter);
         }
     }
 }

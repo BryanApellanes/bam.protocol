@@ -29,19 +29,23 @@ public static class InMemoryActorStoreRegistration
     /// <param name="services">The host's service collection.</param>
     /// <param name="actorOptions">The actor-auth options, for the server key name.</param>
     /// <param name="storeOptions">The key-set store's bounds; defaults when null.</param>
-    /// <param name="timeProvider">The clock for key-set lifetimes; <see cref="TimeProvider.System"/> when null.</param>
+    /// <param name="timeProvider">The clock for key-set lifetimes; when null, a <see cref="TimeProvider"/> the host
+    /// registered in <paramref name="services"/>, else <see cref="TimeProvider.System"/>.</param>
     /// <returns>The service collection, for chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="storeOptions"/> is out of range (checked now, not
+    /// when the store is first resolved).</exception>
     public static IServiceCollection AddInMemoryActorStores(this IServiceCollection services, ActorAuthenticationOptions actorOptions, BoundedMemoryKeySetStoreOptions? storeOptions = null, TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(actorOptions);
-        BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(storeOptions, timeProvider);
+        // Validate the bounds now, so a bad configuration fails at start-up rather than on the first request.
+        _ = new BoundedMemoryKeySetStore(storeOptions, TimeProvider.System);
         MemoryNamedKeyStorage keys = CreateKeyStorage(actorOptions);
-        services.AddSingleton(store);
-        services.AddSingleton<IPublicKeySetResolver>(store);
-        services.AddSingleton<IPublicKeySetRegistrar>(store);
+        services.AddSingleton(provider => new BoundedMemoryKeySetStore(storeOptions, timeProvider ?? provider.GetService<TimeProvider>()));
+        services.AddSingleton<IPublicKeySetResolver>(provider => provider.GetRequiredService<BoundedMemoryKeySetStore>());
+        services.AddSingleton<IPublicKeySetRegistrar>(provider => provider.GetRequiredService<BoundedMemoryKeySetStore>());
         services.AddSingleton<INamedKeyStorage>(keys);
-        services.TryAddSingleton<IAccountConfirmation>(new RefusingAccountConfirmation(timeProvider));
+        services.TryAddSingleton<IAccountConfirmation>(provider => new RefusingAccountConfirmation(timeProvider ?? provider.GetService<TimeProvider>()));
         return services;
     }
 
@@ -51,12 +55,17 @@ public static class InMemoryActorStoreRegistration
     /// <param name="registry">The host registry.</param>
     /// <param name="actorOptions">The actor-auth options, for the server key name.</param>
     /// <param name="storeOptions">The key-set store's bounds; defaults when null.</param>
-    /// <param name="timeProvider">The clock for key-set lifetimes; <see cref="TimeProvider.System"/> when null.</param>
+    /// <param name="timeProvider">The clock for key-set lifetimes; when null, a <see cref="TimeProvider"/> already
+    /// registered in <paramref name="registry"/>, else <see cref="TimeProvider.System"/>.</param>
     /// <returns>The registry, for chaining.</returns>
     public static ServiceRegistry AddInMemoryActorStores(this ServiceRegistry registry, ActorAuthenticationOptions actorOptions, BoundedMemoryKeySetStoreOptions? storeOptions = null, TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(actorOptions);
+        if (timeProvider == null && registry.Contains<TimeProvider>())
+        {
+            timeProvider = registry.Get<TimeProvider>();
+        }
         BoundedMemoryKeySetStore store = new BoundedMemoryKeySetStore(storeOptions, timeProvider);
         MemoryNamedKeyStorage keys = CreateKeyStorage(actorOptions);
         registry.For<BoundedMemoryKeySetStore>().UseSingleton(store);

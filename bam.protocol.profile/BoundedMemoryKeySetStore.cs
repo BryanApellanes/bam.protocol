@@ -10,7 +10,9 @@ namespace Bam.Protocol.Profile;
 /// <para>
 /// It is single-process and keeps nothing across a restart. Every key set expires a fixed
 /// <see cref="BoundedMemoryKeySetStoreOptions.KeySetLifetime"/> after it is registered, and the store holds at most
-/// <see cref="BoundedMemoryKeySetStoreOptions.Capacity"/> live key sets, so memory stays bounded whatever callers do.
+/// <see cref="BoundedMemoryKeySetStoreOptions.Capacity"/> live key sets. A handle or key longer than
+/// <see cref="BoundedMemoryKeySetStoreOptions.MaxHandleLength"/> or <see cref="BoundedMemoryKeySetStoreOptions.MaxKeyLength"/>
+/// is refused before it is parsed. So memory stays bounded whatever callers do.
 /// </para>
 /// <para>
 /// Registration validates key material exactly as <see cref="PublicKeySetRegistrar"/> does (at least one key,
@@ -26,21 +28,26 @@ namespace Bam.Protocol.Profile;
 /// </para>
 /// <para>
 /// Safe from several threads: one lock covers every read and write. Key sets are copied in and out, so a caller
-/// can't change a stored key set through an object it holds.
+/// can't change a stored key set through an object it holds. No stored key is parsed while the lock is held: the store
+/// indexes each key set's canonical key identities when it registers, and answers uniqueness and key-material lookups
+/// from that index. The persistent store recomputes identity from each stored row because a row on disk can drift;
+/// this store owns its copies, so the identities it computed at registration stay true.
 /// </para>
 /// </summary>
 public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKeySetRegistrar
 {
     private readonly object _lock = new object();
     private readonly Dictionary<string, StoredKeySet> _byHandle = new Dictionary<string, StoredKeySet>(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _handleByIdentity = new Dictionary<string, string>(StringComparer.Ordinal);
     private readonly TimeProvider _time;
+    private ulong _nextId;
 
     /// <summary>
     /// Creates a store with the given bounds.
     /// </summary>
     /// <param name="options">The capacity and key-set lifetime; defaults when null.</param>
     /// <param name="timeProvider">The clock that measures lifetimes; <see cref="TimeProvider.System"/> when null.</param>
-    /// <exception cref="ArgumentOutOfRangeException">The capacity is below 1, or the lifetime is not positive.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The capacity or either length limit is below 1, or the lifetime is not positive.</exception>
     public BoundedMemoryKeySetStore(BoundedMemoryKeySetStoreOptions? options = null, TimeProvider? timeProvider = null)
     {
         Options = options ?? new BoundedMemoryKeySetStoreOptions();
@@ -51,6 +58,14 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         if (Options.KeySetLifetime <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(options), Options.KeySetLifetime, "KeySetLifetime must be positive.");
+        }
+        if (Options.MaxHandleLength < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), Options.MaxHandleLength, "MaxHandleLength must be at least 1.");
+        }
+        if (Options.MaxKeyLength < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), Options.MaxKeyLength, "MaxKeyLength must be at least 1.");
         }
         _time = timeProvider ?? TimeProvider.System;
     }
@@ -72,7 +87,12 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// A full store refuses every registration with <see cref="KeySetCapacityExceededException"/> before it looks at the
+    /// handle or the key, so a full store doesn't tell a taken handle from a free one.
+    /// </remarks>
     /// <exception cref="KeySetCapacityExceededException">The store already holds <see cref="BoundedMemoryKeySetStoreOptions.Capacity"/> live key sets.</exception>
+    /// <exception cref="InvalidPublicKeySetException">The handle or a key is longer than the options allow, or the key material is refused.</exception>
     public PublicKeySetData Register(PublicKeySetData publicKeySetData)
     {
         ArgumentNullException.ThrowIfNull(publicKeySetData);
@@ -80,6 +100,17 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         if (string.IsNullOrWhiteSpace(handle))
         {
             throw new ArgumentException("A key set handle is required.", nameof(publicKeySetData));
+        }
+        // Lengths first, so oversized text is neither parsed nor stored.
+        if (handle.Length > Options.MaxHandleLength)
+        {
+            throw new InvalidPublicKeySetException(TruncatedHandle(handle),
+                $"A key set handle may be at most {Options.MaxHandleLength} characters.", null);
+        }
+        if ((publicKeySetData.PublicRsaKey?.Length ?? 0) > Options.MaxKeyLength || (publicKeySetData.PublicEccKey?.Length ?? 0) > Options.MaxKeyLength)
+        {
+            throw new InvalidPublicKeySetException(handle,
+                $"Each public key may be at most {Options.MaxKeyLength} characters.", null);
         }
         if (string.IsNullOrEmpty(publicKeySetData.PublicRsaKey) && string.IsNullOrEmpty(publicKeySetData.PublicEccKey))
         {
@@ -113,27 +144,32 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         {
             DateTimeOffset now = _time.GetUtcNow();
             SweepExpired(now);
+            if (_byHandle.Count >= Options.Capacity)
+            {
+                // Not logged: a flood would write one line per refusal. The host sees the 429s.
+                throw new KeySetCapacityExceededException(handle, Options.Capacity, EarliestExpiry() - now);
+            }
+
             if (_byHandle.ContainsKey(handle))
             {
                 throw new PublicKeySetConflictException(handle);
             }
 
-            foreach (StoredKeySet stored in _byHandle.Values)
+            foreach (string identity in identities)
             {
-                if (KeyMaterialIdentity.SharesMaterial(stored.KeySet, identities))
+                if (_handleByIdentity.TryGetValue(identity, out string? owner))
                 {
-                    throw new PublicKeySetKeyMaterialConflictException(handle, stored.KeySet.KeySetHandle);
+                    throw new PublicKeySetKeyMaterialConflictException(handle, owner);
                 }
             }
 
-            if (_byHandle.Count >= Options.Capacity)
-            {
-                // Not logged: a flood would write one line per refusal. The host sees the 429s.
-                throw new KeySetCapacityExceededException(handle, Options.Capacity);
-            }
-
             candidate.Created = now.UtcDateTime;
-            _byHandle[handle] = new StoredKeySet(candidate, now + Options.KeySetLifetime);
+            candidate.Id = ++_nextId;
+            _byHandle[handle] = new StoredKeySet(candidate, ExpiryFrom(now), identities);
+            foreach (string identity in identities)
+            {
+                _handleByIdentity[identity] = handle;
+            }
             return Copy(candidate);
         }
     }
@@ -184,11 +220,11 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         lock (_lock)
         {
             SweepExpired(_time.GetUtcNow());
-            foreach (StoredKeySet stored in _byHandle.Values)
+            foreach (string identity in identities)
             {
-                if (KeyMaterialIdentity.SharesMaterial(stored.KeySet, identities))
+                if (_handleByIdentity.TryGetValue(identity, out string? owner))
                 {
-                    return Copy(stored.KeySet);
+                    return Copy(_byHandle[owner].KeySet);
                 }
             }
             return null;
@@ -204,16 +240,18 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         lock (_lock)
         {
             SweepExpired(_time.GetUtcNow());
-            foreach (StoredKeySet stored in _byHandle.Values)
+            HashSet<string> owners = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string identity in identities)
             {
-                if (!string.Equals(stored.KeySet.KeySetHandle, candidate.KeySetHandle, StringComparison.Ordinal)
-                    && KeyMaterialIdentity.SharesMaterial(stored.KeySet, identities))
+                if (_handleByIdentity.TryGetValue(identity, out string? owner)
+                    && !string.Equals(owner, candidate.KeySetHandle, StringComparison.Ordinal)
+                    && owners.Add(owner))
                 {
-                    claims.Add(Copy(stored.KeySet));
+                    claims.Add(Copy(_byHandle[owner].KeySet));
                 }
             }
         }
-        return claims.OrderBy(claim => claim.Created).ThenBy(claim => claim.Uuid, StringComparer.Ordinal).ToList();
+        return claims.OrderBy(claim => claim.Created).ThenBy(claim => claim.Id).ToList();
     }
 
     /// <summary>
@@ -231,7 +269,7 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         lock (_lock)
         {
             SweepExpired(_time.GetUtcNow());
-            return _byHandle.Remove(keySetHandle);
+            return RemoveEntry(keySetHandle);
         }
     }
 
@@ -252,8 +290,47 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         }
         foreach (string handle in expired)
         {
-            _byHandle.Remove(handle);
+            RemoveEntry(handle);
         }
+    }
+
+    /// <summary>Removes a key set and its identities from the index. Call only while holding the lock.</summary>
+    private bool RemoveEntry(string handle)
+    {
+        if (!_byHandle.Remove(handle, out StoredKeySet? stored))
+        {
+            return false;
+        }
+        foreach (string identity in stored.Identities)
+        {
+            _handleByIdentity.Remove(identity);
+        }
+        return true;
+    }
+
+    /// <summary>The earliest expiry among live key sets. Call only while holding the lock, with the store non-empty.</summary>
+    private DateTimeOffset EarliestExpiry()
+    {
+        DateTimeOffset earliest = DateTimeOffset.MaxValue;
+        foreach (StoredKeySet stored in _byHandle.Values)
+        {
+            if (stored.ExpiresUtc < earliest)
+            {
+                earliest = stored.ExpiresUtc;
+            }
+        }
+        return earliest;
+    }
+
+    /// <summary>When a key set registered at <paramref name="now"/> expires; a lifetime the clock can't add never expires.</summary>
+    private DateTimeOffset ExpiryFrom(DateTimeOffset now)
+    {
+        return Options.KeySetLifetime >= DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + Options.KeySetLifetime;
+    }
+
+    private static string TruncatedHandle(string handle)
+    {
+        return handle.Length <= 64 ? handle : handle.Substring(0, 64) + "...";
     }
 
     private static PublicKeySetData Copy(PublicKeySetData source)
@@ -276,5 +353,5 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
         };
     }
 
-    private sealed record StoredKeySet(PublicKeySetData KeySet, DateTimeOffset ExpiresUtc);
+    private sealed record StoredKeySet(PublicKeySetData KeySet, DateTimeOffset ExpiresUtc, IReadOnlyList<string> Identities);
 }
