@@ -148,6 +148,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     (HttpStatusCode.PermanentRedirect, new Uri("https://www.host.test/actor/token")),
                     (HttpStatusCode.Found, new Uri("/elsewhere", UriKind.Relative)),
                     (HttpStatusCode.MultipleChoices, null),
+                    (HttpStatusCode.TemporaryRedirect, new Uri("https://ada:hunter2@evil.test:8443/collect")),
                 };
                 List<RedirectAnswer> seen = new List<RedirectAnswer>();
                 int calls = 0;
@@ -174,7 +175,11 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<RedirectOutcome>((because, outcome) =>
             {
-                because.ItsTrue("each redirect is refused with its status", outcome.Answers.Select(answer => answer.Status).SequenceEqual(new[] { 307, 308, 302, 300 }));
+                because.ItsTrue("each redirect is refused with its status", outcome.Answers.Select(answer => answer.Status).SequenceEqual(new[] { 307, 308, 302, 300, 307 }));
+                because.ItsTrue($"userinfo in the location never reaches the message ({outcome.Answers[4].Message})",
+                    outcome.Answers[4].Message.Contains("'https://evil.test:8443'", StringComparison.Ordinal)
+                    && !outcome.Answers[4].Message.Contains("hunter2", StringComparison.Ordinal)
+                    && !outcome.Answers[4].Message.Contains("ada", StringComparison.Ordinal));
                 because.ItsTrue("each refusal says it was a redirect", outcome.Answers.All(answer => answer.Message.Contains("answered with a redirect", StringComparison.Ordinal)));
                 because.ItsTrue($"the refusal names the target's origin only ({outcome.Answers[0].Message})",
                     outcome.Answers[0].Message.Contains("'https://evil.test'", StringComparison.Ordinal) && !outcome.Answers[0].Message.Contains("collect", StringComparison.Ordinal));

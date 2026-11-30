@@ -253,7 +253,8 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
 
     private static string Origin(Uri uri)
     {
-        return uri.IsAbsoluteUri ? uri.GetLeftPart(UriPartial.Authority) : uri.ToString();
+        // Scheme, host and port only: GetLeftPart(Authority) would keep any user:password@ a Location header carried.
+        return uri.IsAbsoluteUri ? uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) : uri.ToString();
     }
 
     private sealed record ServerToken(string Value, DateTimeOffset ExpiresUtc);
