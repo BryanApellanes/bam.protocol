@@ -45,14 +45,24 @@
       "canonical": "http://localhost:443"
     },
     {
-      "name": "an internationalised host",
-      "input": "https://b\u00fccher.example",
+      "name": "an internationalised host, written in its xn-- form",
+      "input": "https://XN--BCHER-KVA.example",
       "canonical": "https://xn--bcher-kva.example"
     },
     {
       "name": "an IPv4 address",
       "input": "http://127.0.0.1:8080",
       "canonical": "http://127.0.0.1:8080"
+    },
+    {
+      "name": "an IPv6 address, in brackets",
+      "input": "http://[::1]:8080",
+      "canonical": "http://[::1]:8080"
+    },
+    {
+      "name": "an IPv6 address on the default port",
+      "input": "https://[::1]:443/",
+      "canonical": "https://[::1]"
     }
   ],
   "refusedAudiences": [
@@ -103,6 +113,26 @@
     {
       "name": "a trailing dot on the host",
       "input": "https://www.bamapps.net."
+    },
+    {
+      "name": "an internationalised host in Unicode",
+      "input": "https://b\u00fccher.example"
+    },
+    {
+      "name": "a deviation character, where IDNA 2003 and 2008 differ",
+      "input": "https://stra\u00dfe.example"
+    },
+    {
+      "name": "empty user information",
+      "input": "https://@www.bamapps.net"
+    },
+    {
+      "name": "a port with a leading zero",
+      "input": "https://www.bamapps.net:0443"
+    },
+    {
+      "name": "a colon with no port",
+      "input": "https://www.bamapps.net:"
     }
   ],
   "cases": [

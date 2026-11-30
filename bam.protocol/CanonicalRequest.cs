@@ -57,7 +57,7 @@ public static class CanonicalRequest
     public const string AcceptedVersionsHeader = "Bam-Proof-Versions";
 
     /// <summary>The proof versions this library can sign and verify.</summary>
-    public static IReadOnlyList<int> KnownVersions { get; } = new[] { 1, 2 };
+    public static IReadOnlyList<int> KnownVersions { get; } = Array.AsReadOnly(new[] { 1, 2 });
 
     /// <summary>The request header carrying the proof's timestamp, in Unix seconds.</summary>
     public const string TimestampHeader = "X-Bam-Timestamp";
@@ -160,9 +160,10 @@ public static class CanonicalRequest
 
     /// <summary>
     /// Puts an origin in the canonical form a version 2 proof signs: <c>scheme://host[:port]</c>, with the scheme and
-    /// host lower-case (an internationalised host in its ASCII form), the port only when it is not the scheme's
-    /// default, and no path, query, fragment or user information. <c>https://WWW.BamApps.net:443/</c> becomes
-    /// <c>https://www.bamapps.net</c>.
+    /// host lower-case, the port only when it is not the scheme's default, and no path, query, fragment or user
+    /// information. <c>https://WWW.BamApps.net:443/</c> becomes <c>https://www.bamapps.net</c>. The text must be ASCII:
+    /// an internationalised host is written in its <c>xn--</c> form, so every client signs the same bytes whatever IDNA
+    /// variant its platform uses. An IPv6 address is written in brackets; a port, when given, without leading zeros.
     /// </summary>
     /// <param name="origin">An absolute <c>http</c> or <c>https</c> URI whose path is empty or <c>/</c>.</param>
     /// <returns>The canonical origin.</returns>
@@ -171,7 +172,7 @@ public static class CanonicalRequest
     {
         if (!TryCanonicalOrigin(origin, out string? canonical))
         {
-            throw new ArgumentException("The audience must be an origin: http or https, a host, an optional port, and no path, query, fragment or user information (for example https://www.bamapps.net).", nameof(origin));
+            throw new ArgumentException("The audience must be an origin in ASCII: http or https, a host (an internationalised one in its xn-- form), an optional port, and no path, query, fragment or user information (for example https://www.bamapps.net).", nameof(origin));
         }
 
         return canonical!;
@@ -189,9 +190,12 @@ public static class CanonicalRequest
             return false;
         }
 
+        // ASCII only: an internationalised host is written in its xn-- form, so no client has to agree with this one on
+        // an IDNA variant (IDNA 2003 and 2008 differ on characters such as ß). No '@' anywhere: an origin has no user
+        // information, and "https://@host" parses with an empty UserInfo.
         foreach (char c in origin)
         {
-            if (char.IsWhiteSpace(c) || char.IsControl(c))
+            if (c <= ' ' || c > '~' || c == '@')
             {
                 return false;
             }
@@ -212,6 +216,19 @@ public static class CanonicalRequest
             return false;
         }
 
+        // A port, when given, is written plainly: digits with no leading zero. ":" with nothing after it, or ":0443",
+        // would parse as a port the client never wrote.
+        string authority = delimiter >= 0 ? afterScheme.Substring(0, delimiter) : afterScheme;
+        int portStart = authority.LastIndexOf(':');
+        if (portStart > authority.LastIndexOf(']'))
+        {
+            string port = authority.Substring(portStart + 1);
+            if (port.Length == 0 || port[0] == '0' || !port.All(char.IsAsciiDigit))
+            {
+                return false;
+            }
+        }
+
         if (!Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri))
         {
             return false;
@@ -224,7 +241,7 @@ public static class CanonicalRequest
             return false;
         }
 
-        string host = uri.HostNameType == UriHostNameType.IPv6 ? uri.Host.ToLowerInvariant() : uri.IdnHost.ToLowerInvariant();
+        string host = uri.Host.ToLowerInvariant();
         canonical = uri.IsDefaultPort
             ? uri.Scheme + "://" + host
             : uri.Scheme + "://" + host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);

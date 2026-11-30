@@ -462,7 +462,7 @@ public class WireVectorsShould : UnitTestMenuContainer
                 return new VectorOutcome(count, string.Join("; ", failures));
             })
             .TheTest
-            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 29))
+            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 35))
             .SoBeHappy()
             .UnlessItFailed();
     }

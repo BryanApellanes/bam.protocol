@@ -482,8 +482,10 @@ AUDIENCES = [
     ('the default http port', 'http://localhost:80/'),
     ('a port that is not the default', 'https://localhost:8443'),
     ('http on the https port keeps it', 'http://localhost:443'),
-    ('an internationalised host', 'https://b\u00fccher.example'),
+    ('an internationalised host, written in its xn-- form', 'https://XN--BCHER-KVA.example'),
     ('an IPv4 address', 'http://127.0.0.1:8080'),
+    ('an IPv6 address, in brackets', 'http://[::1]:8080'),
+    ('an IPv6 address on the default port', 'https://[::1]:443/'),
 ]
 
 REFUSED_AUDIENCES = [
@@ -499,19 +501,32 @@ REFUSED_AUDIENCES = [
     ('leading whitespace', ' https://www.bamapps.net'),
     ('a trailing line feed', 'https://www.bamapps.net\n'),
     ('a trailing dot on the host', 'https://www.bamapps.net.'),
+    ('an internationalised host in Unicode', 'https://b\u00fccher.example'),
+    ('a deviation character, where IDNA 2003 and 2008 differ', 'https://stra\u00dfe.example'),
+    ('empty user information', 'https://@www.bamapps.net'),
+    ('a port with a leading zero', 'https://www.bamapps.net:0443'),
+    ('a colon with no port', 'https://www.bamapps.net:'),
 ]
 
 
 def canonical_origin(value):
-    # An independent reading of the spec's rules, so the C# implementation is checked against something it didn't write.
+    # An independent reading of the spec's rules, so the C# implementation is checked against something it didn't
+    # write. It covers the accepted forms in AUDIENCES only: ASCII text (an internationalised host already in its xn--
+    # form, so no IDNA codec is involved), a registered name, IPv4, or a compressed IPv6 address in brackets.
+    assert value.isascii()
     scheme, rest = value.split('://', 1)
     scheme = scheme.lower()
     authority = rest[:-1] if rest.endswith('/') else rest
     assert '/' not in authority and '?' not in authority and '#' not in authority and '@' not in authority
-    host, _, port = authority.rpartition(':') if authority.count(':') == 1 else (authority, '', '')
-    host = host.lower().encode('idna').decode('ascii')
+    if authority.startswith('['):
+        host, _, after = authority.partition(']')
+        host += ']'
+        port = after[1:] if after.startswith(':') else ''
+    else:
+        host, _, port = authority.partition(':')
+    assert port == '' or (port.isdigit() and not port.startswith('0'))
     default = {'http': '80', 'https': '443'}[scheme]
-    return scheme + '://' + host + ('' if port in ('', default) else ':' + port)
+    return scheme + '://' + host.lower() + ('' if port in ('', default) else ':' + port)
 
 
 def request_proofs_v2():

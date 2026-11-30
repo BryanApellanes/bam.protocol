@@ -228,14 +228,15 @@ public class RequestProofAudienceShould : UnitTestMenuContainer
                     CanonicalRequest.CanonicalOrigin("https://www.bamapps.net:443"),
                     CanonicalRequest.CanonicalOrigin("http://localhost:80/"),
                     CanonicalRequest.CanonicalOrigin("https://localhost:8443"),
-                    CanonicalRequest.CanonicalOrigin("https://bücher.example"),
+                    CanonicalRequest.CanonicalOrigin("https://XN--BCHER-KVA.example"),
                     CanonicalRequest.CanonicalOrigin("https://[::1]:8443")
                 };
                 string[] bad =
                 {
                     "", "www.bamapps.net", "ftp://www.bamapps.net", "https://www.bamapps.net/app", "https://www.bamapps.net/?",
                     "https://www.bamapps.net/#", "https://www.bamapps.net?x=1", "https://user@www.bamapps.net", " https://www.bamapps.net",
-                    "https://www.bamapps.net\n", "https://www.bamapps.net//", "https://www.bamapps.net.", "https://www.bamapps.net.:443/"
+                    "https://www.bamapps.net\n", "https://www.bamapps.net//", "https://www.bamapps.net.", "https://www.bamapps.net.:443/", "https://bücher.example", "https://straße.example",
+                    "https://@www.bamapps.net", "https://www.bamapps.net:0443", "https://www.bamapps.net:"
                 };
                 int refused = bad.Count(b => !CanonicalRequest.TryCanonicalOrigin(b, out string? unused));
                 return new OriginOutcome(string.Join(" ", good), refused, bad.Length);

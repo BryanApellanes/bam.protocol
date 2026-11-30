@@ -234,10 +234,18 @@ host's origin on the line after the version line, and the other six lines are ve
     <lowercase hex SHA-256 of the body bytes>
 
 - **The audience** is the host's origin in one canonical form: scheme (`http` or `https`) and host
-  in lower case, an internationalised host in its `xn--` form, the port left out when it is the
-  scheme's default, and nothing after the authority: `https://www.bamapps.net`, `https://localhost:8443`.
-  No path, query, fragment or user information, and no trailing dot on the host. The `audiences` and
-  `refusedAudiences` lists in `request-proof-v2.json` pin these rules.
+  in lower case, the port left out when it is the scheme's default, and nothing after the authority:
+  `https://www.bamapps.net`, `https://localhost:8443`. No path, query, fragment or user information
+  (not even an empty one, `https://@host`), no trailing dot on the host, and a port written without
+  leading zeros.
+- **The audience is ASCII.** An internationalised host is configured and signed in its `xn--` form
+  (`https://xn--bcher-kva.example`, not `https://bücher.example`), and a host refuses the Unicode
+  form at start-up. This keeps every client off IDNA altogether: IDNA 2003 (Python's built-in `idna`
+  codec) and IDNA 2008 (.NET, browsers) map some characters differently, `ß` for one, and would sign
+  different bytes. A client that builds the audience from a Unicode host address converts it first, as
+  the C# client does with `Uri.IdnHost`.
+- **An IPv6 address** is written in brackets, lower case and compressed: `http://[::1]:8080`.
+- The `audiences` and `refusedAudiences` lists in `request-proof-v2.json` pin these rules.
 - **The host checks it against its own configured origin** *(setting: `RequestProofAudience`)*,
   never against the request's `Host` header, so a proof made for another host fails even when the
   same key is admitted at both. The client signs the origin its operator says the host has; by

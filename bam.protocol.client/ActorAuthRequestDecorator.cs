@@ -86,7 +86,7 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
 
         if (_options.ProofVersion == 2)
         {
-            string audience = _options.ProofAudience ?? host.GetLeftPart(UriPartial.Authority);
+            string audience = _options.ProofAudience ?? DefaultAudience(host);
             if (!CanonicalRequest.TryCanonicalOrigin(audience, out _proofAudience))
             {
                 throw new ArgumentException("A version 2 proof needs an audience that is an origin (for example https://www.bamapps.net); set ProofAudience to the host's configured RequestProofAudience.", nameof(options));
@@ -104,6 +104,19 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
 
         _ownsTokenClient = _options.TokenClient is null;
         _tokenClient = _options.TokenClient ?? new HttpClient();
+    }
+
+    /// <summary>
+    /// The origin of the host address, written as a version 2 audience must be: an internationalised host in its
+    /// <c>xn--</c> form (<see cref="Uri.GetLeftPart"/> would keep it in Unicode), an IPv6 address in brackets, and no
+    /// user information or default port.
+    /// </summary>
+    private static string DefaultAudience(Uri host)
+    {
+        string name = host.HostNameType == UriHostNameType.IPv6 ? host.Host : host.IdnHost;
+        return host.IsDefaultPort
+            ? host.Scheme + "://" + name
+            : host.Scheme + "://" + name + ":" + host.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <inheritdoc />

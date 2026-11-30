@@ -215,9 +215,20 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     badAudience = true;
                 }
 
+                bool internationalHost;
+                try
+                {
+                    new ActorAuthRequestDecorator(key, "ada", new Uri("https://bücher.example:8443/"), new ActorAuthRequestDecoratorOptions { ProofVersion = 2 }).Dispose();
+                    internationalHost = true;
+                }
+                catch (ArgumentException)
+                {
+                    internationalHost = false;
+                }
+
                 return new VersionTwoOutcome(plain.ProofVersion, two.ProofVersion,
                     VerifiesAs(two, actor, "http://host.test"), VerifiesAs(two, actor, "https://host.test"),
-                    VerifiesAs(overridden, actor, "https://www.bamapps.net"), unknown, badAudience);
+                    VerifiesAs(overridden, actor, "https://www.bamapps.net"), unknown, badAudience, internationalHost);
             })
             .TheTest
             .ShouldPass<VersionTwoOutcome>((because, outcome) =>
@@ -229,6 +240,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 because.ItsTrue("a configured audience is signed instead", outcome.OverrideVerifies);
                 because.ItsTrue("an unknown version is refused", outcome.UnknownVersion == "options");
                 because.ItsTrue("a version 2 audience that isn't an origin is refused", outcome.BadAudienceRefused);
+                because.ItsTrue("an internationalised host address gives a default audience in its xn-- form", outcome.InternationalHostAccepted);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -485,7 +497,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
         string? ProofVersion = null, string? Signature = null, string? Timestamp = null, string? Target = null);
 
     private sealed record VersionTwoOutcome(string? DefaultVersion, string? TwoVersion, bool VerifiesForHostOrigin, bool VerifiesForOtherScheme,
-        bool OverrideVerifies, string? UnknownVersion, bool BadAudienceRefused);
+        bool OverrideVerifies, string? UnknownVersion, bool BadAudienceRefused, bool InternationalHostAccepted);
 
     private sealed record SentOutcome(IReadOnlyList<SentCall> Calls, IReadOnlyList<string> TokenRequests);
 
