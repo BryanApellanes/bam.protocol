@@ -191,6 +191,75 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
         return new BamClient(new JsonObjectDataEncoder(), sendTo ?? Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
     }
 
+    [UnitTest]
+    public void SignVersionTwoProofsForTheHostsOriginUnlessToldOtherwise()
+    {
+        When.A<ActorAuthClient>("sends one request with the default settings, one at version 2, and one at version 2 with an audience set", (scenario) =>
+            {
+                ManualClock clock = new ManualClock(Start);
+                EccKeyPair actor = new EccKeyPair();
+                SentCall plain = SendOne(actor, clock, new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock });
+                SentCall two = SendOne(actor, clock, new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, ProofVersion = 2 });
+                SentCall overridden = SendOne(actor, clock, new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, ProofVersion = 2, ProofAudience = "https://www.bamapps.net" });
+                PrivateKeyProvider key = new PrivateKeyProvider(actor.PrivateKey.Value);
+                Uri host = new Uri(Host.ToString());
+                string? unknown = Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ProofVersion = 3 }));
+                bool badAudience;
+                try
+                {
+                    new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ProofVersion = 2, ProofAudience = "https://www.bamapps.net/app" }).Dispose();
+                    badAudience = false;
+                }
+                catch (ArgumentException refused) when (refused is not ArgumentOutOfRangeException)
+                {
+                    badAudience = true;
+                }
+
+                return new VersionTwoOutcome(plain.ProofVersion, two.ProofVersion,
+                    VerifiesAs(two, actor, "http://host.test"), VerifiesAs(two, actor, "https://host.test"),
+                    VerifiesAs(overridden, actor, "https://www.bamapps.net"), unknown, badAudience);
+            })
+            .TheTest
+            .ShouldPass<VersionTwoOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the default is version 1, which sends no version header", outcome.DefaultVersion is null);
+                because.ItsTrue("version 2 sends X-Bam-Proof-Version: 2", outcome.TwoVersion == "2");
+                because.ItsTrue("and signs for the host address's origin, with its default port dropped", outcome.VerifiesForHostOrigin);
+                because.ItsTrue("which another origin doesn't match", !outcome.VerifiesForOtherScheme);
+                because.ItsTrue("a configured audience is signed instead", outcome.OverrideVerifies);
+                because.ItsTrue("an unknown version is refused", outcome.UnknownVersion == "options");
+                because.ItsTrue("a version 2 audience that isn't an origin is refused", outcome.BadAudienceRefused);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static SentCall SendOne(EccKeyPair actor, ManualClock clock, ActorAuthRequestDecoratorOptions options)
+    {
+        FakeHost host = new FakeHost(clock);
+        options.TokenClient = new HttpClient(host);
+        using ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(new PrivateKeyProvider(actor.PrivateKey.Value), "ada", new Uri(Host.ToString()), options);
+        BamClient client = new BamClient(new JsonObjectDataEncoder(), Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
+        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+        return host.Calls.Single();
+    }
+
+    private static bool VerifiesAs(SentCall call, EccKeyPair actor, string audience)
+    {
+        int question = call.Target!.IndexOf('?');
+        string path = question < 0 ? call.Target : call.Target.Substring(0, question);
+        string query = question < 0 ? string.Empty : call.Target.Substring(question);
+        string canonical = CanonicalRequest.Compose(2, audience, "POST", path, query, long.Parse(call.Timestamp!, System.Globalization.CultureInfo.InvariantCulture),
+            call.Nonce!, CanonicalRequest.BodyDigest(Encoding.UTF8.GetBytes(call.Body)));
+        Signature signature = new Signature
+        {
+            SignatureBytes = Convert.FromBase64String(call.Signature!),
+            Data = canonical,
+            Algorithm = CanonicalRequest.DefaultAlgorithm,
+        };
+        return new EccSignatureProvider().VerifySignature(signature, new EccPublicKey(actor.PublicPem)).Success;
+    }
+
     private static string? Refusal(Action build)
     {
         try
@@ -356,7 +425,11 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
     {
     }
 
-    private sealed record SentCall(string? Bearer, int ProofHeaderCount, string? Nonce, string Body);
+    private sealed record SentCall(string? Bearer, int ProofHeaderCount, string? Nonce, string Body,
+        string? ProofVersion = null, string? Signature = null, string? Timestamp = null, string? Target = null);
+
+    private sealed record VersionTwoOutcome(string? DefaultVersion, string? TwoVersion, bool VerifiesForHostOrigin, bool VerifiesForOtherScheme,
+        bool OverrideVerifies, string? UnknownVersion, bool BadAudienceRefused);
 
     private sealed record SentOutcome(IReadOnlyList<SentCall> Calls, IReadOnlyList<string> TokenRequests);
 
@@ -478,7 +551,10 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             HttpStatusCode status;
             lock (_calls)
             {
-                _calls.Add(new SentCall(request.Headers.Authorization?.Parameter, proofHeaders, nonce, body));
+                string? version = request.Headers.TryGetValues(CanonicalRequest.ProofVersionHeader, out IEnumerable<string>? versions) ? versions.First() : null;
+                string? signature = request.Headers.TryGetValues(Bam.Web.Headers.BodySignature, out IEnumerable<string>? signatures) ? signatures.First() : null;
+                string? timestamp = request.Headers.TryGetValues(CanonicalRequest.TimestampHeader, out IEnumerable<string>? timestamps) ? timestamps.First() : null;
+                _calls.Add(new SentCall(request.Headers.Authorization?.Parameter, proofHeaders, nonce, body, version, signature, timestamp, request.RequestUri!.PathAndQuery));
                 status = _statuses.Count > 0 ? _statuses.Dequeue() : HttpStatusCode.OK;
             }
 

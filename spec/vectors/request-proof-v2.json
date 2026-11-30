@@ -1,0 +1,137 @@
+{
+  "description": "Version 2 request proofs (bam.protocol#112), which sign the receiving host's canonical origin on the line after the version line. Each case is judged by a host in the middle of the rollover: it accepts versions 1 and 2, its audience is hostAudience, the caller is the actor key, the clock reads nowUnixSeconds, and it has seen no nonce before. X-Bam-Proof-Version absent means 1.",
+  "nowUnixSeconds": 1790000000,
+  "maxAgeSeconds": 300,
+  "signingKey": "actor",
+  "hostAudience": "https://www.bamapps.net",
+  "acceptedVersions": [
+    1,
+    2
+  ],
+  "cases": [
+    {
+      "name": "a version 2 proof for this host",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEQCIERvYlLCQjjUxPotXVYXl4fJBaV3O4ZdGSViqBDNpQwXAiA2qQw+SYupl68Yn394HeQemZmhRNdGM9oYAr4+nwPSfg==",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002",
+        "X-Bam-Proof-Version": "2"
+      },
+      "signedText": "BAM-REQUEST-PROOF-2\nhttps://www.bamapps.net\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": true
+    },
+    {
+      "name": "a version 1 proof while version 1 is still accepted",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEUCIFpPIQmuGYT1PoDMo1V9Go5jhuxywGxxzS4g8B/i/DSZAiEA+GR7zJ23K/ISc0uAhLNerw6MnACXcl6wJ3aLKhSFQ2s=",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002"
+      },
+      "signedText": "BAM-REQUEST-PROOF-1\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": true
+    },
+    {
+      "name": "a version 2 proof made for another host",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEUCIQCKcIJQckiPjKnbvGf87qCFKkDWg8wpN2RMfWev24mSmwIgRB7r7vaTiZ6DeB6V2RGvmDx8Ak+GsGlg+D0ChZRphS8=",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002",
+        "X-Bam-Proof-Version": "2"
+      },
+      "signedText": "BAM-REQUEST-PROOF-2\nhttps://www.whoiam.is\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": false,
+      "why": "the audience line is signed; a proof for https://www.whoiam.is fails at https://www.bamapps.net"
+    },
+    {
+      "name": "a version 2 proof with its version header removed",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEQCIERvYlLCQjjUxPotXVYXl4fJBaV3O4ZdGSViqBDNpQwXAiA2qQw+SYupl68Yn394HeQemZmhRNdGM9oYAr4+nwPSfg==",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002"
+      },
+      "signedText": "BAM-REQUEST-PROOF-2\nhttps://www.bamapps.net\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": false,
+      "why": "checked as version 1, whose text differs from what was signed"
+    },
+    {
+      "name": "a version 2 proof relabelled as version 1",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEQCIERvYlLCQjjUxPotXVYXl4fJBaV3O4ZdGSViqBDNpQwXAiA2qQw+SYupl68Yn394HeQemZmhRNdGM9oYAr4+nwPSfg==",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002",
+        "X-Bam-Proof-Version": "1"
+      },
+      "signedText": "BAM-REQUEST-PROOF-2\nhttps://www.bamapps.net\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": false,
+      "why": "checked as version 1, whose text differs from what was signed"
+    },
+    {
+      "name": "a version 1 proof relabelled as version 2",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEUCIFpPIQmuGYT1PoDMo1V9Go5jhuxywGxxzS4g8B/i/DSZAiEA+GR7zJ23K/ISc0uAhLNerw6MnACXcl6wJ3aLKhSFQ2s=",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002",
+        "X-Bam-Proof-Version": "2"
+      },
+      "signedText": "BAM-REQUEST-PROOF-1\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": false,
+      "why": "checked as version 2, whose text differs from what was signed"
+    },
+    {
+      "name": "an unknown version",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEQCIERvYlLCQjjUxPotXVYXl4fJBaV3O4ZdGSViqBDNpQwXAiA2qQw+SYupl68Yn394HeQemZmhRNdGM9oYAr4+nwPSfg==",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002",
+        "X-Bam-Proof-Version": "3"
+      },
+      "signedText": "BAM-REQUEST-PROOF-2\nhttps://www.bamapps.net\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": false,
+      "why": "only 1 and 2 exist"
+    },
+    {
+      "name": "a version written with a leading zero",
+      "method": "POST",
+      "target": "/invoke?trace=1",
+      "bodyHex": "7b224f7065726174696f6e4964656e746966696572223a2253616d706c652e477265657465722b47726565742c2053616d706c65222c22417267756d656e7473223a7b226e616d65223a22416461227d7d",
+      "headers": {
+        "X-Bam-Body-Signature": "MEQCIERvYlLCQjjUxPotXVYXl4fJBaV3O4ZdGSViqBDNpQwXAiA2qQw+SYupl68Yn394HeQemZmhRNdGM9oYAr4+nwPSfg==",
+        "X-Bam-Body-Signature-Algorithm": "SHA256WITHECDSA",
+        "X-Bam-Timestamp": "1790000000",
+        "X-Bam-Proof-Nonce": "proof-nonce-0002",
+        "X-Bam-Proof-Version": "02"
+      },
+      "signedText": "BAM-REQUEST-PROOF-2\nhttps://www.bamapps.net\nPOST\n/invoke\n?trace=1\n1790000000\nproof-nonce-0002\n03e2d631d9868fba5f6cbf48bfd5d08e7573de01d4a79cd863cfcabc23de6c3b",
+      "verified": false,
+      "why": "versions are written as one digit"
+    }
+  ]
+}

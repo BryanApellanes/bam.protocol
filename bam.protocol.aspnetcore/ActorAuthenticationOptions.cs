@@ -126,4 +126,39 @@ public sealed record ActorAuthenticationOptions
     /// client-signed tokens made for any host. Off by default; meant only for a single-host test setup.
     /// </summary>
     public bool AllowMissingClientTokenAudience { get; init; }
+
+    /// <summary>
+    /// This host's canonical origin, the audience a version 2 request proof must be signed for (bam.protocol#112), for
+    /// example <c>https://www.bamapps.net</c>. It is compared with the origin the client signed, never with the request's
+    /// <c>Host</c> header, so a proof made for another host fails here even when the same key is admitted at both.
+    /// Required when <see cref="AcceptedProofVersions"/> includes 2; it must be an origin (see
+    /// <see cref="CanonicalRequest.CanonicalOrigin"/>), and is compared in canonical form.
+    /// </summary>
+    public string? RequestProofAudience { get; init; }
+
+    /// <summary>
+    /// The canonical-request versions this host accepts in request proofs: 1, 2, or both. Unset (null or empty) means 1,
+    /// so a host that has not configured <see cref="RequestProofAudience"/> keeps working unchanged; read the versions in
+    /// force with <see cref="ProofVersionsInEffect"/>. The rollover is {1}, then {1, 2} while clients move, then {2}.
+    /// While both are accepted, each version 1 proof is logged as a warning naming its key, at most once an hour per key,
+    /// so whoever hasn't moved can be found. A proof in a version not listed is refused with 401 and
+    /// <see cref="CanonicalRequest.AcceptedVersionsHeader"/>.
+    /// </summary>
+    /// <remarks>
+    /// It has no default list on purpose: the configuration binder adds bound items to a list property's existing
+    /// value, so a default of {1} would turn a configured {2} into {1, 2} and keep version 1 open.
+    /// </remarks>
+    public IReadOnlyList<int>? AcceptedProofVersions { get; init; }
+
+    /// <summary>The proof versions in force: <see cref="AcceptedProofVersions"/>, or {1} when it is unset; sorted, without repeats.</summary>
+    /// <returns>The versions.</returns>
+    public IReadOnlyList<int> ProofVersionsInEffect()
+    {
+        if (AcceptedProofVersions is null || AcceptedProofVersions.Count == 0)
+        {
+            return new[] { 1 };
+        }
+
+        return AcceptedProofVersions.Distinct().OrderBy(v => v).ToArray();
+    }
 }

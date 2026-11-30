@@ -197,6 +197,13 @@ def compose(method, target, timestamp, nonce, body):
                       hashlib.sha256(body).hexdigest()])
 
 
+def compose2(audience, method, target, timestamp, nonce, body):
+    # Version 2 (bam.protocol#112): the version line, the receiving host's canonical origin, then version 1's
+    # other six lines unchanged.
+    version1 = compose(method, target, timestamp, nonce, body)
+    return '\n'.join(['BAM-REQUEST-PROOF-2', audience]) + version1[len('BAM-REQUEST-PROOF-1'):]
+
+
 CANONICAL_CASES = [
     ('the documented example', 'post', '/a?b=1', 1760529600, '0123456789abcdef', b''),
     ('no query', 'GET', '/', 1790000000, 'AAAAAAAAAAAAAAAA', b''),
@@ -467,6 +474,59 @@ def messages():
         ],
     })
 
+def request_proofs_v2():
+    now = 1790000000
+    audience = 'https://www.bamapps.net'
+    other = 'https://www.whoiam.is'
+    body = b'{"OperationIdentifier":"Sample.Greeter+Greet, Sample","Arguments":{"name":"Ada"}}'
+    method, target, nonce = 'POST', '/invoke?trace=1', 'proof-nonce-0002'
+
+    def proof(name, verified, signed_for=audience, version='2', why=None):
+        if signed_for is None:
+            text = compose(method, target, now, nonce, body)
+        else:
+            text = compose2(signed_for, method, target, now, nonce, body)
+        r, s_ = sign(ACTOR.d, text.encode())
+        sent = {
+            'X-Bam-Body-Signature': b64(der(r, s_)),
+            'X-Bam-Body-Signature-Algorithm': 'SHA256WITHECDSA',
+            'X-Bam-Timestamp': str(now),
+            'X-Bam-Proof-Nonce': nonce,
+        }
+        if version is not None:
+            sent['X-Bam-Proof-Version'] = version
+        entry = {'name': name, 'method': method, 'target': target, 'bodyHex': body.hex(), 'headers': sent,
+                 'signedText': text, 'verified': verified}
+        if why:
+            entry['why'] = why
+        return entry
+
+    write('request-proof-v2.json', {
+        'description': 'Version 2 request proofs (bam.protocol#112), which sign the receiving host\'s canonical origin on '
+                       'the line after the version line. Each case is judged by a host in the middle of the rollover: it '
+                       'accepts versions 1 and 2, its audience is hostAudience, the caller is the actor key, the clock '
+                       'reads nowUnixSeconds, and it has seen no nonce before. X-Bam-Proof-Version absent means 1.',
+        'nowUnixSeconds': now,
+        'maxAgeSeconds': 300,
+        'signingKey': 'actor',
+        'hostAudience': audience,
+        'acceptedVersions': [1, 2],
+        'cases': [
+            proof('a version 2 proof for this host', True),
+            proof('a version 1 proof while version 1 is still accepted', True, signed_for=None, version=None),
+            proof('a version 2 proof made for another host', False, signed_for=other,
+                  why='the audience line is signed; a proof for ' + other + ' fails at ' + audience),
+            proof('a version 2 proof with its version header removed', False, version=None,
+                  why='checked as version 1, whose text differs from what was signed'),
+            proof('a version 2 proof relabelled as version 1', False, version='1',
+                  why='checked as version 1, whose text differs from what was signed'),
+            proof('a version 1 proof relabelled as version 2', False, signed_for=None, version='2',
+                  why='checked as version 2, whose text differs from what was signed'),
+            proof('an unknown version', False, version='3', why='only 1 and 2 exist'),
+            proof('a version written with a leading zero', False, version='02', why='versions are written as one digit'),
+        ],
+    })
+
 
 if __name__ == '__main__':
     assert multiply(N, G) is None
@@ -477,4 +537,5 @@ if __name__ == '__main__':
     der_raw()
     tokens()
     request_proofs()
+    request_proofs_v2()
     messages()

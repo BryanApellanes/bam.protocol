@@ -407,6 +407,58 @@ public class WireVectorsShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void JudgeEveryVersionTwoRequestProofAsRecorded()
+    {
+        When.A<WireVectorsShould>("judges every request in request-proof-v2.json at a host accepting versions 1 and 2",
+            (test) =>
+            {
+                KeysFile keys = Vectors.Read<KeysFile>("keys.json");
+                ProofV2File file = Vectors.Read<ProofV2File>("request-proof-v2.json");
+                string callerPem = keys.PublicPemOf(file.SigningKey);
+                ActorAuthenticationOptions options = new ActorAuthenticationOptions { AcceptedProofVersions = file.AcceptedVersions, RequestProofAudience = file.HostAudience };
+                DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(file.NowUnixSeconds);
+                List<string> failures = new List<string>();
+                int count = 0;
+                foreach (ProofV2Vector vector in file.Cases)
+                {
+                    count++;
+                    ProofVector asProof = new ProofVector(vector.Name, vector.Method, vector.Target, vector.BodyHex, vector.Headers, vector.Verified);
+                    bool verified = Judge(Evaluators.Create(new FixedClock(now), options), asProof, callerPem);
+                    if (verified != vector.Verified)
+                    {
+                        failures.Add($"{vector.Name}: verified = {verified}");
+                    }
+
+                    if (vector.Verified)
+                    {
+                        string composed = Recompose(vector, file.HostAudience);
+                        if (composed != vector.SignedText)
+                        {
+                            failures.Add($"{vector.Name}: composed text differs from signedText");
+                        }
+                    }
+                }
+
+                return new VectorOutcome(count, string.Join("; ", failures));
+            })
+            .TheTest
+            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 8))
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static string Recompose(ProofV2Vector vector, string audience)
+    {
+        int question = vector.Target.IndexOf('?');
+        string path = question < 0 ? vector.Target : vector.Target.Substring(0, question);
+        string query = question < 0 ? string.Empty : vector.Target.Substring(question);
+        int version = vector.Headers.TryGetValue(CanonicalRequest.ProofVersionHeader, out string? header) ? int.Parse(header, System.Globalization.CultureInfo.InvariantCulture) : 1;
+        return CanonicalRequest.Compose(version, version == 2 ? audience : null, vector.Method, path, query,
+            long.Parse(vector.Headers[CanonicalRequest.TimestampHeader], System.Globalization.CultureInfo.InvariantCulture),
+            vector.Headers[CanonicalRequest.NonceHeader], CanonicalRequest.BodyDigest(Convert.FromHexString(vector.BodyHex)));
+    }
+
     private static bool Judge(RequestProofEvaluator evaluator, ProofVector vector, string callerPem)
     {
         DefaultHttpContext context = Requests.WithEndpoint().WithBodyBytes(Convert.FromHexString(vector.BodyHex));
@@ -538,6 +590,10 @@ internal sealed record TokenClaims(string Sub, string Sid, string Iss, long Iat,
 internal sealed record RefusedToken(string Name, string Key, string Token);
 
 internal sealed record ProofFile(long NowUnixSeconds, long? MaxAgeSeconds, string SigningKey, IReadOnlyList<ProofVector> Cases, IReadOnlyList<ProofVector> Replays);
+
+internal sealed record ProofV2File(long NowUnixSeconds, long MaxAgeSeconds, string SigningKey, string HostAudience, IReadOnlyList<int> AcceptedVersions, IReadOnlyList<ProofV2Vector> Cases);
+
+internal sealed record ProofV2Vector(string Name, string Method, string Target, string BodyHex, IReadOnlyDictionary<string, string> Headers, string SignedText, bool Verified);
 
 internal sealed record ProofVector(string Name, string Method, string Target, string BodyHex, IReadOnlyDictionary<string, string> Headers, bool Verified);
 

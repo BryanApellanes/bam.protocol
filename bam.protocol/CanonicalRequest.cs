@@ -20,11 +20,44 @@ namespace Bam.Protocol;
 /// </code>
 /// The path and query are the request target's bytes as sent, split at the first <c>?</c>, with no decoding or
 /// re-escaping, so a client in any language signs exactly what it puts on the request line.
+/// <para>
+/// Version 2 (bam.protocol#112) adds the audience, the receiving host's canonical origin (<see cref="CanonicalOrigin"/>),
+/// on the line after the version, so a proof made for one host does not verify at another that accepts the same key:
+/// <code>
+/// BAM-REQUEST-PROOF-2
+/// https://www.bamapps.net
+/// POST
+/// ...
+/// </code>
+/// The client says which version it signed in <see cref="ProofVersionHeader"/> (absent means 1). The version line is
+/// inside the signed text, so removing the header from a version 2 proof makes it fail as version 1; the header cannot
+/// be used to downgrade one.
+/// </para>
 /// </summary>
 public static class CanonicalRequest
 {
-    /// <summary>The first line of every canonical request; a later format changes it.</summary>
+    /// <summary>The first line of a version 1 canonical request.</summary>
     public const string Version = "BAM-REQUEST-PROOF-1";
+
+    /// <summary>The first line of a version 2 canonical request, which adds the audience (bam.protocol#112).</summary>
+    public const string Version2 = "BAM-REQUEST-PROOF-2";
+
+    /// <summary>
+    /// The request header naming the canonical form a proof was signed in: <c>1</c> or <c>2</c>. Absent means 1, so
+    /// clients that predate it keep working where a host still accepts version 1.
+    /// </summary>
+    public const string ProofVersionHeader = "X-Bam-Proof-Version";
+
+    /// <summary>
+    /// The response header a host sets when it refuses a proof's version, listing the versions it accepts (for example
+    /// <c>2</c>, or <c>1, 2</c>). It is for diagnosis only: a client never retries at a lower version because a host
+    /// said so. Choosing a version is a setting a person changes, because an unsigned answer must not be able to
+    /// downgrade a proof.
+    /// </summary>
+    public const string AcceptedVersionsHeader = "Bam-Proof-Versions";
+
+    /// <summary>The proof versions this library can sign and verify.</summary>
+    public static IReadOnlyList<int> KnownVersions { get; } = new[] { 1, 2 };
 
     /// <summary>The request header carrying the proof's timestamp, in Unix seconds.</summary>
     public const string TimestampHeader = "X-Bam-Timestamp";
@@ -78,6 +111,123 @@ public static class CanonicalRequest
         canonical.Append(nonce).Append('\n');
         canonical.Append(bodySha256Hex);
         return canonical.ToString();
+    }
+
+    /// <summary>Builds the canonical request text in a given version.</summary>
+    /// <param name="proofVersion">1 or 2.</param>
+    /// <param name="audience">
+    /// For version 2, the receiving host's origin; it is put in canonical form by <see cref="CanonicalOrigin"/>.
+    /// Version 1 has no audience, so this must be null.
+    /// </param>
+    /// <param name="method">The HTTP method; compared upper-case.</param>
+    /// <param name="path">The path as on the request line.</param>
+    /// <param name="query">The query as on the request line, including its leading <c>?</c>, or empty.</param>
+    /// <param name="timestamp">The proof's timestamp, in Unix seconds.</param>
+    /// <param name="nonce">The proof's nonce; must satisfy <see cref="IsWellFormedNonce"/>.</param>
+    /// <param name="bodySha256Hex">The lowercase hex SHA-256 of the raw body bytes.</param>
+    /// <returns>The text to sign or verify.</returns>
+    /// <exception cref="ArgumentException">
+    /// The version is unknown; the audience is missing for version 2, present for version 1, or not an origin; or an
+    /// input could break the line structure.
+    /// </exception>
+    public static string Compose(int proofVersion, string? audience, string method, string path, string query, long timestamp, string nonce, string bodySha256Hex)
+    {
+        if (proofVersion == 1)
+        {
+            if (audience is not null)
+            {
+                throw new ArgumentException("A version 1 proof has no audience; pass null.", nameof(audience));
+            }
+
+            return Compose(method, path, query, timestamp, nonce, bodySha256Hex);
+        }
+
+        if (proofVersion != 2)
+        {
+            throw new ArgumentException("The proof version must be 1 or 2.", nameof(proofVersion));
+        }
+
+        if (audience is null)
+        {
+            throw new ArgumentException("A version 2 proof needs an audience: the receiving host's origin.", nameof(audience));
+        }
+
+        string origin = CanonicalOrigin(audience);
+        string version1 = Compose(method, path, query, timestamp, nonce, bodySha256Hex);
+        // Replace the version 1 line with the version 2 line and the audience; every later line keeps its v1 order and form.
+        return Version2 + "\n" + origin + "\n" + version1.Substring(Version.Length + 1);
+    }
+
+    /// <summary>
+    /// Puts an origin in the canonical form a version 2 proof signs: <c>scheme://host[:port]</c>, with the scheme and
+    /// host lower-case (an internationalised host in its ASCII form), the port only when it is not the scheme's
+    /// default, and no path, query, fragment or user information. <c>https://WWW.BamApps.net:443/</c> becomes
+    /// <c>https://www.bamapps.net</c>.
+    /// </summary>
+    /// <param name="origin">An absolute <c>http</c> or <c>https</c> URI whose path is empty or <c>/</c>.</param>
+    /// <returns>The canonical origin.</returns>
+    /// <exception cref="ArgumentException">The value is not such an origin.</exception>
+    public static string CanonicalOrigin(string origin)
+    {
+        if (!TryCanonicalOrigin(origin, out string? canonical))
+        {
+            throw new ArgumentException("The audience must be an origin: http or https, a host, an optional port, and no path, query, fragment or user information (for example https://www.bamapps.net).", nameof(origin));
+        }
+
+        return canonical!;
+    }
+
+    /// <summary>Tries <see cref="CanonicalOrigin"/> without throwing.</summary>
+    /// <param name="origin">The candidate origin.</param>
+    /// <param name="canonical">The canonical origin, or null.</param>
+    /// <returns>True when the value is an origin.</returns>
+    public static bool TryCanonicalOrigin(string? origin, out string? canonical)
+    {
+        canonical = null;
+        if (string.IsNullOrEmpty(origin))
+        {
+            return false;
+        }
+
+        foreach (char c in origin)
+        {
+            if (char.IsWhiteSpace(c) || char.IsControl(c))
+            {
+                return false;
+            }
+        }
+
+        int schemeEnd = origin.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd <= 0)
+        {
+            return false;
+        }
+
+        // Anything after the authority other than a single "/" is a path, query or fragment, which an origin has none of.
+        // Checked on the text, because "https://x/?" and "https://x/#" parse with an empty Query and Fragment.
+        string afterScheme = origin.Substring(schemeEnd + 3);
+        int delimiter = afterScheme.IndexOfAny(new[] { '/', '?', '#' });
+        if (delimiter >= 0 && afterScheme.Substring(delimiter) != "/")
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+
+        bool web = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal) || string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal);
+        if (!web || uri.UserInfo.Length > 0 || string.IsNullOrEmpty(uri.Host))
+        {
+            return false;
+        }
+
+        string host = uri.HostNameType == UriHostNameType.IPv6 ? uri.Host.ToLowerInvariant() : uri.IdnHost.ToLowerInvariant();
+        canonical = uri.IsDefaultPort
+            ? uri.Scheme + "://" + host
+            : uri.Scheme + "://" + host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
+        return true;
     }
 
     /// <summary>Whether a request target is in origin form: it starts with <c>/</c> and carries no fragment.</summary>
