@@ -28,6 +28,7 @@
         <ProjectReference Include="..\bam.protocol.profile\bam.protocol.profile.csproj" />
         <ProjectReference Include="..\bam.protocol.server\bam.protocol.server.csproj" />
         <ProjectReference Include="..\bam.protocol.aspnetcore\bam.protocol.aspnetcore.csproj" />
+        <ProjectReference Include="..\bam.protocol.client\bam.protocol.client.csproj" />
     </ItemGroup>
 
 </Project>

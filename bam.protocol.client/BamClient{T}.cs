@@ -41,7 +41,8 @@ namespace Bam.Protocol.Client
         public async Task<TR> InvokeAsync<TR>(BamClientProtocols protocol, string methodName, params object[] args)
         {
             MethodInvocationRequest invocation = MethodInvocationRequest.For(typeof(T), methodName, args);
-            // ClientInitialize sets the OperationIdentifier and captures any instance context.
+            // ClientInitialize sets the OperationIdentifier. No registry is passed, so no instance context is
+            // sent and the server supplies the instance from its own registry (bam.protocol#65).
             // The invocation object (not a pre-serialized string) is handed to the builder so the
             // client's ObjectEncoderDecoder produces a body the server can decode back into a
             // MethodInvocationRequest — matching the raw request-building path used by the transport tests.
