@@ -15,13 +15,22 @@ namespace Bam.Protocol.Client;
 /// <para>
 /// It is for a host that issues server tokens. A host in client-signed-only mode has no token endpoint.
 /// </para>
+/// <para>
+/// It sends its credentials only to the origin (scheme, host and port) it was built for, and refuses a
+/// request to any other, so a token for one host never reaches another or goes out over plain HTTP when
+/// the host was given as HTTPS. It is not for a client with a <see cref="BamClient.SessionState"/>: it
+/// replaces the session's <c>Authorization</c> and body signature headers, and actor authentication does not
+/// cover the native session.
+/// </para>
 /// </summary>
 public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDisposable
 {
+    private static readonly TimeSpan MaxClientTokenLifetime = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
     private readonly IPrivateKeyProvider _eccKey;
     private readonly string _handle;
+    private readonly Uri _host;
     private readonly Uri _tokenEndpoint;
     private readonly ActorAuthRequestDecoratorOptions _options;
     private readonly HttpClient _tokenClient;
@@ -32,8 +41,14 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
     /// <summary>Creates the decorator for one actor and one host.</summary>
     /// <param name="eccKey">The actor's ECC private key, the one whose public half the host has registered.</param>
     /// <param name="handle">The actor's key-set handle.</param>
-    /// <param name="host">The host's base address; the token endpoint is resolved against it.</param>
+    /// <param name="host">
+    /// The host's base address; the token endpoint is resolved against it. Every decorated request must go to
+    /// this origin (scheme, host and port).
+    /// </param>
     /// <param name="options">The settings; null takes the defaults.</param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The client-token lifetime is not between zero and five minutes, or the renewal margin is negative.
+    /// </exception>
     public ActorAuthRequestDecorator(IPrivateKeyProvider eccKey, string handle, Uri host, ActorAuthRequestDecoratorOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(eccKey);
@@ -46,7 +61,21 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
 
         _eccKey = eccKey;
         _handle = handle;
+        _host = host;
         _options = options ?? new ActorAuthRequestDecoratorOptions();
+        if (_options.ClientTokenLifetime <= TimeSpan.Zero || _options.ClientTokenLifetime > MaxClientTokenLifetime)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                _options.ClientTokenLifetime,
+                "The client-token lifetime must be more than zero and at most five minutes; hosts refuse a longer one by default.");
+        }
+
+        if (_options.RenewBefore < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), _options.RenewBefore, "The renewal margin cannot be negative.");
+        }
+
         _tokenEndpoint = new Uri(host, _options.TokenPath);
         _ownsTokenClient = _options.TokenClient is null;
         _tokenClient = _options.TokenClient ?? new HttpClient();
@@ -60,6 +89,14 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
         if (request.RequestUri is null)
         {
             throw new ArgumentException("The request has no URI to sign.", nameof(request));
+        }
+
+        // Checked before a token is fetched, so nothing is sent to the wrong origin, not even a token request.
+        if (!request.RequestUri.IsAbsoluteUri
+            || Uri.Compare(request.RequestUri, _host, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+        {
+            throw new InvalidOperationException(
+                $"The request goes to '{Origin(request.RequestUri)}' but this decorator was built for '{Origin(_host)}'. Point the client and the decorator at the same origin.");
         }
 
         ServerToken token = await GetTokenAsync(cancellationToken).ConfigureAwait(false);
@@ -173,12 +210,24 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             throw new ActorAuthException("The host's token answer carried no token.", (int)response.StatusCode);
         }
 
-        return new ServerToken(answer.Token, answer.ExpiresUtc);
+        if (answer.ExpiresUtc is null || answer.ExpiresUtc.Value == default)
+        {
+            // Without an expiry the token can't be renewed on time; a host whose JSON settings rename
+            // expiresUtc answers this way.
+            throw new ActorAuthException("The host's token answer carried no expiresUtc.", (int)response.StatusCode);
+        }
+
+        return new ServerToken(answer.Token, answer.ExpiresUtc.Value);
+    }
+
+    private static string Origin(Uri uri)
+    {
+        return uri.IsAbsoluteUri ? uri.GetLeftPart(UriPartial.Authority) : uri.ToString();
     }
 
     private sealed record ServerToken(string Value, DateTimeOffset ExpiresUtc);
 
     private sealed record TokenRequest(string ClientToken);
 
-    private sealed record TokenAnswer(string? Token, DateTimeOffset ExpiresUtc);
+    private sealed record TokenAnswer(string? Token, DateTimeOffset? ExpiresUtc);
 }

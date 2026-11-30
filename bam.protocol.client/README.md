@@ -138,6 +138,14 @@ BamClient<OrderService> client = new BamClient<OrderService>(new HostBinding("ww
 - When the host issues no token it throws `ActorAuthException` with the host's status. The host does
   not say which check failed: the handle, the key, the audience or the clock.
 - `Audience` is something the host's operator tells you, usually the host's public origin.
+- The decorator and the client must name the same origin: scheme, host and port. A request to any
+  other origin throws `InvalidOperationException` before a token is fetched, so a token for one host
+  never reaches another, and a token fetched over HTTPS never goes out over plain HTTP. Set
+  `Ssl = true` on the `HostBinding` for an HTTPS host.
+- It is not for a client with a `SessionState`: it replaces the session's `Authorization` and body
+  signature headers, and actor authentication does not cover the native session.
+- The client does not dispose the decorator. Whoever makes it disposes it; it owns the token client
+  it made when `TokenClient` was not set.
 - It applies to the HTTP path only, and to hosts that issue server tokens. A client with no
   decorator sends exactly what it sent before.
 - It does not register the actor. Enrollment (`/actor/register`, `/actor/confirm`) is bam.protocol#117.

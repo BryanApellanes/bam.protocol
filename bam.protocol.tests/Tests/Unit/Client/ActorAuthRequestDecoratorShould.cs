@@ -50,7 +50,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             {
                 ManualClock clock = new ManualClock(Start);
                 FakeHost host = new FakeHost(clock);
-                BamClient client = Client(host, clock, out EccKeyPair actor);
+                BamClient client = Client(host, clock);
                 client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
                 client.ReceiveResponseAsync(Post(client, "again")).GetAwaiter().GetResult();
                 BamJwtToken clientToken = BamJwtToken.Decode(host.TokenRequests[0]);
@@ -81,7 +81,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             {
                 ManualClock clock = new ManualClock(Start);
                 FakeHost host = new FakeHost(clock);
-                BamClient client = Client(host, clock, out EccKeyPair actor);
+                BamClient client = Client(host, clock);
                 client.ReceiveResponseAsync(Post(client, "one")).GetAwaiter().GetResult();
                 clock.Advance(FakeHost.TokenLifetime - TimeSpan.FromSeconds(61));
                 client.ReceiveResponseAsync(Post(client, "two")).GetAwaiter().GetResult();
@@ -107,15 +107,15 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             {
                 ManualClock clock = new ManualClock(Start);
                 FakeHost recovering = new FakeHost(clock, HttpStatusCode.Unauthorized);
-                BamClient client = Client(recovering, clock, out EccKeyPair actor);
+                BamClient client = Client(recovering, clock);
                 IBamClientResponse recovered = client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
 
                 FakeHost refusing = new FakeHost(clock, HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized);
-                BamClient refused = Client(refusing, clock, out EccKeyPair other);
+                BamClient refused = Client(refusing, clock);
                 IBamClientResponse stillRefused = refused.ReceiveResponseAsync(Post(refused, "hello")).GetAwaiter().GetResult();
 
                 FakeHost failing = new FakeHost(clock, HttpStatusCode.InternalServerError);
-                BamClient failed = Client(failing, clock, out EccKeyPair third);
+                BamClient failed = Client(failing, clock);
                 failed.ReceiveResponseAsync(Post(failed, "hello")).GetAwaiter().GetResult();
 
                 return new ResendOutcome(recovering.Calls, recovering.TokenRequests.Count, recovered.StatusCode, refusing.Calls.Count, stillRefused.StatusCode, failing.Calls.Count);
@@ -144,7 +144,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             {
                 ManualClock clock = new ManualClock(Start);
                 FakeHost host = new FakeHost(clock) { TokenStatus = HttpStatusCode.Unauthorized };
-                BamClient client = Client(host, clock, out EccKeyPair actor);
+                BamClient client = Client(host, clock);
                 int status = 0;
                 try
                 {
@@ -156,7 +156,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 }
 
                 FakeHost garbled = new FakeHost(clock) { TokenBody = "not json" };
-                BamClient second = Client(garbled, clock, out EccKeyPair other);
+                BamClient second = Client(garbled, clock);
                 bool garbledThrew = false;
                 try
                 {
@@ -180,15 +180,166 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
-    private static BamClient Client(FakeHost host, ManualClock clock, out EccKeyPair actor)
+    private static BamClient Client(FakeHost host, ManualClock clock, HostBinding? sendTo = null)
     {
-        actor = new EccKeyPair();
+        EccKeyPair actor = new EccKeyPair();
         ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(
             new PrivateKeyProvider(actor.PrivateKey.Value),
             "ada",
             new Uri(Host.ToString()),
             new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, TokenClient = new HttpClient(host) });
-        return new BamClient(new JsonObjectDataEncoder(), Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
+        return new BamClient(new JsonObjectDataEncoder(), sendTo ?? Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
+    }
+
+    private static string? Refusal(Action build)
+    {
+        try
+        {
+            build();
+            return null;
+        }
+        catch (ArgumentOutOfRangeException refused)
+        {
+            return refused.ParamName;
+        }
+    }
+
+    [UnitTest]
+    public void RefuseToSendCredentialsToAnotherOrigin()
+    {
+        When.A<ActorAuthClient>("refuses a request to a host, scheme or port other than its own, before asking for a token", (scenario) =>
+            {
+                ManualClock clock = new ManualClock(Start);
+                FakeHost host = new FakeHost(clock);
+                List<string> refusals = new List<string>();
+                HostBinding[] elsewhere =
+                {
+                    new HostBinding("other.test", 80),
+                    new HostBinding("host.test", 80) { Ssl = true },
+                    new HostBinding("host.test", 8080),
+                };
+                foreach (HostBinding binding in elsewhere)
+                {
+                    BamClient client = Client(host, clock, binding);
+                    try
+                    {
+                        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+                    }
+                    catch (InvalidOperationException refused)
+                    {
+                        refusals.Add(refused.Message);
+                    }
+                }
+
+                BamClient sameOrigin = Client(host, clock, new HostBinding("HOST.TEST", 80));
+                int sameOriginStatus = sameOrigin.ReceiveResponseAsync(Post(sameOrigin, "hello")).GetAwaiter().GetResult().StatusCode;
+
+                return new OriginOutcome(refusals, host.TokenRequests.Count, host.Calls.Count, sameOriginStatus);
+            })
+            .TheTest
+            .ShouldPass<OriginOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"each of the three other origins is refused ({outcome.Refusals.Count})", outcome.Refusals.Count == 3);
+                because.ItsTrue("the refusal names both origins", outcome.Refusals.All(message => message.Contains("http://host.test", StringComparison.Ordinal)));
+                because.ItsTrue("an HTTPS client is refused for an HTTP host", outcome.Refusals.Count > 1 && outcome.Refusals[1].Contains("https://host.test", StringComparison.Ordinal));
+                because.ItsTrue($"only the same-origin call asked for a token ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 1);
+                because.ItsTrue($"only the same-origin call was sent ({outcome.CallCount})", outcome.CallCount == 1);
+                because.ItsTrue("the host name is compared without regard to case", outcome.SameOriginStatus == 200);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseATokenAnswerWithNoExpiry()
+    {
+        When.A<ActorAuthClient>("refuses a token answer that has no expiresUtc, on every call, without sending", (scenario) =>
+            {
+                ManualClock clock = new ManualClock(Start);
+                FakeHost host = new FakeHost(clock) { TokenBody = "{\"token\":\"t\",\"expires_utc\":\"2026-11-29T12:10:00Z\"}" };
+                BamClient client = Client(host, clock);
+                List<string> thrown = new List<string>();
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+                        thrown.Add("none");
+                    }
+                    catch (Exception refused)
+                    {
+                        thrown.Add(refused.GetType().Name);
+                    }
+                }
+
+                return new ExpiryOutcome(thrown, host.TokenRequests.Count, host.Calls.Count);
+            })
+            .TheTest
+            .ShouldPass<ExpiryOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"every call throws ActorAuthException ({string.Join(", ", outcome.Thrown)})", outcome.Thrown.All(name => name == nameof(ActorAuthException)));
+                because.ItsTrue($"each call asks again rather than keeping the token ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 3);
+                because.ItsTrue("no request is sent with it", outcome.CallCount == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AskForOneTokenForConcurrentCalls()
+    {
+        When.A<ActorAuthClient>("shares one token request among 25 concurrent calls", (scenario) =>
+            {
+                ManualClock clock = new ManualClock(Start);
+                FakeHost host = new FakeHost(clock) { TokenDelay = TimeSpan.FromMilliseconds(300) };
+                BamClient client = Client(host, clock);
+                Task<IBamClientResponse>[] calls = Enumerable.Range(0, 25)
+                    .Select(index => Task.Run(() => client.ReceiveResponseAsync(Post(client, "call " + index))))
+                    .ToArray();
+                Task.WaitAll(calls);
+                return new ConcurrencyOutcome(
+                    host.TokenRequests.Count,
+                    host.Calls.Count,
+                    host.Calls.Select(call => call.Nonce).Distinct().Count(),
+                    host.Calls.Select(call => call.Bearer).Distinct().Count(),
+                    calls.All(call => call.Result.StatusCode == 200));
+            })
+            .TheTest
+            .ShouldPass<ConcurrencyOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"one token was asked for ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 1);
+                because.ItsTrue($"all 25 calls were sent ({outcome.CallCount})", outcome.CallCount == 25);
+                because.ItsTrue($"each carries its own nonce ({outcome.DistinctNonces})", outcome.DistinctNonces == 25);
+                because.ItsTrue($"all carry the one token ({outcome.DistinctBearers})", outcome.DistinctBearers == 1);
+                because.ItsTrue("every call succeeded", outcome.AllSucceeded);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseSettingsAHostWouldNotAccept()
+    {
+        When.A<ActorAuthClient>("refuses a client-token lifetime over five minutes or of zero, and a negative renewal margin", (scenario) =>
+            {
+                PrivateKeyProvider key = new PrivateKeyProvider(new EccKeyPair().PrivateKey.Value);
+                Uri host = new Uri(Host.ToString());
+                return new SettingsOutcome(
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(6) })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.Zero })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { RenewBefore = TimeSpan.FromSeconds(-1) })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(5) }).Dispose()));
+            })
+            .TheTest
+            .ShouldPass<SettingsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a six-minute lifetime is refused", outcome.TooLong == "options");
+                because.ItsTrue("a zero lifetime is refused", outcome.Zero == "options");
+                because.ItsTrue("a negative renewal margin is refused", outcome.NegativeRenew == "options");
+                because.ItsTrue("five minutes is allowed", outcome.FiveMinutes is null);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
     }
 
     private static IBamClientRequest Post(BamClient client, string body)
@@ -214,6 +365,14 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
     private sealed record ResendOutcome(IReadOnlyList<SentCall> Calls, int TokenRequestCount, int RecoveredStatus, int RefusedCallCount, int RefusedStatus, int FailedCallCount);
 
     private sealed record RefusalOutcome(int Status, int CallCount, bool GarbledThrew);
+
+    private sealed record OriginOutcome(IReadOnlyList<string> Refusals, int TokenRequestCount, int CallCount, int SameOriginStatus);
+
+    private sealed record ExpiryOutcome(IReadOnlyList<string> Thrown, int TokenRequestCount, int CallCount);
+
+    private sealed record ConcurrencyOutcome(int TokenRequestCount, int CallCount, int DistinctNonces, int DistinctBearers, bool AllSucceeded);
+
+    private sealed record SettingsOutcome(string? TooLong, string? Zero, string? NegativeRenew, string? FiveMinutes);
 
     private sealed record TokenRequestBody(string ClientToken);
 
@@ -260,9 +419,29 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
 
         internal string? TokenBody { get; init; }
 
-        internal IReadOnlyList<SentCall> Calls => _calls;
+        internal TimeSpan TokenDelay { get; init; }
 
-        internal IReadOnlyList<string> TokenRequests => _tokenRequests;
+        internal IReadOnlyList<SentCall> Calls
+        {
+            get
+            {
+                lock (_calls)
+                {
+                    return _calls.ToList();
+                }
+            }
+        }
+
+        internal IReadOnlyList<string> TokenRequests
+        {
+            get
+            {
+                lock (_tokenRequests)
+                {
+                    return _tokenRequests.ToList();
+                }
+            }
+        }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -270,9 +449,19 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             if (request.RequestUri!.AbsolutePath == "/actor/token")
             {
                 TokenRequestBody asked = System.Text.Json.JsonSerializer.Deserialize<TokenRequestBody>(body)!;
-                _tokenRequests.Add(asked.ClientToken);
+                int count;
+                lock (_tokenRequests)
+                {
+                    _tokenRequests.Add(asked.ClientToken);
+                    count = _tokenRequests.Count;
+                }
+
+                if (TokenDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(TokenDelay, cancellationToken);
+                }
                 string expires = (_clock.GetUtcNow() + TokenLifetime).ToString("o");
-                string answer = TokenBody ?? "{\"token\":\"server-token-" + _tokenRequests.Count + "\",\"expiresUtc\":\"" + expires + "\",\"keyFingerprint\":\"00\"}";
+                string answer = TokenBody ?? "{\"token\":\"server-token-" + count + "\",\"expiresUtc\":\"" + expires + "\",\"keyFingerprint\":\"00\"}";
                 return new HttpResponseMessage(TokenStatus) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
             }
 
@@ -286,8 +475,13 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             }
 
             string? nonce = request.Headers.TryGetValues(CanonicalRequest.NonceHeader, out IEnumerable<string>? values) ? values.First() : null;
-            _calls.Add(new SentCall(request.Headers.Authorization?.Parameter, proofHeaders, nonce, body));
-            HttpStatusCode status = _statuses.Count > 0 ? _statuses.Dequeue() : HttpStatusCode.OK;
+            HttpStatusCode status;
+            lock (_calls)
+            {
+                _calls.Add(new SentCall(request.Headers.Authorization?.Parameter, proofHeaders, nonce, body));
+                status = _statuses.Count > 0 ? _statuses.Dequeue() : HttpStatusCode.OK;
+            }
+
             return new HttpResponseMessage(status) { Content = new StringContent("done") };
         }
     }
