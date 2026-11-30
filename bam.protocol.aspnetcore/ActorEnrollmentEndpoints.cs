@@ -1,5 +1,6 @@
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Profile;
+using System.Globalization;
 using Bam.UserAccounts;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -20,6 +21,9 @@ public static class ActorEnrollmentEndpoints
     /// <summary>The default route prefix.</summary>
     public const string DefaultPrefix = "/actor";
 
+    /// <summary>The message a registration gets when a bounded key-set store is full (429).</summary>
+    public const string CapacityMessage = "Registration is not available right now; try again later.";
+
     /// <summary>
     /// Maps <c>{prefix}/register</c>, <c>{prefix}/challenge</c>, and <c>{prefix}/confirm</c>.
     /// </summary>
@@ -30,7 +34,7 @@ public static class ActorEnrollmentEndpoints
     {
         ArgumentNullException.ThrowIfNull(routes);
         RouteGroupBuilder group = routes.MapGroup(prefix).WithMetadata(new AnonymousAccessAttribute());
-        group.MapPost("/register", (ActorRegistrationRequest request, IPublicKeySetRegistrar registrar) => Register(request, registrar));
+        group.MapPost("/register", (HttpContext http, ActorRegistrationRequest request, IPublicKeySetRegistrar registrar) => Register(request, registrar, http));
         group.MapPost("/challenge", (ActorChallengeRequest request, IAccountConfirmation confirmation) => Challenge(request, confirmation));
         group.MapPost("/confirm", (ActorConfirmRequest request, IAccountConfirmation confirmation) => Confirm(request, confirmation));
         return group;
@@ -39,8 +43,10 @@ public static class ActorEnrollmentEndpoints
     /// <summary>Registers a key set for a handle.</summary>
     /// <param name="request">The handle and PEM material.</param>
     /// <param name="registrar">Admits key sets under the store's uniqueness and blocklist policy.</param>
-    /// <returns>200 with the registered handle, or the same generic 400 for every refusal (a taken handle, invalid key material, a revoked key).</returns>
-    public static IResult Register(ActorRegistrationRequest request, IPublicKeySetRegistrar registrar)
+    /// <param name="http">The request; when given, a 429 sets <c>Retry-After</c> on its response, in whole seconds until the
+    /// store's earliest key set expires (at least one). Set before the response starts.</param>
+    /// <returns>200 with the registered handle; 429 when a bounded store is full; otherwise the same generic 400 for every refusal (a taken handle, invalid key material, a revoked key).</returns>
+    public static IResult Register(ActorRegistrationRequest request, IPublicKeySetRegistrar registrar, HttpContext? http = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(registrar);
@@ -53,6 +59,16 @@ public static class ActorEnrollmentEndpoints
                 PublicEccKey = request.PublicEccKeyPem,
             });
             return Results.Ok(new ActorRegistrationResponse { KeySetHandle = registered.KeySetHandle });
+        }
+        catch (KeySetCapacityExceededException exception)
+        {
+            // A full store says nothing about the handle or its key, so it gets its own answer: the caller should retry later.
+            if (http != null && exception.RetryAfter is TimeSpan retryAfter)
+            {
+                long seconds = Math.Max(1L, (long)Math.Ceiling(retryAfter.TotalSeconds));
+                http.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
+            }
+            return Results.Json(new ActorAuthFailure { Messages = [CapacityMessage] }, statusCode: StatusCodes.Status429TooManyRequests);
         }
         catch (Exception exception) when (exception is KeySetRegistrationException || exception is InvalidOperationException || exception is ArgumentException)
         {
