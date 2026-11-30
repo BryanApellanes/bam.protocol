@@ -244,7 +244,11 @@ host's origin on the line after the version line, and the other six lines are ve
   codec) and IDNA 2008 (.NET, browsers) map some characters differently, `ß` for one, and would sign
   different bytes. A client that builds the audience from a Unicode host address converts it first, as
   the C# client does with `Uri.IdnHost`.
-- **An IPv6 address** is written in brackets, lower case and compressed: `http://[::1]:8080`.
+- **An IP address** is written in its one standard spelling: IPv4 as four plain decimal numbers
+  (`http://127.0.0.1:8080`), IPv6 in brackets, lower case and compressed as RFC 5952 describes
+  (`http://[::1]:8080`), with no zone id. Any other spelling (`http://127.1`, `http://0x7f.0.0.1`,
+  `http://[0:0:0:0:0:0:0:1]`) is refused rather than rewritten, so a client signing the text as written
+  never disagrees with the host.
 - The `audiences` and `refusedAudiences` lists in `request-proof-v2.json` pin these rules.
 - **The host checks it against its own configured origin** *(setting: `RequestProofAudience`)*,
   never against the request's `Host` header, so a proof made for another host fails even when the

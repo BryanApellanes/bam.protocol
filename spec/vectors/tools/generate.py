@@ -506,6 +506,11 @@ REFUSED_AUDIENCES = [
     ('empty user information', 'https://@www.bamapps.net'),
     ('a port with a leading zero', 'https://www.bamapps.net:0443'),
     ('a colon with no port', 'https://www.bamapps.net:'),
+    ('a short IPv4 spelling', 'http://127.1'),
+    ('a hexadecimal IPv4 spelling', 'http://0x7f.0.0.1'),
+    ('an IPv4 address with leading zeros', 'http://127.000.000.001'),
+    ('an uncompressed IPv6 address', 'http://[0:0:0:0:0:0:0:1]:8080'),
+    ('an IPv6 zone id', 'http://[fe80::1%25eth0]'),
 ]
 
 

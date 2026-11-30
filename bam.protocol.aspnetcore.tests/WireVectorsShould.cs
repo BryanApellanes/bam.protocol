@@ -462,7 +462,12 @@ public class WireVectorsShould : UnitTestMenuContainer
                 return new VectorOutcome(count, string.Join("; ", failures));
             })
             .TheTest
-            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 35))
+            .ShouldPass<VectorOutcome>((because, outcome) =>
+            {
+                // Exact: the file and this test change together, so a dropped entry should fail here.
+                because.ItsTrue($"the file held exactly its 41 vectors: {outcome.Checked} checked", outcome.Checked == 41);
+                because.ItsTrue("every vector was answered as recorded: " + outcome.Failures, outcome.Failures.Length == 0);
+            })
             .SoBeHappy()
             .UnlessItFailed();
     }

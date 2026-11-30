@@ -215,20 +215,17 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     badAudience = true;
                 }
 
-                bool internationalHost;
-                try
-                {
-                    new ActorAuthRequestDecorator(key, "ada", new Uri("https://bücher.example:8443/"), new ActorAuthRequestDecoratorOptions { ProofVersion = 2 }).Dispose();
-                    internationalHost = true;
-                }
-                catch (ArgumentException)
-                {
-                    internationalHost = false;
-                }
+                SentCall international = DecorateOne(actor, clock, new Uri("https://bücher.example:8443/"));
+                SentCall ipv6 = DecorateOne(actor, clock, new Uri("http://[::1]:8080/"));
+                DefaultAudienceOutcome defaults = new DefaultAudienceOutcome(
+                    VerifiesAs(international, actor, "https://xn--bcher-kva.example:8443"),
+                    VerifiesAs(international, actor, "https://xn--bcher-kva.example"),
+                    VerifiesAs(ipv6, actor, "http://[::1]:8080"),
+                    VerifiesAs(ipv6, actor, "http://[::1]"));
 
                 return new VersionTwoOutcome(plain.ProofVersion, two.ProofVersion,
                     VerifiesAs(two, actor, "http://host.test"), VerifiesAs(two, actor, "https://host.test"),
-                    VerifiesAs(overridden, actor, "https://www.bamapps.net"), unknown, badAudience, internationalHost);
+                    VerifiesAs(overridden, actor, "https://www.bamapps.net"), unknown, badAudience, defaults);
             })
             .TheTest
             .ShouldPass<VersionTwoOutcome>((because, outcome) =>
@@ -240,7 +237,10 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 because.ItsTrue("a configured audience is signed instead", outcome.OverrideVerifies);
                 because.ItsTrue("an unknown version is refused", outcome.UnknownVersion == "options");
                 because.ItsTrue("a version 2 audience that isn't an origin is refused", outcome.BadAudienceRefused);
-                because.ItsTrue("an internationalised host address gives a default audience in its xn-- form", outcome.InternationalHostAccepted);
+                because.ItsTrue("an internationalised host on port 8443 signs its xn-- form with the port", outcome.Defaults.InternationalWithPort);
+                because.ItsTrue("and not without the port", !outcome.Defaults.InternationalWithoutPort);
+                because.ItsTrue("an IPv6 host on port 8080 signs it in brackets with the port", outcome.Defaults.Ipv6WithPort);
+                because.ItsTrue("and not without the port", !outcome.Defaults.Ipv6WithoutPort);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -254,6 +254,28 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
         BamClient client = new BamClient(new JsonObjectDataEncoder(), Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
         client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
         return host.Calls.Single();
+    }
+
+    /// <summary>
+    /// Decorates one POST to <paramref name="hostAddress"/> with a version 2 decorator built for that address and no
+    /// configured audience, and returns what it put on the request, so the default audience is checked by what it signs.
+    /// </summary>
+    private static SentCall DecorateOne(EccKeyPair actor, ManualClock clock, Uri hostAddress)
+    {
+        FakeHost tokens = new FakeHost(clock);
+        ActorAuthRequestDecoratorOptions options = new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, TokenClient = new HttpClient(tokens), ProofVersion = 2 };
+        using ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(new PrivateKeyProvider(actor.PrivateKey.Value), "ada", hostAddress, options);
+        byte[] body = Encoding.UTF8.GetBytes("hello");
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, new Uri(hostAddress, "/things")) { Content = new ByteArrayContent(body) };
+        decorator.DecorateAsync(request, body).GetAwaiter().GetResult();
+        return new SentCall(request.Headers.Authorization?.Parameter, 0, Header(request, CanonicalRequest.NonceHeader), "hello",
+            Header(request, CanonicalRequest.ProofVersionHeader), Header(request, Bam.Web.Headers.BodySignature),
+            Header(request, CanonicalRequest.TimestampHeader), request.RequestUri!.PathAndQuery);
+    }
+
+    private static string? Header(HttpRequestMessage request, string name)
+    {
+        return request.Headers.TryGetValues(name, out IEnumerable<string>? values) ? values.First() : null;
     }
 
     private static bool VerifiesAs(SentCall call, EccKeyPair actor, string audience)
@@ -497,7 +519,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
         string? ProofVersion = null, string? Signature = null, string? Timestamp = null, string? Target = null);
 
     private sealed record VersionTwoOutcome(string? DefaultVersion, string? TwoVersion, bool VerifiesForHostOrigin, bool VerifiesForOtherScheme,
-        bool OverrideVerifies, string? UnknownVersion, bool BadAudienceRefused, bool InternationalHostAccepted);
+        bool OverrideVerifies, string? UnknownVersion, bool BadAudienceRefused, DefaultAudienceOutcome Defaults);
+
+    private sealed record DefaultAudienceOutcome(bool InternationalWithPort, bool InternationalWithoutPort, bool Ipv6WithPort, bool Ipv6WithoutPort);
 
     private sealed record SentOutcome(IReadOnlyList<SentCall> Calls, IReadOnlyList<string> TokenRequests);
 

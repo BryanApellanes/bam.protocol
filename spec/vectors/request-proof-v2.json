@@ -133,6 +133,26 @@
     {
       "name": "a colon with no port",
       "input": "https://www.bamapps.net:"
+    },
+    {
+      "name": "a short IPv4 spelling",
+      "input": "http://127.1"
+    },
+    {
+      "name": "a hexadecimal IPv4 spelling",
+      "input": "http://0x7f.0.0.1"
+    },
+    {
+      "name": "an IPv4 address with leading zeros",
+      "input": "http://127.000.000.001"
+    },
+    {
+      "name": "an uncompressed IPv6 address",
+      "input": "http://[0:0:0:0:0:0:0:1]:8080"
+    },
+    {
+      "name": "an IPv6 zone id",
+      "input": "http://[fe80::1%25eth0]"
     }
   ],
   "cases": [

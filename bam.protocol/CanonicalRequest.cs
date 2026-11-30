@@ -241,7 +241,16 @@ public static class CanonicalRequest
             return false;
         }
 
+        // The host must already be written as it canonicalises: "http://127.1", "http://0x7f.0.0.1",
+        // "http://[0:0::1]" and zone ids parse to another spelling, which a client that signs the text as written
+        // would not match.
         string host = uri.Host.ToLowerInvariant();
+        string writtenHost = portStart > authority.LastIndexOf(']') ? authority.Substring(0, portStart) : authority;
+        if (!string.Equals(writtenHost.ToLowerInvariant(), host, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         canonical = uri.IsDefaultPort
             ? uri.Scheme + "://" + host
             : uri.Scheme + "://" + host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
