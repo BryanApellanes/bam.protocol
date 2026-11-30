@@ -218,7 +218,8 @@ public static class CanonicalRequest
         }
 
         bool web = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal) || string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal);
-        if (!web || uri.UserInfo.Length > 0 || string.IsNullOrEmpty(uri.Host))
+        // A trailing dot names the same host but would canonicalise as a different origin, so it is refused.
+        if (!web || uri.UserInfo.Length > 0 || string.IsNullOrEmpty(uri.Host) || uri.Host.EndsWith('.'))
         {
             return false;
         }

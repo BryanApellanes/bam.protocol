@@ -8,6 +8,103 @@
     1,
     2
   ],
+  "audiences": [
+    {
+      "name": "already canonical",
+      "input": "https://www.bamapps.net",
+      "canonical": "https://www.bamapps.net"
+    },
+    {
+      "name": "upper-case scheme and host",
+      "input": "HTTPS://WWW.BamApps.NET",
+      "canonical": "https://www.bamapps.net"
+    },
+    {
+      "name": "a trailing slash",
+      "input": "https://www.bamapps.net/",
+      "canonical": "https://www.bamapps.net"
+    },
+    {
+      "name": "the default https port",
+      "input": "https://www.bamapps.net:443",
+      "canonical": "https://www.bamapps.net"
+    },
+    {
+      "name": "the default http port",
+      "input": "http://localhost:80/",
+      "canonical": "http://localhost"
+    },
+    {
+      "name": "a port that is not the default",
+      "input": "https://localhost:8443",
+      "canonical": "https://localhost:8443"
+    },
+    {
+      "name": "http on the https port keeps it",
+      "input": "http://localhost:443",
+      "canonical": "http://localhost:443"
+    },
+    {
+      "name": "an internationalised host",
+      "input": "https://b\u00fccher.example",
+      "canonical": "https://xn--bcher-kva.example"
+    },
+    {
+      "name": "an IPv4 address",
+      "input": "http://127.0.0.1:8080",
+      "canonical": "http://127.0.0.1:8080"
+    }
+  ],
+  "refusedAudiences": [
+    {
+      "name": "empty",
+      "input": ""
+    },
+    {
+      "name": "no scheme",
+      "input": "www.bamapps.net"
+    },
+    {
+      "name": "another scheme",
+      "input": "ftp://www.bamapps.net"
+    },
+    {
+      "name": "a path",
+      "input": "https://www.bamapps.net/app"
+    },
+    {
+      "name": "a double slash",
+      "input": "https://www.bamapps.net//"
+    },
+    {
+      "name": "an empty query",
+      "input": "https://www.bamapps.net/?"
+    },
+    {
+      "name": "a query",
+      "input": "https://www.bamapps.net?x=1"
+    },
+    {
+      "name": "an empty fragment",
+      "input": "https://www.bamapps.net/#"
+    },
+    {
+      "name": "user information",
+      "input": "https://user@www.bamapps.net"
+    },
+    {
+      "name": "leading whitespace",
+      "input": " https://www.bamapps.net"
+    },
+    {
+      "name": "a trailing line feed",
+      "input": "https://www.bamapps.net\n"
+    },
+    {
+      "name": "a trailing dot on the host",
+      "input": "https://www.bamapps.net."
+    }
+  ],
   "cases": [
     {
       "name": "a version 2 proof for this host",

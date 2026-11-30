@@ -235,7 +235,7 @@ public class RequestProofAudienceShould : UnitTestMenuContainer
                 {
                     "", "www.bamapps.net", "ftp://www.bamapps.net", "https://www.bamapps.net/app", "https://www.bamapps.net/?",
                     "https://www.bamapps.net/#", "https://www.bamapps.net?x=1", "https://user@www.bamapps.net", " https://www.bamapps.net",
-                    "https://www.bamapps.net\n", "https://www.bamapps.net//"
+                    "https://www.bamapps.net\n", "https://www.bamapps.net//", "https://www.bamapps.net.", "https://www.bamapps.net.:443/"
                 };
                 int refused = bad.Count(b => !CanonicalRequest.TryCanonicalOrigin(b, out string? unused));
                 return new OriginOutcome(string.Join(" ", good), refused, bad.Length);

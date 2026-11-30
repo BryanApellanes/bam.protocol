@@ -474,6 +474,46 @@ def messages():
         ],
     })
 
+AUDIENCES = [
+    ('already canonical', 'https://www.bamapps.net'),
+    ('upper-case scheme and host', 'HTTPS://WWW.BamApps.NET'),
+    ('a trailing slash', 'https://www.bamapps.net/'),
+    ('the default https port', 'https://www.bamapps.net:443'),
+    ('the default http port', 'http://localhost:80/'),
+    ('a port that is not the default', 'https://localhost:8443'),
+    ('http on the https port keeps it', 'http://localhost:443'),
+    ('an internationalised host', 'https://b\u00fccher.example'),
+    ('an IPv4 address', 'http://127.0.0.1:8080'),
+]
+
+REFUSED_AUDIENCES = [
+    ('empty', ''),
+    ('no scheme', 'www.bamapps.net'),
+    ('another scheme', 'ftp://www.bamapps.net'),
+    ('a path', 'https://www.bamapps.net/app'),
+    ('a double slash', 'https://www.bamapps.net//'),
+    ('an empty query', 'https://www.bamapps.net/?'),
+    ('a query', 'https://www.bamapps.net?x=1'),
+    ('an empty fragment', 'https://www.bamapps.net/#'),
+    ('user information', 'https://user@www.bamapps.net'),
+    ('leading whitespace', ' https://www.bamapps.net'),
+    ('a trailing line feed', 'https://www.bamapps.net\n'),
+    ('a trailing dot on the host', 'https://www.bamapps.net.'),
+]
+
+
+def canonical_origin(value):
+    # An independent reading of the spec's rules, so the C# implementation is checked against something it didn't write.
+    scheme, rest = value.split('://', 1)
+    scheme = scheme.lower()
+    authority = rest[:-1] if rest.endswith('/') else rest
+    assert '/' not in authority and '?' not in authority and '#' not in authority and '@' not in authority
+    host, _, port = authority.rpartition(':') if authority.count(':') == 1 else (authority, '', '')
+    host = host.lower().encode('idna').decode('ascii')
+    default = {'http': '80', 'https': '443'}[scheme]
+    return scheme + '://' + host + ('' if port in ('', default) else ':' + port)
+
+
 def request_proofs_v2():
     now = 1790000000
     audience = 'https://www.bamapps.net'
@@ -511,6 +551,8 @@ def request_proofs_v2():
         'signingKey': 'actor',
         'hostAudience': audience,
         'acceptedVersions': [1, 2],
+        'audiences': [{'name': name, 'input': value, 'canonical': canonical_origin(value)} for name, value in AUDIENCES],
+        'refusedAudiences': [{'name': name, 'input': value} for name, value in REFUSED_AUDIENCES],
         'cases': [
             proof('a version 2 proof for this host', True),
             proof('a version 1 proof while version 1 is still accepted', True, signed_for=None, version=None),

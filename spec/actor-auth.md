@@ -236,7 +236,8 @@ host's origin on the line after the version line, and the other six lines are ve
 - **The audience** is the host's origin in one canonical form: scheme (`http` or `https`) and host
   in lower case, an internationalised host in its `xn--` form, the port left out when it is the
   scheme's default, and nothing after the authority: `https://www.bamapps.net`, `https://localhost:8443`.
-  No path, query, fragment or user information.
+  No path, query, fragment or user information, and no trailing dot on the host. The `audiences` and
+  `refusedAudiences` lists in `request-proof-v2.json` pin these rules.
 - **The host checks it against its own configured origin** *(setting: `RequestProofAudience`)*,
   never against the request's `Host` header, so a proof made for another host fails even when the
   same key is admitted at both. The client signs the origin its operator says the host has; by

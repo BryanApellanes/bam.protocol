@@ -440,10 +440,29 @@ public class WireVectorsShould : UnitTestMenuContainer
                     }
                 }
 
+                foreach (AudienceVector audience in file.Audiences)
+                {
+                    count++;
+                    bool read = CanonicalRequest.TryCanonicalOrigin(audience.Input, out string? canonical);
+                    if (!read || canonical != audience.Canonical)
+                    {
+                        failures.Add($"audience {audience.Name}: {(read ? canonical : "refused")}, expected {audience.Canonical}");
+                    }
+                }
+
+                foreach (RefusedAudience refused in file.RefusedAudiences)
+                {
+                    count++;
+                    if (CanonicalRequest.TryCanonicalOrigin(refused.Input, out string? accepted))
+                    {
+                        failures.Add($"refused audience {refused.Name}: accepted as {accepted}");
+                    }
+                }
+
                 return new VectorOutcome(count, string.Join("; ", failures));
             })
             .TheTest
-            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 8))
+            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 29))
             .SoBeHappy()
             .UnlessItFailed();
     }
@@ -591,7 +610,11 @@ internal sealed record RefusedToken(string Name, string Key, string Token);
 
 internal sealed record ProofFile(long NowUnixSeconds, long? MaxAgeSeconds, string SigningKey, IReadOnlyList<ProofVector> Cases, IReadOnlyList<ProofVector> Replays);
 
-internal sealed record ProofV2File(long NowUnixSeconds, long MaxAgeSeconds, string SigningKey, string HostAudience, IReadOnlyList<int> AcceptedVersions, IReadOnlyList<ProofV2Vector> Cases);
+internal sealed record ProofV2File(long NowUnixSeconds, long MaxAgeSeconds, string SigningKey, string HostAudience, IReadOnlyList<int> AcceptedVersions, IReadOnlyList<ProofV2Vector> Cases, IReadOnlyList<AudienceVector> Audiences, IReadOnlyList<RefusedAudience> RefusedAudiences);
+
+internal sealed record AudienceVector(string Name, string Input, string Canonical);
+
+internal sealed record RefusedAudience(string Name, string Input);
 
 internal sealed record ProofV2Vector(string Name, string Method, string Target, string BodyHex, IReadOnlyDictionary<string, string> Headers, string SignedText, bool Verified);
 
