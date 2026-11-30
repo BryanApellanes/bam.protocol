@@ -180,13 +180,13 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
-    private static BamClient Client(FakeHost host, ManualClock clock, HostBinding? sendTo = null)
+    private static BamClient Client(FakeHost host, ManualClock clock, HostBinding? sendTo = null, HostBinding? decoratorFor = null)
     {
         EccKeyPair actor = new EccKeyPair();
         ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(
             new PrivateKeyProvider(actor.PrivateKey.Value),
             "ada",
-            new Uri(Host.ToString()),
+            new Uri((decoratorFor ?? Host).ToString()),
             new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, TokenClient = new HttpClient(host) });
         return new BamClient(new JsonObjectDataEncoder(), sendTo ?? Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
     }
@@ -198,7 +198,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             build();
             return null;
         }
-        catch (ArgumentOutOfRangeException refused)
+        catch (ArgumentException refused)
         {
             return refused.ParamName;
         }
@@ -231,6 +231,17 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     }
                 }
 
+                // The other direction: a decorator built for HTTPS, a client sending over HTTP.
+                BamClient downgraded = Client(host, clock, Host, new HostBinding("host.test", 443) { Ssl = true });
+                try
+                {
+                    downgraded.ReceiveResponseAsync(Post(downgraded, "hello")).GetAwaiter().GetResult();
+                }
+                catch (InvalidOperationException refused)
+                {
+                    refusals.Add(refused.Message);
+                }
+
                 BamClient sameOrigin = Client(host, clock, new HostBinding("HOST.TEST", 80));
                 int sameOriginStatus = sameOrigin.ReceiveResponseAsync(Post(sameOrigin, "hello")).GetAwaiter().GetResult().StatusCode;
 
@@ -239,8 +250,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<OriginOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"each of the three other origins is refused ({outcome.Refusals.Count})", outcome.Refusals.Count == 3);
+                because.ItsTrue($"each of the three other origins, and an HTTP client for an HTTPS decorator, is refused ({outcome.Refusals.Count})", outcome.Refusals.Count == 4);
                 because.ItsTrue("the refusal names both origins", outcome.Refusals.All(message => message.Contains("http://host.test", StringComparison.Ordinal)));
+                because.ItsTrue("an HTTP client is refused for an HTTPS decorator", outcome.Refusals.Count > 3 && outcome.Refusals[3].Contains("https://host.test", StringComparison.Ordinal));
                 because.ItsTrue("an HTTPS client is refused for an HTTP host", outcome.Refusals.Count > 1 && outcome.Refusals[1].Contains("https://host.test", StringComparison.Ordinal));
                 because.ItsTrue($"only the same-origin call asked for a token ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 1);
                 because.ItsTrue($"only the same-origin call was sent ({outcome.CallCount})", outcome.CallCount == 1);
@@ -280,6 +292,44 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 because.ItsTrue($"every call throws ActorAuthException ({string.Join(", ", outcome.Thrown)})", outcome.Thrown.All(name => name == nameof(ActorAuthException)));
                 because.ItsTrue($"each call asks again rather than keeping the token ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 3);
                 because.ItsTrue("no request is sent with it", outcome.CallCount == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseATokenAnswerThatHasAlreadyExpired()
+    {
+        When.A<ActorAuthClient>("refuses a token whose expiresUtc is now, earlier, or the earliest time there is, without sending", (scenario) =>
+            {
+                string[] expiries = { "2026-11-29T12:00:00Z", "2026-11-29T11:59:00Z", "0001-01-01T00:00:01Z" };
+                List<string> thrown = new List<string>();
+                int calls = 0;
+                foreach (string expiry in expiries)
+                {
+                    ManualClock clock = new ManualClock(Start);
+                    FakeHost host = new FakeHost(clock) { TokenBody = "{\"token\":\"t\",\"expiresUtc\":\"" + expiry + "\"}" };
+                    BamClient client = Client(host, clock);
+                    try
+                    {
+                        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+                        thrown.Add("none");
+                    }
+                    catch (ActorAuthException refused)
+                    {
+                        thrown.Add(refused.Message.Contains("Check the host's clock", StringComparison.Ordinal) ? "expired" : refused.Message);
+                    }
+
+                    calls += host.Calls.Count;
+                }
+
+                return new ExpiredOutcome(thrown, calls);
+            })
+            .TheTest
+            .ShouldPass<ExpiredOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"each answer is refused as expired ({string.Join(", ", outcome.Thrown)})", outcome.Thrown.Count == 3 && outcome.Thrown.All(reason => reason == "expired"));
+                because.ItsTrue("no request is sent with an expired token", outcome.CallCount == 0);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -328,7 +378,10 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(6) })),
                     Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.Zero })),
                     Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { RenewBefore = TimeSpan.FromSeconds(-1) })),
-                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(5) }).Dispose()));
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(5) }).Dispose()),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { TokenPath = "https://other.test/actor/token" })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { TokenPath = "//other.test/actor/token" })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { TokenPath = "/api/actor/token" }).Dispose()));
             })
             .TheTest
             .ShouldPass<SettingsOutcome>((because, outcome) =>
@@ -337,6 +390,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 because.ItsTrue("a zero lifetime is refused", outcome.Zero == "options");
                 because.ItsTrue("a negative renewal margin is refused", outcome.NegativeRenew == "options");
                 because.ItsTrue("five minutes is allowed", outcome.FiveMinutes is null);
+                because.ItsTrue("an absolute token path on another origin is refused", outcome.AbsoluteTokenPath == "options");
+                because.ItsTrue("a scheme-relative token path on another origin is refused", outcome.SchemeRelativeTokenPath == "options");
+                because.ItsTrue("a path under a path base on the host is allowed", outcome.PathBaseTokenPath is null);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -372,7 +428,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
 
     private sealed record ConcurrencyOutcome(int TokenRequestCount, int CallCount, int DistinctNonces, int DistinctBearers, bool AllSucceeded);
 
-    private sealed record SettingsOutcome(string? TooLong, string? Zero, string? NegativeRenew, string? FiveMinutes);
+    private sealed record SettingsOutcome(string? TooLong, string? Zero, string? NegativeRenew, string? FiveMinutes, string? AbsoluteTokenPath, string? SchemeRelativeTokenPath, string? PathBaseTokenPath);
+
+    private sealed record ExpiredOutcome(IReadOnlyList<string> Thrown, int CallCount);
 
     private sealed record TokenRequestBody(string ClientToken);
 

@@ -77,6 +77,14 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
         }
 
         _tokenEndpoint = new Uri(host, _options.TokenPath);
+        if (Uri.Compare(_tokenEndpoint, _host, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+        {
+            // An absolute or scheme-relative TokenPath would send the signed client token to another origin.
+            throw new ArgumentException(
+                $"The token path resolves to '{Origin(_tokenEndpoint)}', not this host's origin '{Origin(_host)}'. Give a path on the host.",
+                nameof(options));
+        }
+
         _ownsTokenClient = _options.TokenClient is null;
         _tokenClient = _options.TokenClient ?? new HttpClient();
     }
@@ -215,6 +223,15 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             // Without an expiry the token can't be renewed on time; a host whose JSON settings rename
             // expiresUtc answers this way.
             throw new ActorAuthException("The host's token answer carried no expiresUtc.", (int)response.StatusCode);
+        }
+
+        if (answer.ExpiresUtc.Value <= now)
+        {
+            // An already-expired token is useless, and keeping one would ask again on every call; a host whose clock
+            // is far behind answers this way.
+            throw new ActorAuthException(
+                $"The host's token answer expired at {answer.ExpiresUtc.Value:O}, at or before the request time {now:O}. Check the host's clock.",
+                (int)response.StatusCode);
         }
 
         return new ServerToken(answer.Token, answer.ExpiresUtc.Value);
