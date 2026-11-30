@@ -71,6 +71,47 @@ public class InvocationRequestShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void ClientInitializeAnInstanceMethodWithoutARegistry()
+    {
+        MethodInfo methodInfo = typeof(TestClass).GetMethod("TestMethod")!;
+        string operationIdentifier = OperationIdentifier.For(methodInfo);
+        TestClass instance = new TestClass() { Name = 16.RandomLetters() };
+
+        When.A<TestMethodInvocationRequest>("is client initialized for an instance method with no registry",
+            () => new TestMethodInvocationRequest(methodInfo),
+            (request) =>
+            {
+                request.ClientInitialize();
+
+                MethodInvocationRequest held = new MethodInvocationRequest(instance, "TestMethod", "first string", "second string");
+                held.ClientInitialize();
+
+                MethodInvocationRequest withRegistry = new MethodInvocationRequest(instance, "TestMethod", "first string", "second string");
+                withRegistry.ClientInitialize(new ServiceRegistry());
+
+                return new ClientInitializeOutcome(
+                    request.OperationIdentifier,
+                    request.SerializedContext,
+                    request.GetInstance() == null,
+                    held.OperationIdentifier,
+                    held.SerializedContext,
+                    withRegistry.SerializedContext);
+            })
+        .TheTest
+        .ShouldPass<ClientInitializeOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the operation identifier is set ({outcome.OperationIdentifier})", outcome.OperationIdentifier == operationIdentifier);
+            because.ItsTrue("no instance context is sent", outcome.SerializedContext == null);
+            because.ItsTrue("no instance is made on the client", outcome.InstanceIsNull);
+            because.ItsTrue("a request that holds an instance is identified too", outcome.HeldOperationIdentifier == operationIdentifier);
+            because.ItsTrue("and sends no instance context without a registry", outcome.HeldSerializedContext == null);
+            because.ItsTrue("a registry still captures the instance context", !string.IsNullOrEmpty(outcome.WithRegistrySerializedContext));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void ServerInitializeForMethodInfo()
     {
         Type type = typeof(TestClass);
@@ -184,4 +225,12 @@ public class InvocationRequestShould : UnitTestMenuContainer
         .SoBeHappy()
         .UnlessItFailed();
     }
+
+    private sealed record ClientInitializeOutcome(
+        string OperationIdentifier,
+        string? SerializedContext,
+        bool InstanceIsNull,
+        string HeldOperationIdentifier,
+        string? HeldSerializedContext,
+        string? WithRegistrySerializedContext);
 }

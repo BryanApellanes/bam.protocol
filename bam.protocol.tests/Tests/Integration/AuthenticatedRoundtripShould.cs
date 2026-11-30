@@ -154,4 +154,34 @@ public class AuthenticatedRoundtripShould : UnitTestMenuContainer
             server.Stop();
         }
     }
+
+    [UnitTest]
+    public async Task InvokeTypedInstanceMethodViaGenericClient()
+    {
+        string actorHandle = "test-typed-instance-invoke-actor";
+        var (server, sessionState, info) = await StartServerWithSession(actorHandle);
+
+        try
+        {
+            BamClient<TestEchoService> client = new BamClient<TestEchoService>(info.HttpHostBinding);
+            client.SessionState = sessionState;
+
+            // Shout is an instance method: the client sends no instance context and the server
+            // supplies the instance (bam.protocol#65).
+            string result = await client.InvokeAsync<string>("Shout", "hello");
+
+            Message.PrintLine($"Typed instance invoke result: {result}", ConsoleColor.Cyan);
+
+            if (result != "HELLO!")
+            {
+                throw new Exception($"Expected 'HELLO!' but got: {result}");
+            }
+
+            Message.PrintLine("Integration test PASSED: Typed instance-method invocation via BamClient<T> succeeded", ConsoleColor.Green);
+        }
+        finally
+        {
+            server.Stop();
+        }
+    }
 }

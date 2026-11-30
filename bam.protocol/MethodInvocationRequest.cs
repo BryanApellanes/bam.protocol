@@ -123,10 +123,18 @@ public class MethodInvocationRequest : IInvocationRequest
     }
 
     /// <summary>
-    /// Initializes the invocation request for a client to transmit to a server. Only necessary to capture instance context if required.
+    /// Initializes the invocation request for a client to transmit to a server: sets the
+    /// <see cref="OperationIdentifier"/>, and, only when a registry is given, captures the instance
+    /// context of a non-static method.
     /// </summary>
-    /// <param name="instanceProvider">The optional service registry used to resolve instances for non-static methods.</param>
-    /// <exception cref="InvalidOperationException">Thrown when the instance is null and no service registry is provided for a non-static method.</exception>
+    /// <param name="instanceProvider">
+    /// The registry used to resolve and serialize the instance of a non-static method. Leave it out
+    /// for a call the server dispatches itself: the request then carries no instance context
+    /// (<see cref="SerializedContext"/> stays null) and the server supplies the instance from its
+    /// own registry (bam.protocol#65). This holds for a request built with an instance in hand
+    /// (<c>new MethodInvocationRequest(instance, ...)</c>) too: without a registry that instance's state
+    /// is not sent, and the server's instance runs the call.
+    /// </param>
     public void ClientInitialize(ServiceRegistry? instanceProvider = null)
     {
         if (MethodInfo != null)
@@ -134,24 +142,20 @@ public class MethodInvocationRequest : IInvocationRequest
             this.OperationIdentifier = Bam.Protocol.OperationIdentifier.For(MethodInfo);
 
 
-            if (!MethodInfo.IsStatic)
+            if (!MethodInfo.IsStatic && instanceProvider != null)
             {
                 if (Instance == null)
                 {
-                    if (instanceProvider == null)
-                    {
-                        throw new InvalidOperationException("Instance is null and no ServiceRegistry provider was specified.");
-                    }
                     Type? type = MethodInfo.DeclaringType;
                     if (type != null)
                     {
-                        Instance = instanceProvider!.Get(type);
+                        Instance = instanceProvider.Get(type);
                     }
                 }
 
                 if (Instance != null)
                 {
-                    InvocationContextSerializer serializer = instanceProvider!.Get<InvocationContextSerializer>();
+                    InvocationContextSerializer serializer = instanceProvider.Get<InvocationContextSerializer>();
                     ContextSerializationFormat = serializer.Format;
                     SerializedContext = serializer.Serialize(Instance);
                 }
