@@ -138,6 +138,55 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseARedirectFromTheTokenEndpoint()
+    {
+        When.A<ActorAuthClient>("refuses a 3xx token answer, naming only the redirect's origin, and sends nothing", (scenario) =>
+            {
+                (HttpStatusCode Status, Uri? Location)[] answers =
+                {
+                    (HttpStatusCode.TemporaryRedirect, new Uri("https://evil.test/collect?k=1")),
+                    (HttpStatusCode.PermanentRedirect, new Uri("https://www.host.test/actor/token")),
+                    (HttpStatusCode.Found, new Uri("/elsewhere", UriKind.Relative)),
+                    (HttpStatusCode.MultipleChoices, null),
+                };
+                List<RedirectAnswer> seen = new List<RedirectAnswer>();
+                int calls = 0;
+                foreach ((HttpStatusCode status, Uri? location) in answers)
+                {
+                    ManualClock clock = new ManualClock(Start);
+                    FakeHost host = new FakeHost(clock) { TokenStatus = status, TokenLocation = location };
+                    BamClient client = Client(host, clock);
+                    try
+                    {
+                        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+                        seen.Add(new RedirectAnswer(0, "none"));
+                    }
+                    catch (ActorAuthException refused)
+                    {
+                        seen.Add(new RedirectAnswer(refused.StatusCode, refused.Message));
+                    }
+
+                    calls += host.Calls.Count;
+                }
+
+                return new RedirectOutcome(seen, calls);
+            })
+            .TheTest
+            .ShouldPass<RedirectOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("each redirect is refused with its status", outcome.Answers.Select(answer => answer.Status).SequenceEqual(new[] { 307, 308, 302, 300 }));
+                because.ItsTrue("each refusal says it was a redirect", outcome.Answers.All(answer => answer.Message.Contains("answered with a redirect", StringComparison.Ordinal)));
+                because.ItsTrue($"the refusal names the target's origin only ({outcome.Answers[0].Message})",
+                    outcome.Answers[0].Message.Contains("'https://evil.test'", StringComparison.Ordinal) && !outcome.Answers[0].Message.Contains("collect", StringComparison.Ordinal));
+                because.ItsTrue("a relative location is described, not echoed", outcome.Answers[2].Message.Contains("a path on the host", StringComparison.Ordinal));
+                because.ItsTrue("a redirect with no location says so", outcome.Answers[3].Message.Contains("no location", StringComparison.Ordinal));
+                because.ItsTrue("no request is sent", outcome.CallCount == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void SayWhenTheHostIssuesNoToken()
     {
         When.A<ActorAuthClient>("throws with the host's status when no token is issued, and sends nothing", (scenario) =>
@@ -432,6 +481,10 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
 
     private sealed record ExpiredOutcome(IReadOnlyList<string> Thrown, int CallCount);
 
+    private sealed record RedirectAnswer(int Status, string Message);
+
+    private sealed record RedirectOutcome(IReadOnlyList<RedirectAnswer> Answers, int CallCount);
+
     private sealed record TokenRequestBody(string ClientToken);
 
     private sealed class ManualClock : TimeProvider
@@ -477,6 +530,8 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
 
         internal string? TokenBody { get; init; }
 
+        internal Uri? TokenLocation { get; init; }
+
         internal TimeSpan TokenDelay { get; init; }
 
         internal IReadOnlyList<SentCall> Calls
@@ -520,7 +575,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 }
                 string expires = (_clock.GetUtcNow() + TokenLifetime).ToString("o");
                 string answer = TokenBody ?? "{\"token\":\"server-token-" + count + "\",\"expiresUtc\":\"" + expires + "\",\"keyFingerprint\":\"00\"}";
-                return new HttpResponseMessage(TokenStatus) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+                HttpResponseMessage tokenAnswer = new HttpResponseMessage(TokenStatus) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+                tokenAnswer.Headers.Location = TokenLocation;
+                return tokenAnswer;
             }
 
             int proofHeaders = 0;

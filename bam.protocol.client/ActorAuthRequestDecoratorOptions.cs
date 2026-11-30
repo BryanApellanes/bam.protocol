@@ -36,8 +36,14 @@ public sealed class ActorAuthRequestDecoratorOptions
     public TimeProvider Clock { get; set; } = TimeProvider.System;
 
     /// <summary>
-    /// Gets or sets the client used for the token endpoint. Null makes one. It is never the client the
-    /// decorated requests go through, so a token request is not itself decorated.
+    /// Gets or sets the client used for the token endpoint. Null makes one that does not follow redirects. It is
+    /// never the client the decorated requests go through, so a token request is not itself decorated.
     /// </summary>
+    /// <remarks>
+    /// A client given here must not follow redirects either (<c>HttpClientHandler.AllowAutoRedirect = false</c>):
+    /// a 307 or 308 from the token endpoint would resend the signed client token to another origin. A redirect
+    /// that reaches this class is refused. The same holds for the <c>HttpClient</c> of the <c>BamClient</c> the
+    /// decorator is attached to, whose requests carry the server token and the request proof.
+    /// </remarks>
     public HttpClient? TokenClient { get; set; }
 }

@@ -86,7 +86,9 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
         }
 
         _ownsTokenClient = _options.TokenClient is null;
-        _tokenClient = _options.TokenClient ?? new HttpClient();
+        // The client this class makes does not follow redirects: a 307 or 308 would resend the signed client token
+        // to whatever origin the Location header names (bam.protocol#132).
+        _tokenClient = _options.TokenClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
     }
 
     /// <inheritdoc />
@@ -194,6 +196,18 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             Content = new StringContent(requestJson, Encoding.UTF8, "application/json"),
         };
         using HttpResponseMessage response = await _tokenClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        int status = (int)response.StatusCode;
+        if (status >= 300 && status < 400)
+        {
+            // Following it would send the signed client token somewhere other than the configured host.
+            string target = response.Headers.Location is null
+                ? "no location"
+                : response.Headers.Location.IsAbsoluteUri ? $"'{Origin(response.Headers.Location)}'" : "a path on the host";
+            throw new ActorAuthException(
+                $"The host's token endpoint answered with a redirect ({status}) to {target}. The client token is not sent on; configure the host address the token endpoint answers on.",
+                status);
+        }
+
         if (!response.IsSuccessStatusCode)
         {
             // The host does not say which of its checks failed, and the body may not be JSON.
