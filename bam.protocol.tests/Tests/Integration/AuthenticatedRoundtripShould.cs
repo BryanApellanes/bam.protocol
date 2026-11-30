@@ -159,7 +159,7 @@ public class AuthenticatedRoundtripShould : UnitTestMenuContainer
     public async Task InvokeTypedInstanceMethodViaGenericClient()
     {
         string actorHandle = "test-typed-instance-invoke-actor";
-        var (server, sessionState, info) = await StartServerWithSession(actorHandle);
+        (BamServer server, ClientSessionState sessionState, BamServerInfo info) = await StartServerWithSession(actorHandle);
 
         try
         {
