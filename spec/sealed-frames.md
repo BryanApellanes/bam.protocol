@@ -1,9 +1,9 @@
 # Sealed frames
 
 **Status: draft. No host implements this yet.** It is written first so the C# host, bam.js and bam.py
-are built to one text. bam.protocol#116 tracks the C# side. It depends on bam.encryption#38 (the
-cipher, key derivation and key agreement) and on bam.protocol#112 (a request proof that names its
-host). Where this text leans on either, it says so.
+are built to one text. bam.protocol#116 tracks the C# side. It builds on bam.encryption#38 (the
+cipher, key derivation and key agreement, merged) and depends on bam.protocol#112
+(`BAM-REQUEST-PROOF-2`, a request proof that names its host). Where this text leans on either, it says so.
 
 [Actor auth](actor-auth.md) proves who sent a request and that it was not changed. It does not hide
 the request or the answer; TLS does that, between the client and whatever ends the TLS connection.
@@ -75,7 +75,9 @@ Content-Type: application/json
 - `clientPublicKey` is a P-256 key pair the client made for this session and uses for nothing
   else.
 - The request carries a bearer token and a request proof like any protected request. The proof is
-  the form that names its host (bam.protocol#112). A host does not accept the older form here.
+  a `BAM-REQUEST-PROOF-2` proof whose audience is the host's canonical origin (bam.protocol#112). A
+  host does not accept a `BAM-REQUEST-PROOF-1` proof here, even while it still accepts one
+  elsewhere.
 
 ```json
 {
@@ -107,9 +109,11 @@ BAM-SESSION-TRANSCRIPT-1
 <expires>
 ```
 
-- `audience` is the host's configured public origin, the same value the request proof names
-  (bam.protocol#112). The client uses the value it was configured with, not anything the host
-  sent. The host uses its own configuration, never the `Host` header.
+- `audience` is the host's canonical origin, the same value a `BAM-REQUEST-PROOF-2` proof names
+  (bam.protocol#112): `scheme://host[:port]`, scheme and host in lower case, the port left out when
+  it is the scheme's default, no path and no trailing slash (`https://www.bamapps.net`). The client
+  uses the value it was configured with, not anything the host sent. The host uses its own
+  configuration, never the `Host` header.
 - `actor key fingerprint` is the fingerprint of the actor's registered key, the `kfp` claim of the
   server token.
 - `clientPublicKey` and `serverPublicKey` are the base64url texts exactly as they went over the
@@ -185,7 +189,9 @@ Content-Type: application/bam-sealed+json
 ```
 
 - The plaintext is the body the request would have carried unsealed.
-- The request proof covers the sealed body, the bytes actually sent.
+- The request proof is a `BAM-REQUEST-PROOF-2` proof whose audience is the host's canonical origin.
+  Its body digest covers the sealed body, the bytes actually sent. That body names `sessionId`, so
+  the proof binds the session without a field of its own.
 - The session must belong to the actor the token names. A frame for another actor's session is
   refused.
 - An endpoint that accepts sealed requests answers with a sealed body: one frame,
