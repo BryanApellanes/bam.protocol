@@ -1,0 +1,147 @@
+using System.Text;
+using Bam.Protocol.Sealed;
+using Bam.Test;
+
+namespace Bam.Protocol.AspNetCore.Tests;
+
+/// <summary>
+/// The stateful end of a sealed session (bam.protocol#116): numbering, the one-way-only order, ending on the first bad
+/// frame, and the send limit.
+/// </summary>
+[UnitTestMenu("Sealed Channel Should", Selector = "sch")]
+public class SealedChannelShould : UnitTestMenuContainer
+{
+    private const string SessionId = "00112233445566778899aabbccddeeff";
+
+    [UnitTest]
+    public void CarryARequestAndAStreamedAnswer()
+    {
+        When.A<SealedChannelShould>("seals a request on the client, opens it on the host, and streams a three-frame answer back",
+            (test) =>
+            {
+                using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                SealedFrameOpenResult request = host.Open(client.Seal("application/json", true, Encoding.UTF8.GetBytes("{\"q\":1}")));
+                List<string> parts = new List<string>();
+                bool lastOnlyAtEnd = true;
+                for (int index = 0; index < 3; index++)
+                {
+                    bool last = index == 2;
+                    SealedFrameOpenResult part = client.Open(host.Seal("text/plain", last, Encoding.UTF8.GetBytes($"part{index}")));
+                    parts.Add(part.Opened ? Encoding.UTF8.GetString(part.Plaintext!) : part.Refusal.ToString());
+                    lastOnlyAtEnd &= part.Last == last;
+                }
+
+                return new ConversationOutcome(request.Opened ? Encoding.UTF8.GetString(request.Plaintext!) : request.Refusal.ToString(), string.Join(",", parts), lastOnlyAtEnd, client.Ended || host.Ended);
+            })
+            .TheTest
+            .ShouldPass<ConversationOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the host reads the request ({outcome.Request})", outcome.Request == "{\"q\":1}");
+                because.ItsTrue($"the client reads the stream in order ({outcome.Answer})", outcome.Answer == "part0,part1,part2");
+                because.ItsTrue("only the final frame says last", outcome.LastOnlyAtEnd);
+                because.ItsTrue("neither end ended the session", !outcome.EitherEnded);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void EndTheSessionOnAReplayedFrame()
+    {
+        When.A<SealedChannelShould>("refuses a repeated frame, ends the session, and refuses even a good frame after it",
+            (test) =>
+            {
+                using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                SealedFrame first = client.Seal("application/json", true, [1]);
+                SealedFrame second = client.Seal("application/json", true, [2]);
+                bool firstOpened = host.Open(first).Opened;
+                SealedFrameRefusal replay = host.Open(first).Refusal;
+                SealedFrameRefusal afterwards = host.Open(second).Refusal;
+                bool sealAfterEndThrows = false;
+                try
+                {
+                    host.Seal("application/json", true, [3]);
+                }
+                catch (InvalidOperationException)
+                {
+                    sealAfterEndThrows = true;
+                }
+
+                return new EndOutcome(firstOpened, replay, afterwards, host.Ended, sealAfterEndThrows);
+            })
+            .TheTest
+            .ShouldPass<EndOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the first frame opens", outcome.FirstOpened);
+                because.ItsTrue($"its replay is out of sequence ({outcome.Replay})", outcome.Replay == SealedFrameRefusal.OutOfSequence);
+                because.ItsTrue($"the next good frame is refused, the session having ended ({outcome.Afterwards})", outcome.Afterwards == SealedFrameRefusal.SessionEnded);
+                because.ItsTrue("the host reports the session ended", outcome.Ended);
+                because.ItsTrue("and will not seal on it", outcome.SealAfterEndThrows);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTheSessionForAFrameMeantForAnother()
+    {
+        When.A<SealedChannelShould>("refuses a frame naming another session without ending this one",
+            (test) =>
+            {
+                using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                SealedFrame frame = client.Seal("application/json", true, [1]);
+                SealedFrameRefusal misdirected = host.Open(frame with { SessionId = "ffeeddccbbaa99887766554433221100" }).Refusal;
+                bool stillOpens = host.Open(frame).Opened;
+                return new MisdirectedOutcome(misdirected, stillOpens);
+            })
+            .TheTest
+            .ShouldPass<MisdirectedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the misdirected frame is refused ({outcome.Refusal})", outcome.Refusal == SealedFrameRefusal.WrongSession);
+                because.ItsTrue("and the real one still opens", outcome.StillOpens);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void EndTheSessionWhenTheTagFails()
+    {
+        When.A<SealedChannelShould>("refuses a frame whose content type was changed, and ends the session",
+            (test) =>
+            {
+                using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                SealedFrame frame = client.Seal("application/json", true, [1]);
+                SealedFrameOpenResult changed = host.Open(frame with { ContentType = "text/plain" });
+                return new TamperOutcome(changed.Refusal, changed.Plaintext is null, host.Ended);
+            })
+            .TheTest
+            .ShouldPass<TamperOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the changed frame is tampered ({outcome.Refusal})", outcome.Refusal == SealedFrameRefusal.Tampered);
+                because.ItsTrue("and gives no plaintext", outcome.NoPlaintext);
+                because.ItsTrue("the session ends", outcome.Ended);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static SealedFrameKeys Keys()
+    {
+        return SealedFrameKeys.FromKeyBytes(
+            Convert.FromHexString("302d7e0b718ce1c0733a0e65628c7a921ccb823440eb1ef0746f3e26bcb0cb9c"),
+            Convert.FromHexString("ff4eb3ee00c513c47f7abd47e7f876747ab812d1377dbb2eccc166e421ece47a"));
+    }
+
+    private sealed record ConversationOutcome(string Request, string Answer, bool LastOnlyAtEnd, bool EitherEnded);
+
+    private sealed record EndOutcome(bool FirstOpened, SealedFrameRefusal Replay, SealedFrameRefusal Afterwards, bool Ended, bool SealAfterEndThrows);
+
+    private sealed record MisdirectedOutcome(SealedFrameRefusal Refusal, bool StillOpens);
+
+    private sealed record TamperOutcome(SealedFrameRefusal Refusal, bool NoPlaintext, bool Ended);
+}
