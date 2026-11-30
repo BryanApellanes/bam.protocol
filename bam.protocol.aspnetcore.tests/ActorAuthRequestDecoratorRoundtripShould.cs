@@ -64,13 +64,11 @@ public class ActorAuthRequestDecoratorRoundtripShould : UnitTestMenuContainer
 
                     using ActorAuthRequestDecorator asAlice = Decorator(alice, address, Audience);
                     BamClient<TestInvocationService> client = new BamClient<TestInvocationService>(host) { RequestDecorator = asAlice };
-                    // The typed client can only build an invocation of a static method today
-                    // (bam.protocol#65), so Ping goes through InvokeAsync and the instance methods are
-                    // sent as the same envelope through the client's request path.
+                    // Static and instance methods both go through InvokeAsync (instance methods since bam.protocol#65).
                     string ping = client.InvokeAsync<string>("Ping").GetAwaiter().GetResult();
-                    string echo = Post(client, Invocations.Envelope<TestInvocationService>("Echo", Invocations.Args(("text", "over http"))));
-                    string whoAmI = Post(client, Invocations.Envelope<TestInvocationService>("WhoAmI"));
-                    string again = Post(client, Invocations.Envelope<TestInvocationService>("Echo", Invocations.Args(("text", "again"))));
+                    string echo = client.InvokeAsync<string>("Echo", "over http").GetAwaiter().GetResult();
+                    string whoAmI = client.InvokeAsync<string>("WhoAmI").GetAwaiter().GetResult();
+                    string again = client.InvokeAsync<string>("Echo", "again").GetAwaiter().GetResult();
 
                     BamClient<TestInvocationService> bare = new BamClient<TestInvocationService>(host);
                     int bareStatus = StatusOf(() => bare.InvokeAsync<string>("Ping").GetAwaiter().GetResult());
@@ -95,9 +93,9 @@ public class ActorAuthRequestDecoratorRoundtripShould : UnitTestMenuContainer
             .ShouldPass<RoundtripOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"the typed client invokes the service ({outcome.Ping})", outcome.Ping == "pong");
-                because.ItsTrue($"a request with arguments is proved over its body ({outcome.Echo})", outcome.Echo == "200:\"Echo: over http\"");
-                because.ItsTrue($"the service sees the actor the host verified ({outcome.WhoAmI})", outcome.WhoAmI.StartsWith("200:\"alice@", StringComparison.Ordinal));
-                because.ItsTrue($"a later request is accepted on the kept token with a new proof ({outcome.Again})", outcome.Again == "200:\"Echo: again\"");
+                because.ItsTrue($"a request with arguments is proved over its body ({outcome.Echo})", outcome.Echo == "Echo: over http");
+                because.ItsTrue($"the service sees the actor the host verified ({outcome.WhoAmI})", outcome.WhoAmI.StartsWith("alice@", StringComparison.Ordinal));
+                because.ItsTrue($"a later request is accepted on the kept token with a new proof ({outcome.Again})", outcome.Again == "Echo: again");
                 because.ItsTrue($"a client with no decorator is refused with 401 ({outcome.BareStatus})", outcome.BareStatus == 401);
                 because.ItsTrue($"a key the host does not know gets no token ({outcome.StrangerTokenStatus})", outcome.StrangerTokenStatus == 401);
                 because.ItsTrue($"another audience gets no token ({outcome.WrongAudienceTokenStatus})", outcome.WrongAudienceTokenStatus == 401);
@@ -113,17 +111,6 @@ public class ActorAuthRequestDecoratorRoundtripShould : UnitTestMenuContainer
             "alice",
             host,
             new ActorAuthRequestDecoratorOptions { Audience = audience });
-    }
-
-    private static string Post(BamClient client, string envelope)
-    {
-        IBamClientRequest request = client.CreateRequestBuilder(BamClientProtocols.Http)
-            .Path("/invoke")
-            .HttpMethod(HttpMethods.POST)
-            .Content(envelope)
-            .Build();
-        IBamClientResponse response = client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
-        return response.StatusCode + ":" + response.Content;
     }
 
     private static int StatusOf(Action call)
