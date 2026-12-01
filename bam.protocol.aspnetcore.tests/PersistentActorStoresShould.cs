@@ -84,6 +84,42 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void CarryTheHostsProofSettingsThrough()
+    {
+        When.A<StoresScenario>("composes a host that accepts only version 2 proofs for its audience, then invokes with v2, v1 and another audience",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    ActorAuthenticationOptions versionTwo = ActorOptions() with { RequestProofAudience = Audience, AcceptedProofVersions = new[] { 2 } };
+                    RsaPublicPrivateKeyPair rsa = new RsaPublicPrivateKeyPair();
+                    EccKeyPair ecc = TestKeys.NewEcc();
+                    using RunningHost host = RunningHost.Start(dataRoot, versionTwo);
+                    host.Register("alice", rsa, ecc);
+                    host.Confirm("alice", rsa);
+                    string signedForUs = host.Client("alice", ecc, 2, Audience).InvokeAsync<string>("Ping").GetAwaiter().GetResult();
+                    int versionOne = InvocationStatusOf(() => host.Client("alice", ecc, 1, null).InvokeAsync<string>("Ping").GetAwaiter().GetResult());
+                    int elsewhere = InvocationStatusOf(() => host.Client("alice", ecc, 2, "https://elsewhere.test").InvokeAsync<string>("Ping").GetAwaiter().GetResult());
+                    return new ProofOutcome(signedForUs, versionOne, elsewhere);
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<ProofOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a version 2 proof for the host's audience is accepted ({outcome.SignedForUs})", outcome.SignedForUs == "pong");
+                because.ItsTrue($"a version 1 proof is refused when the host accepts only 2 ({outcome.VersionOneStatus})", outcome.VersionOneStatus == 401);
+                because.ItsTrue($"a proof for another audience is refused ({outcome.OtherAudienceStatus})", outcome.OtherAudienceStatus == 401);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void AdmitOnlyTheKeyAnActorConfirmedWith()
     {
         When.A<StoresScenario>("records a confirmation and asks about the confirmed key, another key, no key and a reload",
@@ -170,9 +206,22 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
-    private static ServiceRegistry Compose(string dataRoot)
+    private static ServiceRegistry Compose(string dataRoot, ActorAuthenticationOptions? actorOptions = null)
     {
-        return new ServiceRegistry().AddPersistentActorStores(StoreOptions(dataRoot), ActorOptions());
+        return new ServiceRegistry().AddPersistentActorStores(StoreOptions(dataRoot), actorOptions ?? ActorOptions());
+    }
+
+    private static int InvocationStatusOf(Action call)
+    {
+        try
+        {
+            call();
+            return 200;
+        }
+        catch (BamInvocationException refused)
+        {
+            return refused.StatusCode;
+        }
     }
 
     private static ActorStoreOptions StoreOptions(string dataRoot)
@@ -237,9 +286,9 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
 
         public Uri Address { get; }
 
-        public static RunningHost Start(string dataRoot)
+        public static RunningHost Start(string dataRoot, ActorAuthenticationOptions? actorOptions = null)
         {
-            ServiceRegistry actorStores = Compose(dataRoot);
+            ServiceRegistry actorStores = Compose(dataRoot, actorOptions);
             ServiceRegistry services = new ServiceRegistry();
             services.For<TestInvocationService>().Use<TestInvocationService>();
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
@@ -286,10 +335,13 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
             }
         }
 
-        public BamClient<TestInvocationService> Client(string handle, EccKeyPair ecc)
+        public BamClient<TestInvocationService> Client(string handle, EccKeyPair ecc, int proofVersion = 1, string? proofAudience = null)
         {
             ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(
-                new PrivateKeyProvider(ecc.PrivateKey.Value), handle, Address, new ActorAuthRequestDecoratorOptions { Audience = Audience });
+                new PrivateKeyProvider(ecc.PrivateKey.Value),
+                handle,
+                Address,
+                new ActorAuthRequestDecoratorOptions { Audience = Audience, ProofVersion = proofVersion, ProofAudience = proofAudience });
             _decorators.Add(decorator);
             return new BamClient<TestInvocationService>(new HostBinding(Address.Host, Address.Port)) { RequestDecorator = decorator };
         }
@@ -321,6 +373,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     }
 
     private sealed record StoresOutcome(string FirstWho, int UnconfirmedTokenStatus, string AfterRestart, bool SameServerKey, int ReRegisterStatus);
+
+    private sealed record ProofOutcome(string SignedForUs, int VersionOneStatus, int OtherAudienceStatus);
 
     private sealed record AdmissionOutcome(bool IsConfirmedAdmission, bool ReloadedConfirmed, bool NullAdmitted, bool StrangerAdmitted, bool RotationReplaces);
 
