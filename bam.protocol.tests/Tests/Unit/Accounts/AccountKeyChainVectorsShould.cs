@@ -1,0 +1,207 @@
+using System.Text;
+using System.Text.Json;
+using Bam.Protocol.Accounts;
+using Bam.Test;
+
+namespace Bam.Protocol.Tests.Unit.Accounts;
+
+/// <summary>
+/// Holds the C# account key chain to spec/vectors/account-key-chain.json, which spec/vectors/tools/generate.py writes
+/// independently of this code. The C# side passes only when the two implementations agree byte for byte.
+/// </summary>
+[UnitTestMenu("Account key chain vectors Should", Selector = "akcv")]
+public class AccountKeyChainVectorsShould : UnitTestMenuContainer
+{
+    [UnitTest]
+    public void VerifyTheVectorChainAndReachItsState()
+    {
+        When.A<AccountKeyChainVectorsShould>("verifies the vector chain from genesis and reads its state",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement root = document.RootElement;
+                List<byte[]> envelopes = new List<byte[]>();
+                int payloadsMatched = 0;
+                int hashesMatched = 0;
+                foreach (JsonElement item in root.GetProperty("chain").EnumerateArray())
+                {
+                    byte[] envelope = Convert.FromBase64String(item.GetProperty("envelopeBase64").GetString()!);
+                    envelopes.Add(envelope);
+                    AccountKeyCodecResult<AccountKeyEnvelope> decoded = AccountKeyEnvelopeCodec.Decode(envelope);
+                    byte[] payload = Encoding.UTF8.GetBytes(item.GetProperty("payloadText").GetString()!);
+                    AccountKeyCodecResult<AccountKeyEntry> entry = AccountKeyEntryCodec.Decode(payload);
+                    bool sameBytes = decoded.Succeeded && decoded.Value!.Payload.AsSpan().SequenceEqual(payload)
+                        && entry.Succeeded && AccountKeyEntryCodec.Encode(entry.Value!).Value!.AsSpan().SequenceEqual(payload)
+                        && AccountKeyEnvelopeCodec.Encode(decoded.Value!).Value!.AsSpan().SequenceEqual(envelope);
+                    payloadsMatched += sameBytes ? 1 : 0;
+                    hashesMatched += AccountKeyEnvelopeCodec.Hash(envelope) == item.GetProperty("hash").GetString() ? 1 : 0;
+                }
+
+                AccountKeyVerification verification = AccountChainBuilder.Verifier().Verify(new AccountKeyChain(envelopes));
+                AccountKeyState? state = (verification as AccountKeyVerification.Verified)?.State;
+                JsonElement expected = root.GetProperty("state");
+                List<string> statusMismatches = new List<string>();
+                foreach (JsonElement status in expected.GetProperty("keyStatus").EnumerateArray())
+                {
+                    AccountKeyStatus actual = state?.KeyStatusAt(status.GetProperty("fingerprint").GetString()!) ?? AccountKeyStatus.Unknown;
+                    bool same = actual.Kind.ToString() == status.GetProperty("kind").GetString()
+                        && actual.Role.ToString() == status.GetProperty("role").GetString()
+                        && actual.AddedSeq == status.GetProperty("addedSeq").GetInt64()
+                        && actual.Reason?.ToString() == NullableString(status.GetProperty("reason"))
+                        && actual.CompromisedSince == NullableLong(status.GetProperty("compromisedSince"))
+                        && actual.RemovedSeq == NullableLong(status.GetProperty("removedSeq"));
+                    if (!same)
+                    {
+                        statusMismatches.Add(status.GetProperty("fingerprint").GetString()![..12] + " " + actual);
+                    }
+                }
+
+                string devices = string.Join(",", state?.Devices.Keys.OrderBy(k => k, StringComparer.Ordinal) ?? Enumerable.Empty<string>());
+                string expectedDevices = string.Join(",", expected.GetProperty("currentDevices").EnumerateArray().Select(e => e.GetString()).OrderBy(k => k, StringComparer.Ordinal));
+                string links = string.Join(",", state?.Links.Keys ?? Enumerable.Empty<string>());
+                string expectedLinks = string.Join(",", expected.GetProperty("linkedDomainTags").EnumerateArray().Select(e => e.GetString()));
+                string recoveries = string.Join(",", state?.Recoveries.Select(r => r.RpTag) ?? Enumerable.Empty<string>());
+                string expectedRecoveries = string.Join(",", expected.GetProperty("recoveries").EnumerateArray().Select(e => e.GetProperty("rpTag").GetString()));
+                return new ChainOutcome(envelopes.Count, payloadsMatched, hashesMatched, verification.ToString(),
+                    state?.AccountId == root.GetProperty("accountId").GetString(),
+                    state?.HeadSeq == expected.GetProperty("headSeq").GetInt64() && state?.HeadHash == expected.GetProperty("headHash").GetString(),
+                    devices == expectedDevices, links == expectedLinks, recoveries == expectedRecoveries, string.Join("; ", statusMismatches));
+            })
+            .TheTest
+            .ShouldPass<ChainOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the vector chain verifies ({outcome.Verification})", outcome.Verification.StartsWith("Verified", StringComparison.Ordinal));
+                because.ItsTrue($"every payload and envelope decodes and re-encodes to its bytes ({outcome.PayloadsMatched}/{outcome.Entries})", outcome.PayloadsMatched == outcome.Entries && outcome.Entries == 10);
+                because.ItsTrue($"every envelope hashes to its vector ({outcome.HashesMatched}/{outcome.Entries})", outcome.HashesMatched == outcome.Entries);
+                because.ItsTrue("the account id is the genesis key's fingerprint", outcome.AccountMatches);
+                because.ItsTrue("the head seq and hash match", outcome.HeadMatches);
+                because.ItsTrue("the current devices match", outcome.DevicesMatch);
+                because.ItsTrue("the linked domains match", outcome.LinksMatch);
+                because.ItsTrue("the recovery passkeys match", outcome.RecoveriesMatch);
+                because.ItsTrue($"every key's status matches ({outcome.StatusMismatches})", outcome.StatusMismatches.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseEachRefusedChainWithItsCodeAndSeq()
+    {
+        When.A<AccountKeyChainVectorsShould>("verifies each refused vector chain",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                List<string> wrong = new List<string>();
+                int count = 0;
+                foreach (JsonElement item in document.RootElement.GetProperty("refusedChains").EnumerateArray())
+                {
+                    count++;
+                    IEnumerable<byte[]> envelopes = item.GetProperty("envelopesBase64").EnumerateArray().Select(e => Convert.FromBase64String(e.GetString()!));
+                    AccountKeyVerification verification = AccountChainBuilder.Verifier().Verify(new AccountKeyChain(envelopes));
+                    AccountKeyVerification.Refused? refused = verification as AccountKeyVerification.Refused;
+                    if (refused is null || refused.Code.ToString() != item.GetProperty("refusal").GetString() || refused.Seq != item.GetProperty("seq").GetInt64())
+                    {
+                        wrong.Add($"{item.GetProperty("name").GetString()}: {verification}");
+                    }
+                }
+
+                return new ListOutcome(count, string.Join(" | ", wrong));
+            })
+            .TheTest
+            .ShouldPass<ListOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 13);
+                because.ItsTrue($"each is refused with its code at its seq ({outcome.Wrong})", outcome.Wrong.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseEachMalformedPayloadAndEnvelope()
+    {
+        When.A<AccountKeyChainVectorsShould>("decodes each malformed payload and envelope",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                List<string> accepted = new List<string>();
+                int count = 0;
+                foreach (JsonElement item in document.RootElement.GetProperty("malformedPayloads").EnumerateArray())
+                {
+                    count++;
+                    if (AccountKeyEntryCodec.Decode(Encoding.UTF8.GetBytes(item.GetProperty("payloadText").GetString()!)).Succeeded)
+                    {
+                        accepted.Add(item.GetProperty("name").GetString()!);
+                    }
+                }
+
+                foreach (JsonElement item in document.RootElement.GetProperty("malformedEnvelopes").EnumerateArray())
+                {
+                    count++;
+                    if (AccountKeyEnvelopeCodec.Decode(Convert.FromBase64String(item.GetProperty("envelopeBase64").GetString()!)).Succeeded)
+                    {
+                        accepted.Add(item.GetProperty("name").GetString()!);
+                    }
+                }
+
+                return new ListOutcome(count, string.Join(" | ", accepted));
+            })
+            .TheTest
+            .ShouldPass<ListOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 17);
+                because.ItsTrue($"none of them decodes ({outcome.Wrong})", outcome.Wrong.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReadAndWriteTheWebAuthnEnvelopeLayout()
+    {
+        When.A<AccountKeyChainVectorsShould>("decodes the passkey envelope vector and encodes its parts again",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement vector = document.RootElement.GetProperty("webAuthnEnvelope");
+                byte[] encoded = Convert.FromBase64String(vector.GetProperty("envelopeBase64").GetString()!);
+                AccountKeyCodecResult<AccountKeyEnvelope> decoded = AccountKeyEnvelopeCodec.Decode(encoded);
+                AccountKeyEnvelope? envelope = decoded.Value;
+                AccountKeyEnvelope built = AccountKeyEnvelope.WebAuthn(
+                    Encoding.UTF8.GetBytes(vector.GetProperty("payloadText").GetString()!),
+                    Convert.FromBase64String(vector.GetProperty("authenticatorDataBase64").GetString()!),
+                    Convert.FromBase64String(vector.GetProperty("clientDataJsonBase64").GetString()!),
+                    Convert.FromBase64String(vector.GetProperty("signatureBase64").GetString()!),
+                    vector.GetProperty("rpId").GetString()!,
+                    Convert.FromHexString(vector.GetProperty("saltHex").GetString()!));
+                byte[]? reencoded = AccountKeyEnvelopeCodec.Encode(built).Value;
+                return new WebAuthnOutcome(envelope?.Kind == AccountKeySignatureKind.WebAuthn, envelope?.RpId, reencoded is not null && reencoded.AsSpan().SequenceEqual(encoded));
+            })
+            .TheTest
+            .ShouldPass<WebAuthnOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("it decodes as a WebAuthn envelope", outcome.IsWebAuthn);
+                because.ItsTrue($"with its RP id ({outcome.RpId})", outcome.RpId == "whoiam.is");
+                because.ItsTrue("and its parts encode to the same bytes", outcome.SameBytes);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "account-key-chain.json")));
+
+    private static string? NullableString(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetString();
+
+    private static long? NullableLong(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetInt64();
+
+    private sealed record ChainOutcome(int Entries, int PayloadsMatched, int HashesMatched, string Verification, bool AccountMatches, bool HeadMatches,
+        bool DevicesMatch, bool LinksMatch, bool RecoveriesMatch, string StatusMismatches);
+
+    private sealed record ListOutcome(int Count, string Wrong);
+
+    private sealed record WebAuthnOutcome(bool IsWebAuthn, string? RpId, bool SameBytes);
+}
