@@ -31,6 +31,7 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
     private readonly IPrivateKeyProvider _eccKey;
     private readonly string _handle;
     private readonly Uri _host;
+    private readonly string? _proofAudience;
     private readonly Uri _tokenEndpoint;
     private readonly ActorAuthRequestDecoratorOptions _options;
     private readonly HttpClient _tokenClient;
@@ -47,8 +48,10 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
     /// </param>
     /// <param name="options">The settings; null takes the defaults.</param>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// The client-token lifetime is not between zero and five minutes, or the renewal margin is negative.
+    /// The client-token lifetime is not between zero and five minutes, the renewal margin is negative, or the proof
+    /// version is not 1 or 2.
     /// </exception>
+    /// <exception cref="ArgumentException">The proof version is 2 and the audience is not an origin.</exception>
     public ActorAuthRequestDecorator(IPrivateKeyProvider eccKey, string handle, Uri host, ActorAuthRequestDecoratorOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(eccKey);
@@ -76,9 +79,46 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             throw new ArgumentOutOfRangeException(nameof(options), _options.RenewBefore, "The renewal margin cannot be negative.");
         }
 
+        if (!CanonicalRequest.KnownVersions.Contains(_options.ProofVersion))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), _options.ProofVersion, "The proof version must be 1 or 2.");
+        }
+
+        if (_options.ProofVersion == 2)
+        {
+            string audience = _options.ProofAudience ?? DefaultAudience(host);
+            if (!CanonicalRequest.TryCanonicalOrigin(audience, out _proofAudience))
+            {
+                throw new ArgumentException("A version 2 proof needs an audience that is an origin (for example https://www.bamapps.net); set ProofAudience to the host's configured RequestProofAudience.", nameof(options));
+            }
+        }
+
         _tokenEndpoint = new Uri(host, _options.TokenPath);
+        if (Uri.Compare(_tokenEndpoint, _host, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+        {
+            // An absolute or scheme-relative TokenPath would send the signed client token to another origin.
+            throw new ArgumentException(
+                $"The token path resolves to '{Origin(_tokenEndpoint)}', not this host's origin '{Origin(_host)}'. Give a path on the host.",
+                nameof(options));
+        }
+
         _ownsTokenClient = _options.TokenClient is null;
-        _tokenClient = _options.TokenClient ?? new HttpClient();
+        // The client this class makes does not follow redirects: a 307 or 308 would resend the signed client token
+        // to whatever origin the Location header names (bam.protocol#132).
+        _tokenClient = _options.TokenClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+    }
+
+    /// <summary>
+    /// The origin of the host address, written as a version 2 audience must be: an internationalised host in its
+    /// <c>xn--</c> form (<see cref="Uri.GetLeftPart"/> would keep it in Unicode), an IPv6 address in brackets, and no
+    /// user information or default port.
+    /// </summary>
+    private static string DefaultAudience(Uri host)
+    {
+        string name = host.HostNameType == UriHostNameType.IPv6 ? host.Host : host.IdnHost;
+        return host.IsDefaultPort
+            ? host.Scheme + "://" + name
+            : host.Scheme + "://" + name + ":" + host.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <inheritdoc />
@@ -102,7 +142,7 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
         ServerToken token = await GetTokenAsync(cancellationToken).ConfigureAwait(false);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Value);
         RequestProofSigner
-            .Sign(_eccKey, request.Method.Method, request.RequestUri, body, _options.Clock.GetUtcNow(), _options.ProofAlgorithm)
+            .Sign(_eccKey, request.Method.Method, request.RequestUri, body, _options.Clock.GetUtcNow(), _options.ProofAlgorithm, _options.ProofVersion, _proofAudience)
             .ApplyTo(request);
     }
 
@@ -186,6 +226,18 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             Content = new StringContent(requestJson, Encoding.UTF8, "application/json"),
         };
         using HttpResponseMessage response = await _tokenClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        int status = (int)response.StatusCode;
+        if (status >= 300 && status < 400)
+        {
+            // Following it would send the signed client token somewhere other than the configured host.
+            string target = response.Headers.Location is null
+                ? "no location"
+                : response.Headers.Location.IsAbsoluteUri ? $"'{Origin(response.Headers.Location)}'" : "a path on the host";
+            throw new ActorAuthException(
+                $"The host's token endpoint answered with a redirect ({status}) to {target}. The client token is not sent on; configure the host address the token endpoint answers on.",
+                status);
+        }
+
         if (!response.IsSuccessStatusCode)
         {
             // The host does not say which of its checks failed, and the body may not be JSON.
@@ -217,12 +269,22 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             throw new ActorAuthException("The host's token answer carried no expiresUtc.", (int)response.StatusCode);
         }
 
+        if (answer.ExpiresUtc.Value <= now)
+        {
+            // An already-expired token is useless, and keeping one would ask again on every call; a host whose clock
+            // is far behind answers this way.
+            throw new ActorAuthException(
+                $"The host's token answer expired at {answer.ExpiresUtc.Value:O}, at or before the request time {now:O}. Check the host's clock.",
+                (int)response.StatusCode);
+        }
+
         return new ServerToken(answer.Token, answer.ExpiresUtc.Value);
     }
 
     private static string Origin(Uri uri)
     {
-        return uri.IsAbsoluteUri ? uri.GetLeftPart(UriPartial.Authority) : uri.ToString();
+        // Scheme, host and port only: GetLeftPart(Authority) would keep any user:password@ a Location header carried.
+        return uri.IsAbsoluteUri ? uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) : uri.ToString();
     }
 
     private sealed record ServerToken(string Value, DateTimeOffset ExpiresUtc);

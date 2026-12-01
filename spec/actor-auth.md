@@ -173,7 +173,8 @@ A refused token answers `401` with the plain-text body `Authentication failed.`
 ## Request proof
 
 An endpoint that changes things requires a request proof as well as the token. By default that is
-every operation needing `Execute` access or more *(setting)*. A proof is four headers:
+every operation needing `Execute` access or more *(setting)*. A proof is four headers, and a fifth
+for version 2:
 
 | Header | Value |
 |---|---|
@@ -181,6 +182,7 @@ every operation needing `Execute` access or more *(setting)*. A proof is four he
 | `X-Bam-Body-Signature-Algorithm` | `SHA256WITHECDSA`. May be omitted. Compared without regard to case. |
 | `X-Bam-Timestamp` | Unix seconds, digits only, written without leading zeros. |
 | `X-Bam-Proof-Nonce` | 16 to 128 characters of `A-Z a-z 0-9 - _`, never used before with this key. |
+| `X-Bam-Proof-Version` | `2` for a version 2 proof. Absent means version 1; `1` may also be sent. Any other value is refused. |
 
 The canonical text is seven fields joined by a single line feed (`\n`), with no line feed at the
 end:
@@ -215,23 +217,67 @@ the client and the host breaks the proof the same way.
 
 A new proof is needed for every request, including a retry.
 
-**A proof does not name the host it is for.** The signed text holds no origin, and each host keeps
-its own record of used nonces, so a proof captured at one host verifies at another host that knows
-the same key, within the time window. Until that changes, do not use one key at hosts that do not
-trust each other. bam.protocol#112 adds a second version of the signed text that names the
-receiving host; this document and the vectors change with it.
+### Version 2: the proof names its host
+
+A version 1 proof does not name the host it is for. Each host keeps its own record of used nonces,
+so a version 1 proof captured at one host verifies at any other host that knows the same key, within
+the time window. Version 2 (bam.protocol#112) closes that: its canonical text has the receiving
+host's origin on the line after the version line, and the other six lines are version 1's, unchanged:
+
+    BAM-REQUEST-PROOF-2
+    <audience: the host's canonical origin>
+    <METHOD, upper case>
+    <path>
+    <query>
+    <timestamp>
+    <nonce>
+    <lowercase hex SHA-256 of the body bytes>
+
+- **The audience** is the host's origin in one canonical form: scheme (`http` or `https`) and host
+  in lower case, the port left out when it is the scheme's default, and nothing after the authority:
+  `https://www.bamapps.net`, `https://localhost:8443`. No path, query, fragment or user information
+  (not even an empty one, `https://@host`), no trailing dot on the host, and a port written without
+  leading zeros.
+- **The audience is ASCII.** An internationalised host is configured and signed in its `xn--` form
+  (`https://xn--bcher-kva.example`, not `https://bücher.example`), and a host refuses the Unicode
+  form at start-up. This keeps every client off IDNA altogether: IDNA 2003 (Python's built-in `idna`
+  codec) and IDNA 2008 (.NET, browsers) map some characters differently, `ß` for one, and would sign
+  different bytes. A client that builds the audience from a Unicode host address converts it first, as
+  the C# client does with `Uri.IdnHost`.
+- **An IP address** is written in its one standard spelling: IPv4 as four plain decimal numbers
+  (`http://127.0.0.1:8080`), IPv6 in brackets, lower case and compressed as RFC 5952 describes
+  (`http://[::1]:8080`), with no zone id. Any other spelling (`http://127.1`, `http://0x7f.0.0.1`,
+  `http://[0:0:0:0:0:0:0:1]`) is refused rather than rewritten, so a client signing the text as written
+  never disagrees with the host.
+- The `audiences` and `refusedAudiences` lists in `request-proof-v2.json` pin these rules.
+- **The host checks it against its own configured origin** *(setting: `RequestProofAudience`)*,
+  never against the request's `Host` header, so a proof made for another host fails even when the
+  same key is admitted at both. The client signs the origin its operator says the host has; by
+  default the C# client uses the origin of the address it was built with.
+- **The version is signed**, so the header cannot be used to downgrade a proof: a version 2 proof
+  sent without its header is checked as version 1 and fails, and so does a relabelled one.
+- **Which versions a host accepts** is a setting *(`AcceptedProofVersions`; unset means 1)*. The
+  rollover is: accept 1; accept 1 and 2 while clients move, during which the host logs a warning
+  for each key still signing version 1 (at most once an hour per key); then accept only 2. A proof in
+  a version the host does not accept is answered `401` with `Bam-Proof-Versions: <accepted, comma
+  separated>`. That header is for diagnosis: a client changes its proof version by configuration,
+  and never lowers it because a host's answer asked.
+
+Until a host accepts only version 2, do not use one key at hosts that do not trust each other.
 
 Answers when a proof is refused:
 
 | Status | Meaning | What to do |
 |---|---|---|
-| `401` | The proof is not acceptable: missing or malformed header, timestamp outside the window, signature does not verify, nonce already used. | Fix it. Check the clock first. |
+| `401` | The proof is not acceptable: missing or malformed header, timestamp outside the window, signature does not verify (including a version 2 proof made for another host), nonce already used. | Fix it. Check the clock first. |
+| `401` with `Bam-Proof-Versions` | The proof's version is not one this host accepts. | Configure the client for a version the host lists. |
 | `429` with `Retry-After` | This key has too many unexpired nonces recorded. | Wait, then send again with a new proof. |
 | `503` with `Retry-After` | The host cannot check or record proofs right now. | Wait, then send again with a new proof. |
 
 The body is a problem document (`application/problem+json`) whose `detail` says why.
 
-Vectors: `canonical-request.json`, `signatures.json`, `request-proof.json`, `csharp-produced.json`.
+Vectors: `canonical-request.json`, `signatures.json`, `request-proof.json`, `request-proof-v2.json`,
+`csharp-produced.json`.
 
 ## Invoking an operation
 
