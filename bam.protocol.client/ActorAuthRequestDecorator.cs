@@ -89,7 +89,7 @@ public sealed class ActorAuthRequestDecorator : IBamClientRequestDecorator, IDis
             string audience = _options.ProofAudience ?? DefaultAudience(host);
             if (!CanonicalRequest.TryCanonicalOrigin(audience, out _proofAudience))
             {
-                throw new ArgumentException("A version 2 proof needs an audience that is an origin (for example https://www.bamapps.net); set ProofAudience to the host's configured RequestProofAudience.", nameof(options));
+                throw new ArgumentException("A version 2 proof needs an audience that is an origin (for example https://www.bamapps.net); set ProofAudience to the host's configured RequestProofAudience (or the RequestProofAudiences entry this client calls it by).", nameof(options));
             }
         }
 

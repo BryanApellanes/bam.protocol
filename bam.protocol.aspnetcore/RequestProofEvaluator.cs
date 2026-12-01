@@ -174,12 +174,13 @@ public sealed class RequestProofEvaluator
         string? audience = null;
         if (proofVersion == 2)
         {
-            audience = AudienceFor(request);
+            audience = AudienceFor(request, out string reached);
             if (audience is null)
             {
                 // Refused before the signature is checked and long before the nonce: nothing is spent, and the same
-                // headers still verify at the host they were signed for.
-                return RequestProofResult.Failed($"Request proof failed: this request's origin is not one this host answers to ({AudiencesText()}). A proof can only be signed for one of those.");
+                // headers still verify at the host they were signed for. Naming the origin the request reached the host
+                // as tells an operator behind a proxy whether the original scheme and host are being forwarded.
+                return RequestProofResult.Failed($"Request proof failed: this request reached the host as {reached}, which is not an origin this host answers to ({AudiencesText()}). A proof can only be signed for one of those; behind a proxy, forward the original scheme and host.");
             }
         }
 
@@ -291,8 +292,15 @@ public sealed class RequestProofEvaluator
     /// whatever the request says. With several, the entry equal to the origin built from the request's scheme and
     /// <c>Host</c> header, or null when there is none: the request only chooses among configured origins, never adds one.
     /// </summary>
-    private string? AudienceFor(HttpRequest request)
+    /// <param name="request">The request.</param>
+    /// <param name="reached">
+    /// For a refusal message: the canonical origin the request reached the host as, or a description when there is none.
+    /// Only a canonical origin is echoed, which is plain ASCII with no spaces, so a crafted Host header can't put text of
+    /// its choosing in the reason.
+    /// </param>
+    private string? AudienceFor(HttpRequest request, out string reached)
     {
+        reached = string.Empty;
         if (_audiences.Length == 1)
         {
             return _audiences[0];
@@ -300,14 +308,17 @@ public sealed class RequestProofEvaluator
 
         if (!request.Host.HasValue || string.IsNullOrEmpty(request.Scheme))
         {
+            reached = "a request with no Host header";
             return null;
         }
 
         if (!CanonicalRequest.TryCanonicalOrigin(request.Scheme + "://" + request.Host.Value, out string? origin))
         {
+            reached = "an invalid origin";
             return null;
         }
 
+        reached = origin!;
         return _audiences.FirstOrDefault(a => string.Equals(a, origin, StringComparison.Ordinal));
     }
 
