@@ -312,6 +312,170 @@ public class RequestProofAudienceShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void CheckEachRequestAgainstTheListedAudienceItsHostPicks()
+    {
+        EccKeyPair pair = TestKeys.NewEcc();
+        When.A<RequestProofAudienceShould>("sends proofs for host A and host B to a host that lists both, at each hostname",
+            () => this,
+            _ =>
+            {
+                RequestProofEvaluator both = TwoAudienceHost();
+                RequestProofHeaders forA = Sign(pair, 2, HostA);
+                RequestProofHeaders forB = Sign(pair, 2, HostB);
+                // Each proof goes to the wrong hostname first: if that refusal had claimed the nonce, the right one would fail.
+                RequestProofResult aAtB = EvaluateAt(both, pair, forA, "https", "www.whoiam.is");
+                RequestProofResult aAtA = EvaluateAt(both, pair, forA, "https", "www.bamapps.net");
+                RequestProofResult bAtA = EvaluateAt(both, pair, forB, "https", "www.bamapps.net");
+                RequestProofResult bAtB = EvaluateAt(both, pair, forB, "https", "www.whoiam.is");
+                RequestProofResult aAgain = EvaluateAt(both, pair, forA, "https", "www.bamapps.net");
+                return new TwoAudienceOutcome(aAtA.Success, aAtB.Success, aAtB.Failure, aAtB.Reason ?? string.Empty, bAtB.Success, bAtA.Success, bAtA.Reason ?? string.Empty, aAgain.Success);
+            })
+            .TheTest
+            .ShouldPass<TwoAudienceOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a proof for A is refused at B", !outcome.AAtB);
+                because.ItsTrue("as an invalid proof (401)", outcome.AAtBFailure == RequestProofFailure.Invalid);
+                because.ItsTrue($"naming B's audience ({outcome.AAtBReason})", outcome.AAtBReason.Contains(HostB, StringComparison.Ordinal));
+                because.ItsTrue("then the same headers verify at A: the refusal at B spent no nonce", outcome.AAtA);
+                because.ItsTrue("a proof for B is refused at A", !outcome.BAtA && outcome.BAtAReason.Contains(HostA, StringComparison.Ordinal));
+                because.ItsTrue("and verifies at B", outcome.BAtB);
+                because.ItsTrue("a verified proof still can't be replayed", !outcome.AAgain);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseARequestWhoseOriginIsNotListed()
+    {
+        EccKeyPair pair = TestKeys.NewEcc();
+        When.A<RequestProofAudienceShould>("sends a proof to a host listing A and B under a third hostname, over http, and with no Host header",
+            () => this,
+            _ =>
+            {
+                RequestProofEvaluator both = TwoAudienceHost();
+                RequestProofHeaders forA = Sign(pair, 2, HostA);
+                RequestProofResult other = EvaluateAt(both, pair, forA, "https", "www.example.com");
+                RequestProofResult plain = EvaluateAt(both, pair, forA, "http", "www.bamapps.net");
+                RequestProofResult noHost = EvaluateAt(both, pair, forA, "https", null);
+                RequestProofResult thenAtA = EvaluateAt(both, pair, forA, "https", "www.bamapps.net");
+                RequestProofHeaders forOther = Sign(pair, 2, "https://www.example.com");
+                RequestProofResult signedForOther = EvaluateAt(both, pair, forOther, "https", "www.example.com");
+                RequestProofResult invalid = EvaluateAt(both, pair, forA, "https", "www.bamapps.net:99999");
+                return new UnlistedOutcome(other.Success, other.Failure, other.Reason ?? string.Empty, plain.Success, plain.Reason ?? string.Empty, noHost.Success, noHost.Reason ?? string.Empty,
+                    invalid.Reason ?? string.Empty, thenAtA.Success, signedForOther.Success);
+            })
+            .TheTest
+            .ShouldPass<UnlistedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a request to an unlisted hostname is refused", !outcome.Other && outcome.OtherFailure == RequestProofFailure.Invalid);
+                because.ItsTrue($"with a reason naming the listed audiences ({outcome.OtherReason})",
+                    outcome.OtherReason.Contains(HostA, StringComparison.Ordinal) && outcome.OtherReason.Contains(HostB, StringComparison.Ordinal));
+                because.ItsTrue($"and the origin the request reached the host as ({outcome.OtherReason})", outcome.OtherReason.Contains("https://www.example.com", StringComparison.Ordinal));
+                because.ItsTrue($"the right hostname over the wrong scheme is refused, naming the origin it arrived as ({outcome.PlainReason})",
+                    !outcome.Plain && outcome.PlainReason.Contains("http://www.bamapps.net", StringComparison.Ordinal));
+                because.ItsTrue($"a request with no Host header is refused, saying so ({outcome.NoHostReason})", !outcome.NoHost && outcome.NoHostReason.Contains("no Host header", StringComparison.Ordinal));
+                because.ItsTrue($"an origin that can't be canonicalised is refused without echoing it ({outcome.InvalidReason})",
+                    outcome.InvalidReason.Contains("an invalid origin", StringComparison.Ordinal) && !outcome.InvalidReason.Contains("99999", StringComparison.Ordinal));
+                because.ItsTrue("none of those spent the nonce", outcome.ThenAtA);
+                because.ItsTrue("and a proof signed for the unlisted origin itself is refused there too", !outcome.SignedForOther);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void PickTheListedAudienceFromTheCanonicalFormOfTheRequestOrigin()
+    {
+        EccKeyPair pair = TestKeys.NewEcc();
+        When.A<RequestProofAudienceShould>("sends proofs under a mixed-case Host with the default port, and to a listed origin on a non-default port",
+            () => this,
+            _ =>
+            {
+                RequestProofEvaluator withPort = Evaluators.Create(new FixedClock(Now), new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 2 }, RequestProofAudiences = new[] { HostA, "https://localhost:5001" } });
+                bool mixedCase = EvaluateAt(TwoAudienceHost(), pair, Sign(pair, 2, HostA), "https", "WWW.BamApps.net:443").Success;
+                bool nonDefault = EvaluateAt(withPort, pair, Sign(pair, 2, "https://localhost:5001"), "https", "localhost:5001").Success;
+                bool wrongPort = EvaluateAt(withPort, pair, Sign(pair, 2, "https://localhost:5001"), "https", "localhost:5002").Success;
+                return new CanonicalHostOutcome(mixedCase, nonDefault, wrongPort);
+            })
+            .TheTest
+            .ShouldPass<CanonicalHostOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a mixed-case Host with the default port picks the listed origin and verifies", outcome.MixedCaseDefaultPort);
+                because.ItsTrue("a listed origin on a non-default port is picked by a Host carrying that port", outcome.NonDefaultPort);
+                because.ItsTrue("and another port is not that origin", !outcome.WrongPort);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void TreatAListOfOneLikeTheSingleAudience()
+    {
+        EccKeyPair pair = TestKeys.NewEcc();
+        When.A<RequestProofAudienceShould>("sends a proof for A to hosts configured with A alone, as the single setting and as a list of one, under a rewritten Host",
+            () => this,
+            _ =>
+            {
+                RequestProofEvaluator single = Host(new[] { 2 }, HostA);
+                RequestProofEvaluator listOfOne = Evaluators.Create(new FixedClock(Now), new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 2 }, RequestProofAudiences = new[] { HostA } });
+                bool atSingle = EvaluateAt(single, pair, Sign(pair, 2, HostA), "http", "internal-backend:8080").Success;
+                bool atList = EvaluateAt(listOfOne, pair, Sign(pair, 2, HostA), "http", "internal-backend:8080").Success;
+                bool bAtList = EvaluateAt(listOfOne, pair, Sign(pair, 2, HostB), "https", "www.whoiam.is").Success;
+                return new ListOfOneOutcome(atSingle, atList, bAtList);
+            })
+            .TheTest
+            .ShouldPass<ListOfOneOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the single audience ignores the Host header, as before", outcome.AtSingle);
+                because.ItsTrue("so does a list of one", outcome.AtList);
+                because.ItsTrue("and it still refuses a proof for another origin, whatever Host says", !outcome.BAtList);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseToStartWithAmbiguousAudiences()
+    {
+        When.A<RequestProofAudienceShould>("starts hosts with both audience settings, a repeated origin, a bad entry and a good list",
+            () => this,
+            _ =>
+            {
+                string? both = StartUpError(new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 2 }, RequestProofAudience = HostA, RequestProofAudiences = new[] { HostB } });
+                string? repeated = StartUpError(new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 2 }, RequestProofAudiences = new[] { HostA, "HTTPS://WWW.BamApps.net:443/" } });
+                string? bad = StartUpError(new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 2 }, RequestProofAudiences = new[] { HostA, "https://www.whoiam.is/app" } });
+                string? good = StartUpError(new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 1, 2 }, RequestProofAudiences = new[] { HostA, HostB } });
+                string? listWithoutVersionTwo = StartUpError(new ActorAuthenticationOptions { RequestProofAudiences = new[] { HostA, HostB } });
+                return new AmbiguousOutcome(both, repeated, bad, good, listWithoutVersionTwo);
+            })
+            .TheTest
+            .ShouldPass<AmbiguousOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"setting both refuses to start ({outcome.Both})", outcome.Both is not null && outcome.Both.Contains("not both", StringComparison.Ordinal));
+                because.ItsTrue($"an origin listed twice once canonical refuses to start ({outcome.Repeated})", outcome.Repeated is not null && outcome.Repeated.Contains("more than once", StringComparison.Ordinal));
+                because.ItsTrue("an entry with a path refuses to start", outcome.Bad is not null && outcome.Bad.Contains("RequestProofAudiences", StringComparison.Ordinal));
+                because.ItsTrue("a list of distinct origins starts", outcome.Good is null);
+                because.ItsTrue("and a list is ignored while version 2 is off, like the single setting", outcome.ListWithoutVersionTwo is null);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static RequestProofEvaluator TwoAudienceHost()
+    {
+        return Evaluators.Create(new FixedClock(Now), new ActorAuthenticationOptions { AcceptedProofVersions = new[] { 2 }, RequestProofAudiences = new[] { HostA, HostB } });
+    }
+
+    private static RequestProofResult EvaluateAt(RequestProofEvaluator evaluator, EccKeyPair pair, RequestProofHeaders proof, string scheme, string? host)
+    {
+        DefaultHttpContext context = Requests.WithEndpoint().WithBody("{}").At("POST", "/actor-api/hello", "?lang=en").WithProof(proof);
+        context.Request.Scheme = scheme;
+        context.Request.Host = host is null ? default(HostString) : new HostString(host);
+        return evaluator.EvaluateAsync(context.Request, pair.PublicPem).GetAwaiter().GetResult();
+    }
+
     private static RequestProofEvaluator Host(int[] versions, string? audience)
     {
         return Evaluators.Create(new FixedClock(Now), new ActorAuthenticationOptions { AcceptedProofVersions = versions, RequestProofAudience = audience });
@@ -354,6 +518,17 @@ public class RequestProofAudienceShould : UnitTestMenuContainer
             return true;
         }
     }
+
+    private sealed record TwoAudienceOutcome(bool AAtA, bool AAtB, RequestProofFailure AAtBFailure, string AAtBReason, bool BAtB, bool BAtA, string BAtAReason, bool AAgain);
+
+    private sealed record UnlistedOutcome(bool Other, RequestProofFailure OtherFailure, string OtherReason, bool Plain, string PlainReason, bool NoHost, string NoHostReason,
+        string InvalidReason, bool ThenAtA, bool SignedForOther);
+
+    private sealed record CanonicalHostOutcome(bool MixedCaseDefaultPort, bool NonDefaultPort, bool WrongPort);
+
+    private sealed record ListOfOneOutcome(bool AtSingle, bool AtList, bool BAtList);
+
+    private sealed record AmbiguousOutcome(string? Both, string? Repeated, string? Bad, string? Good, string? ListWithoutVersionTwo);
 
     private sealed record ReplayOutcome(bool Version1AtA, bool Version1AtB, bool Version2AtA, bool Version2AtB, RequestProofFailure Version2AtBFailure, string Version2AtBReason);
 

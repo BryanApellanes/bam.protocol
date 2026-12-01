@@ -131,10 +131,26 @@ public sealed record ActorAuthenticationOptions
     /// This host's canonical origin, the audience a version 2 request proof must be signed for (bam.protocol#112), for
     /// example <c>https://www.bamapps.net</c>. It is compared with the origin the client signed, never with the request's
     /// <c>Host</c> header, so a proof made for another host fails here even when the same key is admitted at both.
-    /// Required when <see cref="AcceptedProofVersions"/> includes 2; it must be an origin (see
-    /// <see cref="CanonicalRequest.CanonicalOrigin"/>), and is compared in canonical form.
+    /// Required when <see cref="AcceptedProofVersions"/> includes 2, unless <see cref="RequestProofAudiences"/> is set
+    /// instead; it must be an origin (see <see cref="CanonicalRequest.CanonicalOrigin"/>), and is compared in canonical
+    /// form. With this single audience the request's <c>Host</c> header plays no part, so a proxy that rewrites it is fine.
     /// </summary>
     public string? RequestProofAudience { get; init; }
+
+    /// <summary>
+    /// The origins this host answers to, for a host reachable under more than one name (bam.protocol#142). Use it instead
+    /// of <see cref="RequestProofAudience"/>, never with it. Each entry must be an origin and is compared in canonical
+    /// form; two entries that are the same origin once canonical refuse start-up.
+    /// <para>
+    /// Per request, the origin built from the request's scheme and <c>Host</c> header only picks an entry from this
+    /// list: the proof is then checked against that entry. A request whose origin is not listed is refused, so an origin
+    /// not on the list can never be signed for. Behind a proxy, forward the original scheme and host
+    /// (<c>ForwardedHeadersOptions</c>), or no entry will match. A list of one behaves exactly like
+    /// <see cref="RequestProofAudience"/> and ignores the <c>Host</c> header.
+    /// </para>
+    /// </summary>
+    /// <remarks>No default list, for the reason given on <see cref="AcceptedProofVersions"/>.</remarks>
+    public IReadOnlyList<string>? RequestProofAudiences { get; init; }
 
     /// <summary>
     /// The canonical-request versions this host accepts in request proofs: 1, 2, or both. Unset (null or empty) means 1,

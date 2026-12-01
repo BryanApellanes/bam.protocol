@@ -33,7 +33,7 @@ public sealed class RequestProofEvaluator
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastCapacityWarning = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastVersion1Warning = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.Ordinal);
     private readonly HashSet<int> _acceptedVersions;
-    private readonly string? _audience;
+    private readonly string[] _audiences = Array.Empty<string>();
     private long _lastUnavailableError = long.MinValue;
 
     /// <summary>Creates the evaluator.</summary>
@@ -45,8 +45,9 @@ public sealed class RequestProofEvaluator
     /// <exception cref="InvalidOperationException">
     /// The maximum age is not positive or exceeds <see cref="MaximumMaxAge"/>; the retry-after is not positive or
     /// exceeds <see cref="MaximumRetryAfter"/>; <see cref="ActorAuthenticationOptions.AcceptedProofVersions"/>
-    /// lists a version other than 1 or 2 (unset means 1); or it includes 2 without an origin in
-    /// <see cref="ActorAuthenticationOptions.RequestProofAudience"/>.
+    /// lists a version other than 1 or 2 (unset means 1); or it includes 2 and the audiences are not exactly one of
+    /// <see cref="ActorAuthenticationOptions.RequestProofAudience"/> or <see cref="ActorAuthenticationOptions.RequestProofAudiences"/>,
+    /// each entry an origin, with no two the same once canonical.
     /// </exception>
     public RequestProofEvaluator(IRequestProof proof, IRequestProofNonceStore nonces, ActorAuthenticationOptions options, TimeProvider? clock = null, ILogger<RequestProofEvaluator>? logger = null)
     {
@@ -72,12 +73,7 @@ public sealed class RequestProofEvaluator
         _acceptedVersions = new HashSet<int>(versions);
         if (_acceptedVersions.Contains(2))
         {
-            if (!CanonicalRequest.TryCanonicalOrigin(options.RequestProofAudience, out string? audience))
-            {
-                throw new InvalidOperationException("ActorAuth:AcceptedProofVersions includes 2, so ActorAuth:RequestProofAudience must be this host's origin, for example https://www.bamapps.net (no path, query or fragment).");
-            }
-
-            _audience = audience;
+            _audiences = ConfiguredAudiences(options);
         }
 
         _proof = proof;
@@ -175,12 +171,25 @@ public sealed class RequestProofEvaluator
             return RequestProofResult.Failed("Request proof failed: only an origin-form request target can carry a proof.");
         }
 
+        string? audience = null;
+        if (proofVersion == 2)
+        {
+            audience = AudienceFor(request, out string reached);
+            if (audience is null)
+            {
+                // Refused before the signature is checked and long before the nonce: nothing is spent, and the same
+                // headers still verify at the host they were signed for. Naming the origin the request reached the host
+                // as tells an operator behind a proxy whether the original scheme and host are being forwarded.
+                return RequestProofResult.Failed($"Request proof failed: this request reached the host as {reached}, which is not an origin this host answers to ({AudiencesText()}). A proof can only be signed for one of those; behind a proxy, forward the original scheme and host.");
+            }
+        }
+
         KeyValuePair<string, string> target = CanonicalRequest.SplitTarget(requestTarget);
         string bodyDigest = await DigestBodyAsync(request).ConfigureAwait(false);
         string canonical;
         try
         {
-            canonical = CanonicalRequest.Compose(proofVersion, proofVersion == 2 ? _audience : null, request.Method, target.Key, target.Value, timestamp, nonce!, bodyDigest);
+            canonical = CanonicalRequest.Compose(proofVersion, audience, request.Method, target.Key, target.Value, timestamp, nonce!, bodyDigest);
         }
         catch (ArgumentException)
         {
@@ -190,7 +199,7 @@ public sealed class RequestProofEvaluator
         if (!_proof.Verify(canonical, signature, algorithm, eccPublicKeyPem))
         {
             return proofVersion == 2
-                ? RequestProofResult.Failed($"Request proof failed: the signature does not verify over this request for this host's audience ({_audience}) with the registered ECC key. A proof signed for another host fails here.")
+                ? RequestProofResult.Failed($"Request proof failed: the signature does not verify over this request for this host's audience ({audience}) with the registered ECC key. A proof signed for another host fails here.")
                 : RequestProofResult.Failed("Request proof failed: the signature does not verify over this request with the registered ECC key.");
         }
 
@@ -238,6 +247,86 @@ public sealed class RequestProofEvaluator
         }
     }
 
+    /// <summary>
+    /// Reads and checks the configured audiences: exactly one of the single setting and the list, each an origin, no
+    /// two the same once canonical. Returned in canonical form, in the order configured.
+    /// </summary>
+    private static string[] ConfiguredAudiences(ActorAuthenticationOptions options)
+    {
+        bool single = !string.IsNullOrWhiteSpace(options.RequestProofAudience);
+        bool list = options.RequestProofAudiences is { Count: > 0 };
+        if (single && list)
+        {
+            throw new InvalidOperationException("Set ActorAuth:RequestProofAudience or ActorAuth:RequestProofAudiences, not both.");
+        }
+
+        if (!single && !list)
+        {
+            throw new InvalidOperationException("ActorAuth:AcceptedProofVersions includes 2, so ActorAuth:RequestProofAudience must be this host's origin, for example https://www.bamapps.net (no path, query or fragment), or ActorAuth:RequestProofAudiences must list its origins.");
+        }
+
+        IEnumerable<string?> configured = single ? new string?[] { options.RequestProofAudience } : (IEnumerable<string?>)options.RequestProofAudiences!;
+        List<string> audiences = new List<string>();
+        foreach (string? entry in configured)
+        {
+            if (!CanonicalRequest.TryCanonicalOrigin(entry, out string? canonical))
+            {
+                throw new InvalidOperationException(single
+                    ? "ActorAuth:AcceptedProofVersions includes 2, so ActorAuth:RequestProofAudience must be this host's origin, for example https://www.bamapps.net (no path, query or fragment)."
+                    : "Every entry in ActorAuth:RequestProofAudiences must be an origin, for example https://www.bamapps.net (no path, query or fragment).");
+            }
+
+            if (audiences.Contains(canonical!, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException($"ActorAuth:RequestProofAudiences lists {canonical} more than once (compared in canonical form).");
+            }
+
+            audiences.Add(canonical!);
+        }
+
+        return audiences.ToArray();
+    }
+
+    /// <summary>
+    /// The audience a version 2 proof on this request must be signed for. With one configured audience, that one,
+    /// whatever the request says. With several, the entry equal to the origin built from the request's scheme and
+    /// <c>Host</c> header, or null when there is none: the request only chooses among configured origins, never adds one.
+    /// </summary>
+    /// <param name="request">The request.</param>
+    /// <param name="reached">
+    /// For a refusal message: the canonical origin the request reached the host as, or a description when there is none.
+    /// Only a canonical origin is echoed, which is plain ASCII with no spaces, so a crafted Host header can't put text of
+    /// its choosing in the reason.
+    /// </param>
+    private string? AudienceFor(HttpRequest request, out string reached)
+    {
+        reached = string.Empty;
+        if (_audiences.Length == 1)
+        {
+            return _audiences[0];
+        }
+
+        if (!request.Host.HasValue || string.IsNullOrEmpty(request.Scheme))
+        {
+            reached = "a request with no Host header";
+            return null;
+        }
+
+        if (!CanonicalRequest.TryCanonicalOrigin(request.Scheme + "://" + request.Host.Value, out string? origin))
+        {
+            reached = "an invalid origin";
+            return null;
+        }
+
+        reached = origin!;
+        return _audiences.FirstOrDefault(a => string.Equals(a, origin, StringComparison.Ordinal));
+    }
+
+    private string AudiencesText()
+    {
+        return string.Join(", ", _audiences);
+    }
+
     private string AcceptedVersionsText()
     {
         return string.Join(" and ", _acceptedVersions.OrderBy(v => v).Select(v => v.ToString(CultureInfo.InvariantCulture)));
@@ -263,7 +352,7 @@ public sealed class RequestProofEvaluator
 
         if (_lastVersion1Warning.TryUpdate(scope, tick, last))
         {
-            _logger.LogWarning("Request proof accepted in version 1 from signing key {KeyFingerprint}; this host also accepts version 2 (audience {Audience}). Move the client to version 2 before version 1 is turned off.", scope, _audience);
+            _logger.LogWarning("Request proof accepted in version 1 from signing key {KeyFingerprint}; this host also accepts version 2 (audience {Audience}). Move the client to version 2 before version 1 is turned off.", scope, AudiencesText());
         }
     }
 
