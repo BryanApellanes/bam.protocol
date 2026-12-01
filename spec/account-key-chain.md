@@ -159,7 +159,9 @@ valid from genesis. `compromisedSince` governs only signatures made outside the 
 request proofs, process certificates). A signature's own date is never trusted for this, since the
 holder of a stolen key can write any date: such a signature counts only with a trusted domain's
 `BAM-RECEIPT-1` receipt whose receipt time is before `compromisedSince` (threeheadz-tracker#45, SKIP
-certificates; receipts arrive in part D). If a stolen key wrote entries before it was removed, the remedy is a later entry that
+certificates; receipts arrive in part D). A `retired` key is the same with the removal as the
+boundary: what it signed outside the chain counts only with a receipt timed before the domain accepted the entry that
+removed it. If a stolen key wrote entries before it was removed, the remedy is a later entry that
 undoes each one (`unlink`, `remove-recovery`, `remove-device`), signed by a key that is still current.
 
 ### State
@@ -183,6 +185,9 @@ The codes are:
 - `SoftwareKeyCannotAddDevice`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
 - `NotYetSupported`.
+
+A refusal of the whole chain (`EmptyChain`, `TooManyEntries`) reports seq -1; every other refusal
+reports the seq of the entry refused.
 
 A host returns the code and logs it with the account id's first characters and the seq, never the
 payload.

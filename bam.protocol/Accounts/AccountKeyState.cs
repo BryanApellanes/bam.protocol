@@ -54,7 +54,7 @@ public enum AccountKeyRole
 /// <param name="AddedSeq">The seq of the entry that listed the key, or -1 when unknown.</param>
 /// <param name="Reason">Why it was removed, when removed.</param>
 /// <param name="CompromisedSince">For a compromised key, the Unix time in seconds since which it may have been in
-/// someone else's hands.</param>
+/// someone else's hands. Chain entries the key wrote stand until a later entry undoes them; what it signed outside the chain counts only with a trusted domain's <c>BAM-RECEIPT-1</c> timed before that, never by its own date.</param>
 /// <param name="RemovedSeq">The seq of the entry that removed it, when removed. A later <c>mark-compromised</c> doesn't
 /// change it.</param>
 public sealed record AccountKeyStatus(AccountKeyStatusKind Kind, AccountKeyRole Role, long AddedSeq, AccountKeyRemovalReason? Reason, long? CompromisedSince, long? RemovedSeq)

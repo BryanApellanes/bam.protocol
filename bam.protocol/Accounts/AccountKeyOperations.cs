@@ -47,7 +47,7 @@ public enum AccountKeyRemovalReason
     /// <summary>Taken out of use. What it signed before stays valid.</summary>
     Retired = 1,
 
-    /// <summary>Possibly in someone else's hands since a stated time. What it signed after that time doesn't count.</summary>
+    /// <summary>Possibly in someone else's hands since a stated time. Chain entries it wrote stand until a later entry undoes them; what it signed outside the chain counts only with a trusted domain's <c>BAM-RECEIPT-1</c> timed before that, never by its own date.</summary>
     Compromised = 2,
 }
 
@@ -97,7 +97,7 @@ public sealed record AddDeviceOperation(AccountDeviceKey Device) : AccountKeyOpe
 /// <param name="Fingerprint">The device key's fingerprint.</param>
 /// <param name="Reason">Why it was removed.</param>
 /// <param name="CompromisedSince">For <see cref="AccountKeyRemovalReason.Compromised"/>, the Unix time in seconds since
-/// which it may have been in someone else's hands; null for <see cref="AccountKeyRemovalReason.Retired"/>.</param>
+/// which it may have been in someone else's hands; null for <see cref="AccountKeyRemovalReason.Retired"/>. Chain entries the key wrote stand until a later entry undoes them; what it signed outside the chain counts only with a trusted domain's <c>BAM-RECEIPT-1</c> timed before that, never by its own date.</param>
 public sealed record RemoveDeviceOperation(string Fingerprint, AccountKeyRemovalReason Reason, long? CompromisedSince) : AccountKeyOperation
 {
     /// <inheritdoc />
