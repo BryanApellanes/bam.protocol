@@ -531,8 +531,8 @@ public static class AccountKeyEntryCodec
     /// <summary>
     /// A name: 1 to <see cref="MaximumNameLength"/> Unicode scalar values (not UTF-16 units, not bytes), whose first and
     /// last are not Unicode White_Space (U+0009-000D, U+0020, U+0085, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F,
-    /// U+205F, U+3000; exactly what <see cref="Rune.IsWhiteSpace"/> reports). Lone surrogates never get this far: the
-    /// payload is strict UTF-8.
+    /// U+205F, U+3000; exactly what <see cref="Rune.IsWhiteSpace"/> reports). On encode, this is where a lone surrogate
+    /// is refused; on decode, strict UTF-8 refuses it first.
     /// </summary>
     private static bool IsName(string name)
     {

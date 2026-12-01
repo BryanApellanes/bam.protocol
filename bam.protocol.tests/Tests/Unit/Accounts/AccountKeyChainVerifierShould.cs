@@ -274,7 +274,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 because.ItsTrue($"so does reset-devices ({outcome.Reset})", outcome.Reset == "NotYetSupported@1");
                 because.ItsTrue($"a device signature in a passkey envelope is refused ({outcome.WrongKind})", outcome.WrongKind == "WrongSignatureKind@1");
                 because.ItsTrue($"an empty chain is refused ({outcome.Empty})", outcome.Empty == "EmptyChain@-1");
-                because.ItsTrue($"a chain over the entry limit is refused ({outcome.TooMany})", outcome.TooMany == "TooManyEntries@2");
+                because.ItsTrue($"a chain over the entry limit is refused ({outcome.TooMany})", outcome.TooMany == "TooManyEntries@-1");
                 because.ItsTrue($"an envelope over the byte limit is refused ({outcome.TooLarge})", outcome.TooLarge == "EnvelopeTooLarge@0");
                 because.ItsTrue("limits out of range refuse to build a verifier", outcome.BadOptionsThrow);
             })

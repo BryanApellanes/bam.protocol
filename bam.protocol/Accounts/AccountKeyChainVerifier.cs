@@ -89,7 +89,7 @@ public sealed class AccountKeyChainVerifier
 
         if (envelopes.Count > _options.MaximumEntries)
         {
-            return Refuse(AccountKeyRefusal.TooManyEntries, _options.MaximumEntries, $"The chain has {envelopes.Count} entries; at most {_options.MaximumEntries} are allowed.");
+            return Refuse(AccountKeyRefusal.TooManyEntries, -1, $"The chain has {envelopes.Count} entries; at most {_options.MaximumEntries} are allowed.");
         }
 
         AccountKeyState? state = null;

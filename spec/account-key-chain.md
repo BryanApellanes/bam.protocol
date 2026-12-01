@@ -20,8 +20,10 @@ signature normalized to low S, and the rest of the assertion pinned so that no p
 
 An entry is a [`TaggedPayload`](../../bam.encryption/bam.encryption/DeviceKeys/TaggedPayload.cs)
 with the tag `BAM-ACCOUNT-KEY-1`. That means UTF-8 text: the tag, then one field per line, joined by
-a line feed (`0x0A`), with no line feed at the end and no control character inside a field. Each field
-is `key:value`. The fields come in this order, and no others:
+a line feed (`0x0A`), with no line feed at the end and no control character inside a field (general
+category Cc: U+0000 to U+001F and U+007F to U+009F). Only U+000A separates lines: U+2028, U+2029 and
+U+0085 are not line breaks here, so a reader splits on U+000A alone, never with a library's
+"split lines". Each field is `key:value`. The fields come in this order, and no others:
 
 ```
 account:<account id>
@@ -154,8 +156,10 @@ passkey can add one (part C).
 **Removal never rewrites history.** Removing a key, or marking it compromised, never undoes an entry
 already in the chain, including entries the key wrote after its `compromisedSince`. The chain stays
 valid from genesis. `compromisedSince` governs only signatures made outside the chain (profiles,
-request proofs, process certificates): a relying party refuses those when they're dated at or after
-that time. If a stolen key wrote entries before it was removed, the remedy is a later entry that
+request proofs, process certificates). A signature's own date is never trusted for this, since the
+holder of a stolen key can write any date: such a signature counts only with a trusted domain's
+`BAM-RECEIPT-1` receipt whose receipt time is before `compromisedSince` (threeheadz-tracker#45, SKIP
+certificates; receipts arrive in part D). If a stolen key wrote entries before it was removed, the remedy is a later entry that
 undoes each one (`unlink`, `remove-recovery`, `remove-device`), signed by a key that is still current.
 
 ### State
