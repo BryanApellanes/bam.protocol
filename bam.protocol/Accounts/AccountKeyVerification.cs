@@ -1,0 +1,132 @@
+namespace Bam.Protocol.Accounts;
+
+/// <summary>
+/// Why an account key chain was refused. A host shows the code to the client and logs it with the seq.
+/// </summary>
+public enum AccountKeyRefusal
+{
+    /// <summary>The chain has no entries.</summary>
+    EmptyChain = 1,
+
+    /// <summary>The chain has more entries than <see cref="AccountKeyChainOptions.MaximumEntries"/>.</summary>
+    TooManyEntries = 2,
+
+    /// <summary>An envelope is larger than <see cref="AccountKeyChainOptions.MaximumEnvelopeBytes"/>.</summary>
+    EnvelopeTooLarge = 3,
+
+    /// <summary>An envelope doesn't decode (<see cref="AccountKeyEnvelopeCodec"/>).</summary>
+    MalformedEnvelope = 4,
+
+    /// <summary>A payload doesn't decode (<see cref="AccountKeyEntryCodec"/>).</summary>
+    MalformedEntry = 5,
+
+    /// <summary>An entry's seq isn't its position: a gap, a repeat, or entries out of order.</summary>
+    SeqOutOfOrder = 6,
+
+    /// <summary>An entry names a different account, or the genesis entry's account isn't its own key's fingerprint.</summary>
+    WrongAccount = 7,
+
+    /// <summary>An entry's prev isn't the hash of the envelope before it.</summary>
+    BadPrev = 8,
+
+    /// <summary>The signer isn't a current device key at that point (or, for genesis, isn't the key it lists).</summary>
+    SignerNotCurrent = 9,
+
+    /// <summary>A request key signed an entry. Request keys never sign entries (D7).</summary>
+    RequestKeyCannotSign = 10,
+
+    /// <summary>The signature is carried in the wrong kind of envelope for its signer.</summary>
+    WrongSignatureKind = 11,
+
+    /// <summary>The signature doesn't verify over the payload with the signer's key.</summary>
+    BadSignature = 12,
+
+    /// <summary>A Software device key signed <c>add-device</c>. Software keys sign everything else (D8).</summary>
+    SoftwareKeyCannotAddDevice = 13,
+
+    /// <summary>An <c>add-device</c> lists a key the chain already listed, current or removed. A removed key never
+    /// comes back.</summary>
+    KeyAlreadyListed = 14,
+
+    /// <summary>A <c>remove-device</c> names a key that isn't a current device key, or a <c>mark-compromised</c> names
+    /// one that isn't a removed device key.</summary>
+    UnknownKey = 15,
+
+    /// <summary>A <c>mark-compromised</c> would make a removal less strict (a since time no earlier than the current
+    /// one). It can only ever tighten a removal (D11).</summary>
+    WouldLoosenRemoval = 16,
+
+    /// <summary>An <c>add-recovery</c> lists a passkey already listed.</summary>
+    RecoveryAlreadyListed = 17,
+
+    /// <summary>A <c>remove-recovery</c> names a passkey that isn't listed.</summary>
+    UnknownRecovery = 18,
+
+    /// <summary>A <c>link</c> names a domain already linked.</summary>
+    DomainAlreadyLinked = 19,
+
+    /// <summary>An <c>unlink</c> names a domain that isn't linked.</summary>
+    DomainNotLinked = 20,
+
+    /// <summary>A passkey signed the entry, or it's a <c>reset-devices</c>. Their rules (delays, cancels, the home RP id)
+    /// arrive with bam.protocol#103 part C; until then such a chain is refused rather than half checked.</summary>
+    NotYetSupported = 21,
+}
+
+/// <summary>
+/// The result of verifying an account key chain: verified with its state, or refused with a code and the seq it was
+/// refused at. Never an exception for bad input.
+/// </summary>
+public abstract record AccountKeyVerification
+{
+    /// <summary>Whether the chain verified.</summary>
+    public abstract bool IsVerified { get; }
+
+    /// <summary>The chain verified from genesis.</summary>
+    /// <param name="State">What it says at its head.</param>
+    public sealed record Verified(AccountKeyState State) : AccountKeyVerification
+    {
+        /// <inheritdoc />
+        public override bool IsVerified => true;
+    }
+
+    /// <summary>The chain was refused.</summary>
+    /// <param name="Code">Why.</param>
+    /// <param name="Seq">The position of the entry refused, or -1 when the chain as a whole was.</param>
+    /// <param name="Message">Why, for people.</param>
+    public sealed record Refused(AccountKeyRefusal Code, long Seq, string Message) : AccountKeyVerification
+    {
+        /// <inheritdoc />
+        public override bool IsVerified => false;
+    }
+}
+
+/// <summary>
+/// The limits an <see cref="AccountKeyChainVerifier"/> enforces. Checked when the verifier is built.
+/// </summary>
+public sealed class AccountKeyChainOptions
+{
+    /// <summary>The most entries a chain may have. 1024 by default; a host may lower it.</summary>
+    public int MaximumEntries { get; init; } = 1024;
+
+    /// <summary>The most bytes one envelope may have. <see cref="AccountKeyEnvelopeCodec.MaximumEnvelopeBytes"/> by
+    /// default, and never more.</summary>
+    public int MaximumEnvelopeBytes { get; init; } = AccountKeyEnvelopeCodec.MaximumEnvelopeBytes;
+
+    /// <summary>
+    /// Throws when a limit is out of range.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">A limit is below 1, or the envelope limit is above the codec's.</exception>
+    public void Validate()
+    {
+        if (MaximumEntries < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaximumEntries), MaximumEntries, "A chain must be allowed at least one entry.");
+        }
+
+        if (MaximumEnvelopeBytes < 1 || MaximumEnvelopeBytes > AccountKeyEnvelopeCodec.MaximumEnvelopeBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaximumEnvelopeBytes), MaximumEnvelopeBytes, $"Must be 1 to {AccountKeyEnvelopeCodec.MaximumEnvelopeBytes}.");
+        }
+    }
+}

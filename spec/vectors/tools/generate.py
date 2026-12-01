@@ -590,6 +590,198 @@ def request_proofs_v2():
     })
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Account key chain (bam.protocol#103, spec/account-key-chain.md)
+
+ACCOUNT_TAG = 'BAM-ACCOUNT-KEY-1'
+ENVELOPE_MAGIC = b'BAMAKE1'
+
+
+def account_key(name):
+    return Key(name, 'Account key chain test key.')
+
+
+def account_payload(lines):
+    return (ACCOUNT_TAG + '\n' + '\n'.join(lines)).encode('utf-8')
+
+
+def envelope_der(payload, signature):
+    return ENVELOPE_MAGIC + b'\x01' + b''.join(len(part).to_bytes(4, 'big') + part for part in (payload, signature))
+
+
+def envelope_webauthn(payload, authenticator_data, client_data_json, signature, rp_id, salt):
+    parts = (payload, authenticator_data, client_data_json, signature, rp_id.encode('ascii'), salt)
+    return ENVELOPE_MAGIC + b'\x02' + b''.join(len(part).to_bytes(4, 'big') + part for part in parts)
+
+
+def cose_ec2(key):
+    # {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}, canonical CBOR.
+    return bytes.fromhex('a50102032620012158 20'.replace(' ', '')) + b32(key.x) + bytes.fromhex('225820') + b32(key.y)
+
+
+def tag(salt_label, value):
+    salt = hashlib.sha256(salt_label.encode()).digest()[:16]
+    return hmac.new(salt, value.encode(), hashlib.sha256).hexdigest()
+
+
+def account_key_chain():
+    device_a, request_a = account_key('account device a'), account_key('account request a')
+    device_b, request_b = account_key('account device b'), account_key('account request b')
+    device_s, request_s = account_key('account device s'), account_key('account request s')
+    device_x, request_x = account_key('account device x'), account_key('account request x')
+    recovery = account_key('account recovery passkey')
+    account = device_a.fingerprint()
+    credential = hashlib.sha256(b'account recovery credential').digest()[:16]
+    rp_tag = tag('account salt rp', 'whoiam.is')
+    domain_1, handle_1 = tag('account salt domain 1', 'whoiam.is'), tag('account salt handle 1', 'ada')
+    domain_2, handle_2 = tag('account salt domain 2', 'bamapps.net'), tag('account salt handle 2', 'ada')
+    nonce_1 = b64url(hashlib.sha256(b'account link nonce 1').digest()[:18])
+    nonce_2 = b64url(hashlib.sha256(b'account link nonce 2').digest()[:18])
+    since_a, since_s = 1764460800, 1764547200
+
+    def device_fields(device, request, name, protection):
+        return [('device', b64url(device.spki)), ('request', b64url(request.spki)), ('name', name), ('protection', protection)]
+
+    def entry(seq, prev, op, fields, signer):
+        lines = ['account:' + account, 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
+        lines += [key + ':' + value for key, value in fields]
+        lines.append('signer:' + signer.fingerprint())
+        payload = account_payload(lines)
+        r, s_ = sign(signer.d, payload)
+        envelope = envelope_der(payload, der(r, s_))
+        return {'seq': seq, 'op': op, 'signer': signer.fingerprint(), 'fields': dict(fields), 'payload': payload,
+                'envelope': envelope, 'hash': hashlib.sha256(envelope).hexdigest()}
+
+    steps = [
+        ('genesis', device_fields(device_a, request_a, 'Laptop', 'hardware'), device_a),
+        ('add-device', device_fields(device_b, request_b, 'Phone', 'strongbox'), device_a),
+        ('add-recovery', [('rptag', rp_tag), ('credential', b64url(credential)), ('cosekey', b64url(cose_ec2(recovery)))], device_b),
+        ('link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], device_a),
+        ('add-device', device_fields(device_s, request_s, 'Browser', 'software'), device_b),
+        ('link', [('domaintag', domain_2), ('handletag', handle_2), ('nonce', nonce_2)], device_s),
+        ('unlink', [('domaintag', domain_1)], device_a),
+        ('remove-device', [('fingerprint', device_a.fingerprint()), ('reason', 'retired'), ('since', '')], device_b),
+        ('mark-compromised', [('fingerprint', device_a.fingerprint()), ('since', str(since_a))], device_b),
+        ('remove-device', [('fingerprint', device_s.fingerprint()), ('reason', 'compromised'), ('since', str(since_s))], device_b),
+    ]
+    chain = []
+    prev = ''
+    for seq, (op, fields, signer) in enumerate(steps):
+        made = entry(seq, prev, op, fields, signer)
+        chain.append(made)
+        prev = made['hash']
+
+    def after(count, op, fields, signer, prev_override=None, seq_override=None):
+        """The first `count` entries of the chain, then one more."""
+        seq = count if seq_override is None else seq_override
+        last = chain[count - 1]['hash'] if prev_override is None else prev_override
+        return [e['envelope'] for e in chain[:count]] + [entry(seq, last, op, fields, signer)['envelope']]
+
+    swapped = chain[1]['payload']
+    r, s_ = sign(device_b.d, swapped)
+    refused = [
+        ('a Software key signs add-device', after(5, 'add-device', device_fields(device_x, request_x, 'Tablet', 'hardware'), device_s),
+         'SoftwareKeyCannotAddDevice', 5),
+        ('a request key signs an entry', after(2, 'link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], request_a),
+         'RequestKeyCannotSign', 2),
+        ('a removed device key signs an entry', after(8, 'link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], device_a),
+         'SignerNotCurrent', 8),
+        ('a key that was never listed signs an entry', after(1, 'link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], device_x),
+         'SignerNotCurrent', 1),
+        ('prev is not the hash of the envelope before', after(1, 'add-device', device_fields(device_b, request_b, 'Phone', 'strongbox'), device_a, prev_override='0' * 64),
+         'BadPrev', 1),
+        ('a gap in seq', [chain[0]['envelope'], chain[1]['envelope'], chain[3]['envelope']], 'SeqOutOfOrder', 2),
+        ('the signature is not by the signer', [chain[0]['envelope'], envelope_der(swapped, der(r, s_))], 'BadSignature', 1),
+        ('a removed key is added again', after(8, 'add-device', device_fields(device_a, request_a, 'Laptop', 'hardware'), device_b),
+         'KeyAlreadyListed', 8),
+        ('mark-compromised would loosen a removal', after(9, 'mark-compromised', [('fingerprint', device_a.fingerprint()), ('since', str(since_a + 1))], device_b),
+         'WouldLoosenRemoval', 9),
+        ('remove-device names a key that is not current', after(8, 'remove-device', [('fingerprint', device_a.fingerprint()), ('reason', 'retired'), ('since', '')], device_b),
+         'UnknownKey', 8),
+        ('unlink names a domain that is not linked', after(7, 'unlink', [('domaintag', domain_1)], device_b), 'DomainNotLinked', 7),
+    ]
+
+    genesis_payload = chain[0]['payload'].decode()
+    genesis_lines = genesis_payload.split('\n')
+    swapped_lines = genesis_lines[:1] + [genesis_lines[2], genesis_lines[1]] + genesis_lines[3:]
+    malformed_payloads = [
+        ('fields out of order', '\n'.join(swapped_lines)),
+        ('seq with a leading zero', chain[1]['payload'].decode().replace('\nseq:1\n', '\nseq:01\n')),
+        ('an unknown op', chain[6]['payload'].decode().replace('\nop:unlink\n', '\nop:forget\n')),
+        ('a line after signer', genesis_payload + '\nnote:hello'),
+        ('no signer line', '\n'.join(genesis_lines[:-1])),
+        ('an account in upper case', genesis_payload.replace('account:' + account, 'account:' + account.upper())),
+        ('prev set at seq 0', genesis_payload.replace('\nprev:\n', '\nprev:' + '0' * 64 + '\n')),
+        ('a device key in compressed form', genesis_payload.replace(
+            'device:' + b64url(device_a.spki),
+            'device:' + b64url(SPKI_COMPRESSED + bytes([2 + (device_a.y & 1)]) + b32(device_a.x)))),
+        ('a retired removal with a since time', chain[7]['payload'].decode().replace('\nsince:\n', '\nsince:1764460800\n')),
+        ('the wrong tag', genesis_payload.replace(ACCOUNT_TAG, 'BAM-PROFILE-1', 1)),
+    ]
+
+    genesis_envelope = chain[0]['envelope']
+    malformed_envelopes = [
+        ('cut short inside the last part', genesis_envelope[:-1]),
+        ('a byte after the last part', genesis_envelope + b'\x00'),
+        ('an unknown signature kind', genesis_envelope[:7] + b'\x03' + genesis_envelope[8:]),
+        ('the wrong magic', b'BAMAKE2' + genesis_envelope[7:]),
+        ('an empty part', ENVELOPE_MAGIC + b'\x01' + (0).to_bytes(4, 'big') + len(b'\x30').to_bytes(4, 'big') + b'\x30'),
+    ]
+
+    salt = hashlib.sha256(b'account salt rp').digest()[:16]
+    authenticator_data = hashlib.sha256(b'whoiam.is').digest() + b'\x01' + (0).to_bytes(4, 'big')
+    client_data = b'{"type":"webauthn.get","challenge":"' + b64url(hashlib.sha256(chain[0]['payload']).digest()).encode() + b'","origin":"https://www.whoiam.is"}'
+    webauthn_signature = der(*sign(recovery.d, authenticator_data + hashlib.sha256(client_data).digest()))
+
+    def status(fingerprint, kind, role, added, reason=None, since=None, removed=None):
+        return {'fingerprint': fingerprint, 'kind': kind, 'role': role, 'addedSeq': added, 'reason': reason,
+                'compromisedSince': since, 'removedSeq': removed}
+
+    write('account-key-chain.json', {
+        'description': 'Account key chain vectors (bam.protocol#103; spec/account-key-chain.md). The chain verifies from '
+                       'genesis; each entry gives its payload, envelope and hash, and the next entry carries that hash as '
+                       'prev. refusedChains are whole chains a verifier refuses, with the code and the position of the '
+                       'entry refused. The keys are test keys: each private scalar is SHA-256("bam-wire test key: <name>") '
+                       'reduced into [1, n-1]. Signatures use RFC 6979 nonces, so this file is regenerated byte for byte.',
+        'keys': [{'name': key.name, 'privateScalarHex': b32(key.d).hex(), 'spkiBase64Url': b64url(key.spki), 'fingerprint': key.fingerprint()}
+                 for key in (device_a, request_a, device_b, request_b, device_s, request_s, device_x, request_x, recovery)],
+        'accountId': account,
+        'chain': [{'seq': e['seq'], 'op': e['op'], 'signer': e['signer'], 'fields': e['fields'],
+                   'payloadText': e['payload'].decode(), 'envelopeBase64': b64(e['envelope']), 'hash': e['hash']} for e in chain],
+        'state': {
+            'headSeq': len(chain) - 1,
+            'headHash': chain[-1]['hash'],
+            'currentDevices': [device_b.fingerprint()],
+            'recoveries': [{'rpTag': rp_tag, 'credentialBase64Url': b64url(credential)}],
+            'linkedDomainTags': [domain_2],
+            'keyStatus': [
+                status(device_a.fingerprint(), 'Removed', 'Device', 0, 'Compromised', since_a, 7),
+                status(request_a.fingerprint(), 'Removed', 'Request', 0, 'Compromised', since_a, 7),
+                status(device_b.fingerprint(), 'Current', 'Device', 1),
+                status(request_b.fingerprint(), 'Current', 'Request', 1),
+                status(device_s.fingerprint(), 'Removed', 'Device', 4, 'Compromised', since_s, 9),
+                status(request_s.fingerprint(), 'Removed', 'Request', 4, 'Compromised', since_s, 9),
+                status(device_x.fingerprint(), 'Unknown', 'None', -1),
+            ],
+        },
+        'refusedChains': [{'name': name, 'envelopesBase64': [b64(e) for e in envelopes], 'refusal': code, 'seq': seq}
+                          for name, envelopes, code, seq in refused],
+        'malformedPayloads': [{'name': name, 'payloadText': text} for name, text in malformed_payloads],
+        'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data)} for name, data in malformed_envelopes],
+        'webAuthnEnvelope': {
+            'note': 'The layout of a passkey-signed envelope. Only its encoding is pinned here; its rules arrive with '
+                    'bam.protocol#103 part C.',
+            'payloadText': chain[0]['payload'].decode(),
+            'authenticatorDataBase64': b64(authenticator_data),
+            'clientDataJsonBase64': b64(client_data),
+            'signatureBase64': b64(webauthn_signature),
+            'rpId': 'whoiam.is',
+            'saltHex': salt.hex(),
+            'envelopeBase64': b64(envelope_webauthn(chain[0]['payload'], authenticator_data, client_data, webauthn_signature, 'whoiam.is', salt)),
+        },
+    })
+
+
 if __name__ == '__main__':
     assert multiply(N, G) is None
     assert len(SPKI_EXPLICIT) == 0x14F - 65
@@ -601,3 +793,4 @@ if __name__ == '__main__':
     request_proofs()
     request_proofs_v2()
     messages()
+    account_key_chain()

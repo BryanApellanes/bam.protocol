@@ -1,0 +1,169 @@
+# Account key chain
+
+The account key chain is the signed, hash-linked log that says which device keys and recovery passkeys
+speak for an account, and which domains it's linked to (threeheadz-tracker#45, design revision 6). It
+lives on the person's devices and is pushed to each linked domain, which verifies it from genesis.
+
+This file is the wire format. Every implementation produces and reads the same bytes: C# in
+`Bam.Protocol.Accounts` (bam.protocol), and the clients in bam.js, bam.py and bam.maui. The vectors
+in [`vectors/account-key-chain.json`](vectors/account-key-chain.json) pin it, and are written by
+`vectors/tools/generate.py`, independently of the C# code.
+
+**Status:** part B of bam.protocol#103. It covers the bytes and the rules for entries signed by device
+keys. Entries signed by recovery passkeys (delays, cancels, `reset-devices`, the home RP id) and the
+rules for a push against a domain's accepted chain (`ConflictBelowHead`, `Fork`) arrive in part C.
+Until then a verifier refuses those entries with `NotYetSupported` rather than half checking them.
+
+## Entries
+
+An entry is a [`TaggedPayload`](../../bam.encryption/bam.encryption/DeviceKeys/TaggedPayload.cs)
+with the tag `BAM-ACCOUNT-KEY-1`. That means UTF-8 text: the tag, then one field per line, joined by
+a line feed (`0x0A`), with no line feed at the end and no control character inside a field. Each field
+is `key:value`. The fields come in this order, and no others:
+
+```
+account:<account id>
+seq:<n>
+prev:<hash of the previous envelope>
+op:<operation>
+<the operation's fields, in the order the table gives>
+signer:<signer>
+```
+
+| Field | Form |
+|---|---|
+| `account` | The account id: the genesis device key's fingerprint. |
+| `seq` | 0 for genesis, then one more for each entry. |
+| `prev` | Empty at seq 0. Otherwise the hash of the previous entry's envelope (see Envelope). |
+| `op` | One of the operations below. |
+| `signer` | A device key's fingerprint, or `passkey:<RP id>:<credential id>`. |
+
+**Spellings.** Each value has exactly one spelling, and a reader refuses any other.
+- **A fingerprint, hash or tag** is 64 lowercase hex characters. A key's fingerprint is the SHA-256 of
+  its canonical SubjectPublicKeyInfo (`CanonicalSpki` in bam.encryption).
+- **A number** is decimal, with no sign and no leading zero.
+- **Times** are Unix seconds.
+- **Binary values** (public keys, credential ids, COSE keys) are base64url with no padding and with
+  unused bits zero.
+- **A public key** is a P-256 key as canonical DER SubjectPublicKeyInfo: the named curve with an
+  uncompressed point. Any other encoding of the same key is refused, not rewritten, so the fingerprint
+  is always over the bytes that were signed.
+- **An RP id** is a lowercase DNS name of `a-z`, `0-9`, `.` and `-`.
+
+A reader checks a payload by parsing it, encoding what it parsed, and comparing the bytes. Anything
+that doesn't come back byte for byte is refused.
+
+### Operations
+
+| `op` | Fields, in order | Who may sign it |
+|---|---|---|
+| `genesis` | `device`, `request`, `name`, `protection` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
+| `add-device` | `device`, `request`, `name`, `protection` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
+| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed. A recovery passkey (part C). |
+| `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key. |
+| `remove-recovery` | `rptag`, `credential` | A current device key. |
+| `link` | `domaintag`, `handletag`, `nonce` | A current device key. |
+| `unlink` | `domaintag` | A current device key. |
+| `mark-compromised` | `fingerprint`, `since` | A current device key, or a recovery passkey (part C). |
+| `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled` | A recovery passkey on the home domain (part C). |
+
+| Field | Form |
+|---|---|
+| `device` | The device key: base64url of its canonical SubjectPublicKeyInfo. It signs entries and profiles. |
+| `request` | The request key, in the same form and different from `device`. It signs request proofs and issues process certificates, and never signs an entry (D7). |
+| `name` | A name for people: 1 to 64 characters, with no space at either end. |
+| `protection` | `software`, `hardware` or `strongbox`, as the device's store reported it. |
+| `fingerprint` | A device key's fingerprint. |
+| `reason` | `retired`, or `compromised` (D11). |
+| `since` | For `compromised`, the time since which the key may have been in someone else's hands. Empty for `retired`. |
+| `rptag`, `domaintag`, `handletag` | `HMAC-SHA256(salt, value)` with a random 16-byte salt per entry (D6). The salts stay on the device and the home domain. |
+| `credential` | A passkey's credential id: 1 to 1023 bytes. |
+| `cosekey` | The passkey's public key as an encoded COSE_Key, at most 1024 bytes. |
+| `nonce` | The domain's single-use link nonce: 16 to 128 base64url characters. |
+| `cancelled` | The seq of the cancelled recovery `add-device`. |
+
+## Envelope
+
+An envelope is how an entry is stored and sent:
+
+```
+"BAMAKE1"  (7 ASCII bytes)
+kind       (1 byte: 1 = DER, 2 = WebAuthn)
+parts      (each: 4-byte big-endian length, then that many bytes)
+```
+
+- **DER (kind 1)** has two parts: the payload, then the device key's DER ECDSA signature over it
+  (SHA-256).
+- **WebAuthn (kind 2)** has six parts:
+  1. the payload;
+  2. the assertion's authenticatorData;
+  3. its clientDataJSON;
+  4. its signature over `authenticatorData || SHA-256(clientDataJSON)`;
+  5. the RP id in ASCII;
+  6. the 16-byte salt of the passkey's recovery tag.
+
+  The challenge is `TaggedPayload.ChallengeFor(payload)`.
+
+**Limits.**
+- Every part is 1 to 65 536 bytes, and an envelope is at most 262 144 bytes.
+- An envelope with the wrong magic, an unknown kind, a part cut short, the wrong number of parts, or
+  bytes after the last part is refused.
+
+**The hash.** The next entry's `prev` is the lowercase hex SHA-256 of the whole envelope. Swapping a
+signature changes it, and so does grafting a later entry onto a different history.
+
+## Verifying
+
+A verifier takes the envelopes from genesis, in order, and checks each one in turn. It stops at the
+first that fails and returns `Refused(code, seq)`. If every entry passes, it returns `Verified(state)`.
+It never throws for bad input.
+
+For each entry, in order:
+1. **Structure.** The chain is within the host's entry limit, the envelope within its byte limit, and
+   the envelope and payload decode.
+2. **Place.** `seq` is the entry's position.
+   - At seq 0, `account` is the fingerprint of the device key genesis lists.
+   - After seq 0, `account` is the same as genesis, and `prev` is the hash of the envelope before.
+3. **Signer.**
+   - Genesis is signed by the key it lists.
+   - Every other entry is signed by a device key that is current at that point. A request key is
+     refused as `RequestKeyCannotSign`.
+   - A device key's signature is DER and verifies with SHA-256 over the payload.
+4. **The operation's rules.**
+   - `add-device`:
+     - The signer's protection isn't `software`.
+     - Neither key has been listed before. A removed key never comes back.
+   - `remove-device` names a current device key, and removes it and its request key.
+   - `mark-compromised` names a removed device key. It may only tighten the removal:
+     - a `retired` key becomes `compromised` since T;
+     - a key already compromised since T₀ needs T earlier than T₀.
+   - `add-recovery` names a passkey not already listed, and `remove-recovery` one that is listed.
+   - `link` names a domain not already linked, and `unlink` one that is linked.
+
+A device key may remove the last current device key, itself included. After that only a recovery
+passkey can add one (part C).
+
+### State
+
+A verified chain gives:
+- the current device keys, each with its request key, name, protection and the seq that added it;
+- the current recovery passkeys and the linked domains;
+- the head seq and hash;
+- `KeyStatusAt(fingerprint)` for any device or request key:
+  - `Current(addedSeq)`;
+  - `Removed(reason, compromised since, removedSeq)`, where the latest removal state decides, so
+    `mark-compromised` overrides an earlier `retired`;
+  - `Unknown`.
+
+### Refusal codes
+
+The codes are:
+- `EmptyChain`, `TooManyEntries`, `EnvelopeTooLarge`, `MalformedEnvelope`, `MalformedEntry`;
+- `SeqOutOfOrder`, `WrongAccount`, `BadPrev`;
+- `SignerNotCurrent`, `RequestKeyCannotSign`, `WrongSignatureKind`, `BadSignature`;
+- `SoftwareKeyCannotAddDevice`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
+- `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
+- `NotYetSupported`.
+
+A host returns the code and logs it with the account id's first characters and the seq, never the
+payload.

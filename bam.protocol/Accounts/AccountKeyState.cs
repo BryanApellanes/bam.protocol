@@ -1,0 +1,188 @@
+namespace Bam.Protocol.Accounts;
+
+/// <summary>A device key that is current, with the seq of the entry that added it.</summary>
+/// <param name="Key">The device key, its request key, name and protection.</param>
+/// <param name="AddedSeq">The seq of its <c>genesis</c> or <c>add-device</c> entry.</param>
+public sealed record AccountDeviceRecord(AccountDeviceKey Key, long AddedSeq);
+
+/// <summary>A current recovery passkey.</summary>
+/// <param name="RpTag">The tag of its domain.</param>
+/// <param name="CredentialId">Its credential id.</param>
+/// <param name="CoseKey">Its public key, as an encoded COSE_Key.</param>
+/// <param name="AddedSeq">The seq of its <c>add-recovery</c> entry.</param>
+public sealed record AccountRecoveryRecord(string RpTag, byte[] CredentialId, byte[] CoseKey, long AddedSeq);
+
+/// <summary>A linked domain.</summary>
+/// <param name="DomainTag">The tag of the domain.</param>
+/// <param name="HandleTag">The tag of the person's handle there.</param>
+/// <param name="Nonce">The link nonce the domain issued.</param>
+/// <param name="LinkedSeq">The seq of the <c>link</c> entry.</param>
+public sealed record AccountLinkRecord(string DomainTag, string HandleTag, string Nonce, long LinkedSeq);
+
+/// <summary>Whether a key a fingerprint names is current, removed, or not in the chain at all.</summary>
+public enum AccountKeyStatusKind
+{
+    /// <summary>The chain never listed the key.</summary>
+    Unknown = 0,
+
+    /// <summary>The key is current at the head.</summary>
+    Current = 1,
+
+    /// <summary>The key was removed; the latest removal state at the head says why.</summary>
+    Removed = 2,
+}
+
+/// <summary>Which of a device's two keys a fingerprint names.</summary>
+public enum AccountKeyRole
+{
+    /// <summary>Not a key in the chain.</summary>
+    None = 0,
+
+    /// <summary>A device key: it signs entries and profiles.</summary>
+    Device = 1,
+
+    /// <summary>A request key: it signs request proofs and issues process certificates, never entries (D7).</summary>
+    Request = 2,
+}
+
+/// <summary>
+/// A key's status at the chain's head (socialkeyinfrastructure.io#75, rule 5). For a removed key, the latest removal
+/// state decides, so a <c>mark-compromised</c> overrides an earlier <c>retired</c>.
+/// </summary>
+/// <param name="Kind">Current, removed or unknown.</param>
+/// <param name="Role">Device key or request key; <see cref="AccountKeyRole.None"/> when unknown.</param>
+/// <param name="AddedSeq">The seq of the entry that listed the key, or -1 when unknown.</param>
+/// <param name="Reason">Why it was removed, when removed.</param>
+/// <param name="CompromisedSince">For a compromised key, the Unix time in seconds since which it may have been in
+/// someone else's hands.</param>
+/// <param name="RemovedSeq">The seq of the entry that removed it, when removed. A later <c>mark-compromised</c> doesn't
+/// change it.</param>
+public sealed record AccountKeyStatus(AccountKeyStatusKind Kind, AccountKeyRole Role, long AddedSeq, AccountKeyRemovalReason? Reason, long? CompromisedSince, long? RemovedSeq)
+{
+    /// <summary>The status of a key the chain never listed.</summary>
+    public static AccountKeyStatus Unknown { get; } = new AccountKeyStatus(AccountKeyStatusKind.Unknown, AccountKeyRole.None, -1, null, null, null);
+}
+
+/// <summary>
+/// What a verified account key chain says at its head: the current device keys, recovery passkeys and linked domains,
+/// and the status of every key it ever listed. Built by <see cref="AccountKeyChainVerifier"/> through
+/// <see cref="AccountKeyFolder"/>; read-only to everyone else.
+/// </summary>
+public sealed class AccountKeyState
+{
+    private readonly Dictionary<string, KeyRecord> _keys = new Dictionary<string, KeyRecord>(StringComparer.Ordinal);
+    private readonly Dictionary<string, AccountDeviceRecord> _devices = new Dictionary<string, AccountDeviceRecord>(StringComparer.Ordinal);
+    private readonly Dictionary<string, AccountRecoveryRecord> _recoveries = new Dictionary<string, AccountRecoveryRecord>(StringComparer.Ordinal);
+    private readonly Dictionary<string, AccountLinkRecord> _links = new Dictionary<string, AccountLinkRecord>(StringComparer.Ordinal);
+    private readonly List<string> _hashes = new List<string>();
+
+    internal AccountKeyState(string accountId)
+    {
+        AccountId = accountId;
+    }
+
+    /// <summary>The account id: the genesis device key's fingerprint.</summary>
+    public string AccountId { get; }
+
+    /// <summary>The seq of the last entry.</summary>
+    public long HeadSeq => _hashes.Count - 1;
+
+    /// <summary>The hash of the last entry's envelope: what the next entry carries as <c>prev</c>.</summary>
+    public string HeadHash => _hashes[^1];
+
+    /// <summary>The current device keys, by device key fingerprint.</summary>
+    public IReadOnlyDictionary<string, AccountDeviceRecord> Devices => _devices;
+
+    /// <summary>The current recovery passkeys.</summary>
+    public IReadOnlyCollection<AccountRecoveryRecord> Recoveries => _recoveries.Values;
+
+    /// <summary>The linked domains, by domain tag.</summary>
+    public IReadOnlyDictionary<string, AccountLinkRecord> Links => _links;
+
+    /// <summary>
+    /// The status of the key with this fingerprint at the head: a device key or request key that is current, one that
+    /// was removed (and why), or a key the chain never listed.
+    /// </summary>
+    /// <param name="fingerprint">A key's fingerprint (<see cref="Bam.Encryption.DeviceKeys.CanonicalSpki.FingerprintOf"/>).</param>
+    /// <returns>Its status; <see cref="AccountKeyStatus.Unknown"/> for a fingerprint the chain never listed.</returns>
+    public AccountKeyStatus KeyStatusAt(string fingerprint)
+    {
+        if (fingerprint is null || !_keys.TryGetValue(fingerprint, out KeyRecord? record))
+        {
+            return AccountKeyStatus.Unknown;
+        }
+
+        return record.Removal is null
+            ? new AccountKeyStatus(AccountKeyStatusKind.Current, record.Role, record.AddedSeq, null, null, null)
+            : new AccountKeyStatus(AccountKeyStatusKind.Removed, record.Role, record.AddedSeq, record.Removal.Reason, record.Removal.CompromisedSince, record.Removal.RemovedSeq);
+    }
+
+    /// <summary>The hash of the envelope at a seq, or null when the chain has no such entry.</summary>
+    /// <param name="seq">The seq.</param>
+    /// <returns>Lowercase hex SHA-256 of that entry's envelope.</returns>
+    public string? HashAt(long seq) => seq >= 0 && seq < _hashes.Count ? _hashes[(int)seq] : null;
+
+    internal bool IsKnownKey(string fingerprint) => _keys.ContainsKey(fingerprint);
+
+    internal AccountKeyRole RoleOf(string fingerprint) => _keys.TryGetValue(fingerprint, out KeyRecord? record) ? record.Role : AccountKeyRole.None;
+
+    internal AccountKeyStatus StatusOf(string fingerprint) => KeyStatusAt(fingerprint);
+
+    internal bool HasRecovery(string rpTag, byte[] credentialId) => _recoveries.ContainsKey(RecoveryKey(rpTag, credentialId));
+
+    internal void Recorded(string hash) => _hashes.Add(hash);
+
+    internal void AddDevice(AccountDeviceKey device, long seq)
+    {
+        _devices[device.DeviceFingerprint] = new AccountDeviceRecord(device, seq);
+        _keys[device.DeviceFingerprint] = new KeyRecord(AccountKeyRole.Device, seq, device.DeviceFingerprint);
+        _keys[device.RequestFingerprint] = new KeyRecord(AccountKeyRole.Request, seq, device.DeviceFingerprint);
+    }
+
+    internal void RemoveDevice(string deviceFingerprint, AccountKeyRemovalReason reason, long? compromisedSince, long seq)
+    {
+        AccountDeviceRecord device = _devices[deviceFingerprint];
+        _devices.Remove(deviceFingerprint);
+        Removal removal = new Removal(reason, compromisedSince, seq);
+        _keys[deviceFingerprint].Removal = removal;
+        _keys[device.Key.RequestFingerprint].Removal = removal;
+    }
+
+    internal void MarkCompromised(string deviceFingerprint, long since)
+    {
+        foreach (KeyRecord record in _keys.Values.Where(record => record.DeviceFingerprint == deviceFingerprint))
+        {
+            record.Removal = new Removal(AccountKeyRemovalReason.Compromised, since, record.Removal!.RemovedSeq);
+        }
+    }
+
+    internal void AddRecovery(AccountRecoveryRecord recovery) => _recoveries[RecoveryKey(recovery.RpTag, recovery.CredentialId)] = recovery;
+
+    internal void RemoveRecovery(string rpTag, byte[] credentialId) => _recoveries.Remove(RecoveryKey(rpTag, credentialId));
+
+    internal void Link(AccountLinkRecord link) => _links[link.DomainTag] = link;
+
+    internal void Unlink(string domainTag) => _links.Remove(domainTag);
+
+    private static string RecoveryKey(string rpTag, byte[] credentialId) => rpTag + ":" + AccountKeyText.Base64Url(credentialId);
+
+    private sealed record Removal(AccountKeyRemovalReason Reason, long? CompromisedSince, long RemovedSeq);
+
+    private sealed class KeyRecord
+    {
+        public KeyRecord(AccountKeyRole role, long addedSeq, string deviceFingerprint)
+        {
+            Role = role;
+            AddedSeq = addedSeq;
+            DeviceFingerprint = deviceFingerprint;
+        }
+
+        public AccountKeyRole Role { get; }
+
+        public long AddedSeq { get; }
+
+        public string DeviceFingerprint { get; }
+
+        public Removal? Removal { get; set; }
+    }
+}

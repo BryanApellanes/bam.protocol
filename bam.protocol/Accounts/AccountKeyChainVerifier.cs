@@ -1,0 +1,217 @@
+using Bam.Encryption;
+using Bam.Encryption.DeviceKeys;
+using Org.BouncyCastle.Security;
+
+namespace Bam.Protocol.Accounts;
+
+/// <summary>
+/// An account's envelopes in order, from genesis. Building one checks nothing: <see cref="AccountKeyChainVerifier"/>
+/// does that.
+/// </summary>
+public sealed class AccountKeyChain
+{
+    private readonly IReadOnlyList<byte[]> _envelopes;
+
+    /// <summary>A chain of these envelopes, in order.</summary>
+    /// <param name="envelopes">The encoded envelopes, genesis first.</param>
+    public AccountKeyChain(IEnumerable<byte[]> envelopes)
+    {
+        ArgumentNullException.ThrowIfNull(envelopes);
+        _envelopes = envelopes.ToArray();
+    }
+
+    /// <summary>The encoded envelopes, genesis first.</summary>
+    public IReadOnlyList<byte[]> Envelopes => _envelopes;
+
+    /// <summary>The seq the next entry takes.</summary>
+    public long NextSeq => _envelopes.Count;
+
+    /// <summary>What the next entry carries as <c>prev</c>: empty for an empty chain.</summary>
+    public string NextPrev => _envelopes.Count == 0 ? string.Empty : AccountKeyEnvelopeCodec.Hash(_envelopes[^1]);
+
+    /// <summary>A new chain with one more envelope at the end.</summary>
+    /// <param name="envelope">The encoded envelope.</param>
+    /// <returns>The longer chain; this one is unchanged.</returns>
+    public AccountKeyChain Append(byte[] envelope)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        return new AccountKeyChain(_envelopes.Append(envelope));
+    }
+}
+
+/// <summary>
+/// Verifies an account key chain from genesis and folds it into an <see cref="AccountKeyState"/>
+/// (spec/account-key-chain.md, Verifying). For each entry, in order: the envelope and payload decode; the seq is its
+/// position; the account is the genesis key's fingerprint; prev is the hash of the envelope before; the signer is a
+/// current device key (never a request key); its DER signature verifies; then <see cref="AccountKeyFolder"/> applies the
+/// operation's rules. Bad input never throws: everything about the chain comes back in the result.
+/// <para>
+/// This part (bam.protocol#103 part B) covers device-signed entries. Passkey-signed entries and <c>reset-devices</c> are
+/// refused with <see cref="AccountKeyRefusal.NotYetSupported"/> until their rules land (part C), as do the head and fork
+/// rules for a push against a domain's accepted chain.
+/// </para>
+/// </summary>
+public sealed class AccountKeyChainVerifier
+{
+    /// <summary>The signer algorithm for device keys. Fixed here, never taken from the chain.</summary>
+    public const string DeviceKeyAlgorithm = "SHA-256withECDSA";
+
+    private readonly AccountKeyChainOptions _options;
+    private readonly IDetachedSignatureVerifier _signatures;
+
+    /// <summary>A verifier with these limits.</summary>
+    /// <param name="options">The limits; checked here.</param>
+    /// <param name="signatures">Verifies the device keys' DER signatures.</param>
+    /// <exception cref="ArgumentOutOfRangeException">A limit is out of range.</exception>
+    public AccountKeyChainVerifier(AccountKeyChainOptions options, IDetachedSignatureVerifier signatures)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(signatures);
+        options.Validate();
+        _options = options;
+        _signatures = signatures;
+    }
+
+    /// <summary>
+    /// Verifies a whole chain from genesis.
+    /// </summary>
+    /// <param name="chain">The chain.</param>
+    /// <returns><see cref="AccountKeyVerification.Verified"/> with the state at the head, or
+    /// <see cref="AccountKeyVerification.Refused"/> naming the first entry that breaks a rule.</returns>
+    public AccountKeyVerification Verify(AccountKeyChain chain)
+    {
+        ArgumentNullException.ThrowIfNull(chain);
+        IReadOnlyList<byte[]> envelopes = chain.Envelopes;
+        if (envelopes.Count == 0)
+        {
+            return Refuse(AccountKeyRefusal.EmptyChain, -1, "The chain has no entries.");
+        }
+
+        if (envelopes.Count > _options.MaximumEntries)
+        {
+            return Refuse(AccountKeyRefusal.TooManyEntries, _options.MaximumEntries, $"The chain has {envelopes.Count} entries; at most {_options.MaximumEntries} are allowed.");
+        }
+
+        AccountKeyState? state = null;
+        string prev = string.Empty;
+        for (int position = 0; position < envelopes.Count; position++)
+        {
+            byte[] encoded = envelopes[position];
+            if (encoded is null || encoded.Length > _options.MaximumEnvelopeBytes)
+            {
+                return Refuse(AccountKeyRefusal.EnvelopeTooLarge, position, $"The envelope is missing or larger than {_options.MaximumEnvelopeBytes} bytes.");
+            }
+
+            AccountKeyCodecResult<AccountKeyEnvelope> envelope = AccountKeyEnvelopeCodec.Decode(encoded);
+            if (!envelope.Succeeded)
+            {
+                return Refuse(AccountKeyRefusal.MalformedEnvelope, position, envelope.Error!);
+            }
+
+            AccountKeyCodecResult<AccountKeyEntry> decoded = AccountKeyEntryCodec.Decode(envelope.Value!.Payload);
+            if (!decoded.Succeeded)
+            {
+                return Refuse(AccountKeyRefusal.MalformedEntry, position, decoded.Error!);
+            }
+
+            AccountKeyEntry entry = decoded.Value!;
+            AccountKeyVerification.Refused? refused = CheckPlace(entry, position, prev, state);
+            if (refused is not null)
+            {
+                return refused;
+            }
+
+            if (entry.Signer.IsPasskey || entry.Operation is ResetDevicesOperation)
+            {
+                return Refuse(AccountKeyRefusal.NotYetSupported, position, "Passkey-signed entries and reset-devices are checked by rules that aren't here yet (bam.protocol#103 part C).");
+            }
+
+            AccountDeviceKey? signer = SignerOf(entry, state, position, out refused);
+            if (signer is null)
+            {
+                return refused!;
+            }
+
+            if (envelope.Value.Kind != AccountKeySignatureKind.Der)
+            {
+                return Refuse(AccountKeyRefusal.WrongSignatureKind, position, "A device key's signature is carried as DER.");
+            }
+
+            if (!SignatureVerifies(envelope.Value, signer))
+            {
+                return Refuse(AccountKeyRefusal.BadSignature, position, "The signature doesn't verify over the payload with the signer's device key.");
+            }
+
+            state ??= new AccountKeyState(entry.AccountId);
+            AccountKeyRuleBreak? broken = AccountKeyFolder.Apply(state, entry, signer);
+            if (broken is not null)
+            {
+                return Refuse(broken.Code, position, broken.Message);
+            }
+
+            prev = AccountKeyEnvelopeCodec.Hash(encoded);
+            state.Recorded(prev);
+        }
+
+        return new AccountKeyVerification.Verified(state!);
+    }
+
+    private static AccountKeyVerification.Refused? CheckPlace(AccountKeyEntry entry, int position, string prev, AccountKeyState? state)
+    {
+        if (entry.Seq != position)
+        {
+            return Refuse(AccountKeyRefusal.SeqOutOfOrder, position, $"The entry at position {position} says seq {entry.Seq}.");
+        }
+
+        if (position == 0)
+        {
+            // The codec only lets genesis sit at seq 0, so this is the genesis entry.
+            GenesisOperation genesis = (GenesisOperation)entry.Operation;
+            return entry.AccountId == genesis.Device.DeviceFingerprint
+                ? null
+                : Refuse(AccountKeyRefusal.WrongAccount, position, "The account id is the genesis device key's fingerprint.");
+        }
+
+        if (entry.AccountId != state!.AccountId)
+        {
+            return Refuse(AccountKeyRefusal.WrongAccount, position, "The entry names a different account.");
+        }
+
+        return entry.Prev == prev ? null : Refuse(AccountKeyRefusal.BadPrev, position, "prev isn't the hash of the envelope before it.");
+    }
+
+    private static AccountDeviceKey? SignerOf(AccountKeyEntry entry, AccountKeyState? state, int position, out AccountKeyVerification.Refused? refused)
+    {
+        refused = null;
+        string fingerprint = entry.Signer.DeviceFingerprint!;
+        if (entry.Operation is GenesisOperation genesis)
+        {
+            if (fingerprint == genesis.Device.DeviceFingerprint)
+            {
+                return genesis.Device;
+            }
+
+            refused = Refuse(AccountKeyRefusal.SignerNotCurrent, position, "The genesis entry is signed by the key it lists.");
+            return null;
+        }
+
+        if (state!.Devices.TryGetValue(fingerprint, out AccountDeviceRecord? device))
+        {
+            return device.Key;
+        }
+
+        refused = state.RoleOf(fingerprint) == AccountKeyRole.Request
+            ? Refuse(AccountKeyRefusal.RequestKeyCannotSign, position, "A request key never signs an entry (D7).")
+            : Refuse(AccountKeyRefusal.SignerNotCurrent, position, "The signer isn't a current device key.");
+        return null;
+    }
+
+    private bool SignatureVerifies(AccountKeyEnvelope envelope, AccountDeviceKey signer)
+    {
+        // The key is canonical P-256 (the codec checked it), so the factory reads it without surprises.
+        IPublicKey key = new EccPublicKey(PublicKeyFactory.CreateKey(signer.DeviceSpki));
+        return _signatures.Verify(envelope.Payload, envelope.Signature, key, DeviceKeyAlgorithm).Success;
+    }
+
+    private static AccountKeyVerification.Refused Refuse(AccountKeyRefusal code, long seq, string message) => new AccountKeyVerification.Refused(code, seq, message);
+}

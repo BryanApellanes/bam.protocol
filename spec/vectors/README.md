@@ -15,6 +15,7 @@ library in its own tests.
 | `request-proof-v2.json` | Version 2 proofs (bam.protocol#112) judged by a host accepting versions 1 and 2, including a proof made for another host and downgrade attempts. |
 | `messages.json` | JSON request and response bodies, including the time format a real host writes. |
 | `csharp-produced.json` | Signatures, tokens and proofs written by the C# implementation. |
+| `account-key-chain.json` | The [account key chain](../account-key-chain.md) (bam.protocol#103): a ten-entry chain with each payload, envelope and hash, the state it folds to, chains a verifier refuses with their code and seq, and malformed payloads and envelopes. Read by `bam.protocol.tests/Tests/Unit/Accounts/AccountKeyChainVectorsShould.cs`. |
 
 ## Rules for the files
 
