@@ -147,8 +147,15 @@ Everything persists under `DataRoot`:
 - `profile/`: key sets, profiles, pending challenges and confirmations.
 
 Back the directory up as one unit: the stores are unreadable without their keys. With `AdmitConfirmedActors`, an actor is
-admitted once `/actor/confirm` succeeds, and only with the ECC key it held then (`ConfirmedActorAdmission`). An
-`IActorAdmission` or `IRequestProofNonceStore` the host registers in the registry first is kept.
+admitted once `/actor/confirm` succeeds, and only with the ECC key it held then (`ConfirmedActorAdmission`). That is
+open enrollment gated on proof of possession: registration and confirmation are anonymous. It replaces the configured
+admission, so `OpenEnrollment` has no effect, and composing throws if `ActorAuth:AdmittedHandles` lists any handle. An
+allowlist host leaves it off. An `IActorAdmission` or `IRequestProofNonceStore` the host registers in the registry first
+is kept.
+
+Request-proof nonces are held in memory (`MemoryRequestProofNonceStore`), not under `DataRoot`. After a restart, a proof
+captured just before it can be replayed until it passes `RequestProofMaxAge`. Register a shared `IRequestProofNonceStore`
+first to keep replay protection across restarts (bam.protocol#145).
 
 ## Known Gaps / Not Yet Implemented
 

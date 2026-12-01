@@ -45,5 +45,13 @@ public sealed record ActorStoreOptions
     /// the ECC key they held when they confirmed (<see cref="ConfirmedActorAdmission"/>). Off by default, which leaves
     /// admission to <see cref="ConfiguredActorAdmission"/>, or to an <see cref="IActorAdmission"/> the host registered first.
     /// </summary>
+    /// <remarks>
+    /// This is <b>open enrollment gated on proof of possession</b>: <c>/actor/register</c> and <c>/actor/confirm</c> are
+    /// anonymous, so anyone can register a key set of their own and confirm it. It replaces
+    /// <see cref="ConfiguredActorAdmission"/>, so <see cref="ActorAuthenticationOptions.OpenEnrollment"/> has no effect
+    /// while it is on, and <see cref="AddPersistentActorStores"/> throws when
+    /// <see cref="ActorAuthenticationOptions.AdmittedHandles"/> lists any handle, rather than silently dropping the
+    /// allowlist. An <see cref="IActorAdmission"/> the host registered first still wins.
+    /// </remarks>
     public bool AdmitConfirmedActors { get; init; }
 }

@@ -5,6 +5,9 @@ using Bam.Encryption;
 using Bam.Protocol.Client;
 using Bam.Protocol.Profile;
 using Bam.Server;
+using Bam.Protocol.Data;
+using Bam.Protocol.Data.Profile;
+using Bam.UserAccounts;
 using Bam.Test;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -137,13 +140,21 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
                     TestActor alice = new TestActor("alice");
                     ConfirmedActorStore reloaded = new ConfirmedActorStore(registry.Get<IRepository>());
                     store.Record("alice", rotated, DateTime.UtcNow);
+                    bool confirmedAdmittedBefore = new ConfirmedActorAdmission(reloaded).IsAdmitted(alice, confirmed);
+                    bool rotatedAdmittedBefore = new ConfirmedActorAdmission(reloaded).IsAdmitted(alice, rotated);
                     ConfirmedActorStore afterRotation = new ConfirmedActorStore(registry.Get<IRepository>());
+                    ConfirmedActorAdmission admissionAfterRotation = new ConfirmedActorAdmission(afterRotation);
+                    int aliceRows = registry.Get<IRepository>().RetrieveAll<ConfirmedActorData>().Count(row => row.Handle == "alice");
                     return new AdmissionOutcome(
                         admission is ConfirmedActorAdmission,
                         reloaded.IsConfirmed("alice", confirmed),
                         admission.IsAdmitted(alice, null),
                         admission.IsAdmitted(new TestActor("mallory"), confirmed),
-                        afterRotation.IsConfirmed("alice", rotated) && !afterRotation.IsConfirmed("alice", confirmed));
+                        afterRotation.IsConfirmed("alice", rotated) && !afterRotation.IsConfirmed("alice", confirmed),
+                        confirmedAdmittedBefore,
+                        rotatedAdmittedBefore,
+                        admissionAfterRotation.IsAdmitted(alice, rotated) && !admissionAfterRotation.IsAdmitted(alice, confirmed),
+                        aliceRows);
                 }
                 finally
                 {
@@ -157,7 +168,99 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
                 because.ItsTrue("a confirmation persists and is read back, fingerprint case aside", outcome.ReloadedConfirmed);
                 because.ItsTrue("a null fingerprint is refused", !outcome.NullAdmitted);
                 because.ItsTrue("a handle that never confirmed is refused", !outcome.StrangerAdmitted);
-                because.ItsTrue("a later confirmation replaces the earlier key, in storage too", outcome.RotationReplaces);
+                because.ItsTrue("a later confirmation replaces the earlier key on reload", outcome.RotationReplaces);
+                because.ItsTrue("the confirmed handle is admitted with the key it confirmed with", outcome.ConfirmedKeyAdmitted);
+                because.ItsTrue("and refused with a key it holds but never confirmed", !outcome.UnconfirmedKeyAdmitted);
+                because.ItsTrue("after re-confirming, only the new key is admitted", outcome.AdmissionFollowsRotation);
+                because.ItsTrue($"re-recording leaves one stored row for the handle ({outcome.StoredRows})", outcome.StoredRows == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RecordOnlyASuccessfulConfirmationWithItsEccKey()
+    {
+        When.A<StoresScenario>("decorates a scripted confirmation: refused, confirmed with an ECC key, confirmed without one",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    ServiceRegistry registry = Compose(dataRoot);
+                    IRepository repository = registry.Get<IRepository>();
+                    ConfirmedActorStore store = new ConfirmedActorStore(repository);
+                    EccKeyPair ecc = TestKeys.NewEcc();
+                    RsaPublicPrivateKeyPair rsa = new RsaPublicPrivateKeyPair();
+                    MapResolver keySets = new MapResolver();
+                    keySets.Add(new PublicKeySetData { KeySetHandle = "carol", PublicRsaKey = rsa.PublicKeyPem, PublicEccKey = ecc.PublicPem });
+                    keySets.Add(new PublicKeySetData { KeySetHandle = "dave", PublicRsaKey = rsa.PublicKeyPem });
+                    ScriptedConfirmation inner = new ScriptedConfirmation();
+                    RecordingAccountConfirmation recording = new RecordingAccountConfirmation(inner, keySets, store);
+
+                    inner.Confirms = false;
+                    ConfirmationResult refused = recording.VerifySignedChallenge("carol", new byte[] { 1 });
+                    int rowsAfterRefusal = repository.RetrieveAll<ConfirmedActorData>().Count();
+                    bool innerResultReturned = ReferenceEquals(refused, inner.LastResult);
+
+                    inner.Confirms = true;
+                    recording.VerifySignedChallenge("carol", new byte[] { 2 });
+                    string expected = PublicKeyFingerprint.Of(ecc.PublicPem)!;
+                    bool recordedEcc = store.IsConfirmed("carol", expected) && !store.IsConfirmed("carol", PublicKeyFingerprint.Of(rsa.PublicKeyPem));
+                    int rowsAfterSuccess = repository.RetrieveAll<ConfirmedActorData>().Count();
+
+                    recording.VerifySignedChallenge("dave", new byte[] { 3 });
+                    int rowsWithoutEcc = repository.RetrieveAll<ConfirmedActorData>().Count(row => row.Handle == "dave");
+                    return new RecordingOutcome(rowsAfterRefusal, recordedEcc, rowsAfterSuccess, rowsWithoutEcc, innerResultReturned);
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<RecordingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a refused confirmation records nothing ({outcome.RowsAfterRefusal})", outcome.RowsAfterRefusal == 0);
+                because.ItsTrue("the inner flow's result is returned unchanged", outcome.InnerResultReturned);
+                because.ItsTrue("a confirmation records the fingerprint of the key set's ECC key, as the middleware computes it", outcome.RecordedTheEccKey);
+                because.ItsTrue($"and only one row ({outcome.RowsAfterSuccess})", outcome.RowsAfterSuccess == 1);
+                because.ItsTrue($"a confirmed key set without an ECC key records nothing ({outcome.RowsWithoutEccKey})", outcome.RowsWithoutEccKey == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseConfirmedAdmissionOverAnAllowlist()
+    {
+        When.A<StoresScenario>("composes confirmation-gated admission on a host that lists admitted handles",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    ActorAuthenticationOptions allowlist = ActorOptions() with { AdmittedHandles = new[] { "ops", "deployer" } };
+                    try
+                    {
+                        new ServiceRegistry().AddPersistentActorStores(StoreOptions(dataRoot), allowlist);
+                        return new AllowlistOutcome(false, string.Empty);
+                    }
+                    catch (InvalidOperationException refused)
+                    {
+                        return new AllowlistOutcome(true, refused.Message);
+                    }
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<AllowlistOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("composition refuses rather than silently dropping the allowlist", outcome.Refused);
+                because.ItsTrue($"and says why ({outcome.Message})", outcome.Message.Contains("open enrollment") && outcome.Message.Contains("AdmittedHandles"));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -174,8 +277,17 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
                 {
                     ServiceRegistry registry = new ServiceRegistry();
                     IActorAdmission hostAdmission = new FixedAdmission();
+                    IRequestProofNonceStore hostNonces = new MarkerNonceStore();
                     registry.For<IActorAdmission>().Use(hostAdmission);
+                    registry.For<IRequestProofNonceStore>().Use(hostNonces);
                     registry.AddPersistentActorStores(StoreOptions(dataRoot), ActorOptions());
+                    ServiceCollection services = new ServiceCollection();
+                    services.AddLogging();
+                    services.AddActorAuthentication(registry);
+                    using ServiceProvider provider = services.BuildServiceProvider();
+                    bool noncesKept = ReferenceEquals(registry.Get<IRequestProofNonceStore>(), hostNonces)
+                        && ReferenceEquals(provider.GetRequiredService<IRequestProofNonceStore>(), hostNonces);
+                    bool admissionBridged = ReferenceEquals(provider.GetRequiredService<IActorAdmission>(), hostAdmission);
 
                     FileNamedKeyStorage halfKeys = new FileNamedKeyStorage(Path.Combine(dataRoot, "half"));
                     halfKeys.SaveNamedKey(PersistentActorStoresRegistration.StoreKeyName, new byte[32]);
@@ -189,7 +301,7 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
                         halfRefused = true;
                     }
 
-                    return new HostChoiceOutcome(ReferenceEquals(registry.Get<IActorAdmission>(), hostAdmission), halfRefused);
+                    return new HostChoiceOutcome(ReferenceEquals(registry.Get<IActorAdmission>(), hostAdmission), halfRefused, noncesKept, admissionBridged);
                 }
                 finally
                 {
@@ -201,6 +313,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
             {
                 because.ItsTrue("an admission the host registered first is kept", outcome.HostAdmissionKept);
                 because.ItsTrue("a store key without its IV fails rather than orphaning the stores", outcome.HalfKeyRefused);
+                because.ItsTrue("a nonce store the host registered first is kept, in the registry and in the built provider", outcome.NonceStoreKept);
+                because.ItsTrue("and the host's admission is what the built provider serves", outcome.AdmissionBridged);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -368,6 +482,42 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     }
 
     /// <summary>Names the thing under test in the test output.</summary>
+    private sealed class MarkerNonceStore : IRequestProofNonceStore
+    {
+        public NonceClaimResult TryClaim(string scope, string nonce, DateTimeOffset expiresAt, DateTimeOffset now) => NonceClaimResult.Claimed;
+
+        public ValueTask<NonceClaimResult> TryClaimAsync(string scope, string nonce, DateTimeOffset expiresAt, DateTimeOffset now, CancellationToken cancellationToken)
+            => ValueTask.FromResult(NonceClaimResult.Claimed);
+    }
+
+    private sealed class ScriptedConfirmation : IAccountConfirmation
+    {
+        public bool Confirms { get; set; }
+
+        public ConfirmationResult? LastResult { get; private set; }
+
+        public ConfirmationChallenge CreateChallenge(string personHandle) => new ConfirmationChallenge { PersonHandle = personHandle, ChallengeBytes = new byte[] { 0 }, ExpiresUtc = DateTime.UtcNow.AddMinutes(5) };
+
+        public ConfirmationResult VerifySignedChallenge(string personHandle, byte[] signedChallenge)
+        {
+            LastResult = new ConfirmationResult { Confirmed = Confirms };
+            return LastResult;
+        }
+    }
+
+    private sealed class MapResolver : IPublicKeySetResolver
+    {
+        private readonly Dictionary<string, PublicKeySetData> _byHandle = new Dictionary<string, PublicKeySetData>(StringComparer.Ordinal);
+
+        public void Add(PublicKeySetData keySet) => _byHandle[keySet.KeySetHandle] = keySet;
+
+        public PublicKeySetData? ResolveByHandle(string keySetHandle) => _byHandle.TryGetValue(keySetHandle, out PublicKeySetData? found) ? found : null;
+
+        public PublicKeySetData? ResolveByKeyMaterial(string publicKeyPem) => null;
+
+        public IEnumerable<PublicKeySetData> FindKeyMaterialClaims(PublicKeySetData candidate) => Array.Empty<PublicKeySetData>();
+    }
+
     public sealed class StoresScenario
     {
     }
@@ -376,7 +526,12 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
 
     private sealed record ProofOutcome(string SignedForUs, int VersionOneStatus, int OtherAudienceStatus);
 
-    private sealed record AdmissionOutcome(bool IsConfirmedAdmission, bool ReloadedConfirmed, bool NullAdmitted, bool StrangerAdmitted, bool RotationReplaces);
+    private sealed record AdmissionOutcome(bool IsConfirmedAdmission, bool ReloadedConfirmed, bool NullAdmitted, bool StrangerAdmitted, bool RotationReplaces,
+        bool ConfirmedKeyAdmitted, bool UnconfirmedKeyAdmitted, bool AdmissionFollowsRotation, int StoredRows);
 
-    private sealed record HostChoiceOutcome(bool HostAdmissionKept, bool HalfKeyRefused);
+    private sealed record RecordingOutcome(int RowsAfterRefusal, bool RecordedTheEccKey, int RowsAfterSuccess, int RowsWithoutEccKey, bool InnerResultReturned);
+
+    private sealed record AllowlistOutcome(bool Refused, string Message);
+
+    private sealed record HostChoiceOutcome(bool HostAdmissionKept, bool HalfKeyRefused, bool NonceStoreKept, bool AdmissionBridged);
 }

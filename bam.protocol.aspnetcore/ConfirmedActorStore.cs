@@ -12,6 +12,11 @@ namespace Bam.Protocol.AspNetCore;
 /// one host instance per store, which is what <see cref="PersistentActorStoresRegistration"/> composes: a second instance
 /// over the same store wouldn't see the other's new confirmations until it restarted. A later confirmation of the same
 /// handle replaces the earlier one, so a handle that rotated its key confirms again to be admitted with the new one.
+/// <para>
+/// <see cref="Record"/> finds the handle's earlier rows with a repository query, which reads every stored confirmation,
+/// under the lock; each confirmation costs time in proportion to the confirmed handles. That is fine at current scale.
+/// Keep a handle-to-row map if confirmation volume grows.
+/// </para>
 /// </remarks>
 public sealed class ConfirmedActorStore
 {

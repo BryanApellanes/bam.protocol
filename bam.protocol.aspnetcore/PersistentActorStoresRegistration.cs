@@ -94,6 +94,7 @@ public static class PersistentActorStoresRegistration
         registry.AddDeviceKeyAccountConfirmation();
         if (storeOptions.AdmitConfirmedActors)
         {
+            ThrowIfAllowlisted(actorOptions);
             ConfirmedActorStore confirmations = new ConfirmedActorStore(registry.Get<IRepository>());
             IAccountConfirmation deviceKeys = registry.Get<IAccountConfirmation>();
             registry.For<ConfirmedActorStore>().Use(confirmations);
@@ -113,6 +114,21 @@ public static class PersistentActorStoresRegistration
         registry.AddActorAuthentication(actorOptions);
         ProvisionIssuerIdentity(registry, issuer);
         return registry;
+    }
+
+    /// <summary>
+    /// Refuses confirmation-gated admission on a host that lists admitted handles. Registration and confirmation are
+    /// anonymous, and confirming proves only possession of a key the registrant chose, so confirmation-gated admission is
+    /// open enrollment. It would silently replace the allowlist rather than add to it.
+    /// </summary>
+    private static void ThrowIfAllowlisted(ActorAuthenticationOptions actorOptions)
+    {
+        if (actorOptions.AdmittedHandles.Any(handle => !string.IsNullOrWhiteSpace(handle)))
+        {
+            throw new InvalidOperationException(
+                "AdmitConfirmedActors admits anyone who registers and confirms a key of their own, which is open enrollment; " +
+                "it can't be combined with ActorAuth:AdmittedHandles. A host that admits a fixed list leaves AdmitConfirmedActors off.");
+        }
     }
 
     /// <summary>
