@@ -24,6 +24,39 @@ public sealed record ActorStoreOptions
     public required string DataRoot { get; init; }
 
     /// <summary>
+    /// Gets where the named keys live, or null for <c>&lt;DataRoot&gt;/keys</c>. A relative path is taken under
+    /// <see cref="DataRoot"/>. Set it only to keep an existing layout readable (bamgateway keeps its keys at
+    /// <c>Security:Actor:KeyStoragePath</c>); the issuer's private store is always its <see cref="PrivateDirectory"/>.
+    /// </summary>
+    public string? KeysPath { get; init; }
+
+    /// <summary>
+    /// Gets where the encrypted profile and key-set store lives, or null for <c>&lt;DataRoot&gt;/profile</c>. A relative
+    /// path is taken under <see cref="DataRoot"/>. Set it only to keep an existing layout readable (bamgateway's is
+    /// <c>profiles</c>, plural).
+    /// </summary>
+    public string? ProfilePath { get; init; }
+
+    /// <summary>The full path of the named keys: <see cref="KeysPath"/>, or <c>&lt;DataRoot&gt;/keys</c>.</summary>
+    /// <returns>The full path.</returns>
+    public string ResolveKeysPath() => Resolve(KeysPath, KeysDirectory);
+
+    /// <summary>The full path of the profile store: <see cref="ProfilePath"/>, or <c>&lt;DataRoot&gt;/profile</c>.</summary>
+    /// <returns>The full path.</returns>
+    public string ResolveProfilePath() => Resolve(ProfilePath, ProfileDirectory);
+
+    private string Resolve(string? configured, string defaultDirectory)
+    {
+        string dataRoot = Path.GetFullPath(DataRoot);
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return Path.Combine(dataRoot, defaultDirectory);
+        }
+
+        return Path.GetFullPath(Path.IsPathRooted(configured) ? configured : Path.Combine(dataRoot, configured));
+    }
+
+    /// <summary>
     /// Gets the host's own actor handle, which issues enrollment certificates. Required.
     /// </summary>
     public required string ServerName { get; init; }

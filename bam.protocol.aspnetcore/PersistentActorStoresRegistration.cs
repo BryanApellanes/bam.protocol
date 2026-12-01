@@ -62,14 +62,13 @@ public static class PersistentActorStoresRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(storeOptions.DataRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeOptions.ServerName);
 
-        string dataRoot = Path.GetFullPath(storeOptions.DataRoot);
-        string keysRoot = Path.Combine(dataRoot, ActorStoreOptions.KeysDirectory);
+        string keysRoot = storeOptions.ResolveKeysPath();
         FileNamedKeyStorage keys = new FileNamedKeyStorage(keysRoot);
         AesKey storeKey = LoadOrCreateStoreKey(keys);
 
         // The persisted key keeps enrolled key sets readable across restarts; the one-argument overload would make a key
         // for this process only (bam.protocol#42).
-        registry.AddEncryptedProfileRepository(Path.Combine(dataRoot, ActorStoreOptions.ProfileDirectory), storeKey);
+        registry.AddEncryptedProfileRepository(storeOptions.ResolveProfilePath(), storeKey);
         if (storeOptions.RotationInterval is TimeSpan interval)
         {
             registry.For<KeySetRotationPolicy>().Use(new KeySetRotationPolicy(interval, TimeProvider.System));
