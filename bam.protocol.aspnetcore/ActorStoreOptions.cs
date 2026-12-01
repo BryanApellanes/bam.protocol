@@ -7,13 +7,13 @@ namespace Bam.Protocol.AspNetCore;
 /// </summary>
 public sealed record ActorStoreOptions
 {
-    /// <summary>The subdirectory of <see cref="DataRoot"/> holding named keys (store key, HMAC keys, server key).</summary>
+    /// <summary>The default subdirectory of <see cref="DataRoot"/> holding named keys (store key, HMAC keys, server key), used when <see cref="KeysPath"/> is unset.</summary>
     public const string KeysDirectory = "keys";
 
-    /// <summary>The subdirectory of <see cref="DataRoot"/> holding the encrypted profile and key-set store.</summary>
+    /// <summary>The default subdirectory of <see cref="DataRoot"/> holding the encrypted profile and key-set store, used when <see cref="ProfilePath"/> is unset.</summary>
     public const string ProfileDirectory = "profile";
 
-    /// <summary>The subdirectory of <see cref="KeysDirectory"/> holding the issuer's opaque private-key store.</summary>
+    /// <summary>The subdirectory of the keys directory (<see cref="ResolveKeysPath"/>) holding the issuer's opaque private-key store.</summary>
     public const string PrivateDirectory = "private";
 
     /// <summary>
@@ -36,8 +36,8 @@ public sealed record ActorStoreOptions
     /// <remarks>
     /// <b>A relative value is resolved against <see cref="DataRoot"/>, not the working directory.</b> A host whose
     /// setting is relative to the working directory must pass <c>Path.GetFullPath(setting)</c>. Pointing at the wrong
-    /// directory fails silently: an empty keys directory gets a new store key, and the existing stores are then
-    /// unreadable.
+    /// directory fails silently: an empty keys directory gets a new store key, existing entries become
+    /// unreadable, and new writes into a correct profile directory are encrypted with the new key, leaving the store mixed.
     /// </remarks>
     public string? KeysPath { get; init; }
 
