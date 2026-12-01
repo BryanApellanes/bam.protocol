@@ -40,11 +40,14 @@ public enum AccountKeyOp
 }
 
 /// <summary>
-/// Why a device key was removed (threeheadz-tracker#45 D11). It decides what the key signed before still counts for.
+/// Why a device key was removed (threeheadz-tracker#45 D11). Chain entries the key wrote stand either way; the reason
+/// sets the time before which what it signed outside the chain can still count, and only with a receipt.
 /// </summary>
 public enum AccountKeyRemovalReason
 {
-    /// <summary>Taken out of use. What it signed before stays valid.</summary>
+    /// <summary>Taken out of use. Chain entries it wrote stand; what it signed outside the chain counts only with a
+    /// trusted domain's <c>BAM-RECEIPT-1</c> timed before the domain accepted the removing entry, never by its own
+    /// date.</summary>
     Retired = 1,
 
     /// <summary>Possibly in someone else's hands since a stated time. Chain entries it wrote stand until a later entry undoes them; what it signed outside the chain counts only with a trusted domain's <c>BAM-RECEIPT-1</c> timed before that, never by its own date.</summary>

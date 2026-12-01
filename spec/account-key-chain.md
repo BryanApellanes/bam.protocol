@@ -160,9 +160,10 @@ request proofs, process certificates). A signature's own date is never trusted f
 holder of a stolen key can write any date: such a signature counts only with a trusted domain's
 `BAM-RECEIPT-1` receipt whose receipt time is before `compromisedSince` (threeheadz-tracker#45, SKIP
 certificates; receipts arrive in part D). A `retired` key is the same with the removal as the
-boundary: what it signed outside the chain counts only with a receipt timed before the domain accepted the entry that
-removed it. If a stolen key wrote entries before it was removed, the remedy is a later entry that
-undoes each one (`unlink`, `remove-recovery`, `remove-device`), signed by a key that is still current.
+boundary: what it signed outside the chain counts only with a receipt timed before the domain
+accepted the entry that removed it. If a stolen key wrote entries before it was removed, the remedy
+is a later entry that undoes each one (`unlink`, `remove-recovery`, `remove-device`), signed by a
+key that is still current.
 
 ### State
 
@@ -186,8 +187,9 @@ The codes are:
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
 - `NotYetSupported`.
 
-A refusal of the whole chain (`EmptyChain`, `TooManyEntries`) reports seq -1; every other refusal
-reports the seq of the entry refused.
+A refusal of the whole chain (`EmptyChain`, `TooManyEntries`) reports seq -1. Every other refusal
+reports the position (0-based) of the entry refused in the chain it was given. For an entry that passed
+the seq check, that is its seq; for `SeqOutOfOrder` it is where the entry sits, not the seq it claims.
 
 A host returns the code and logs it with the account id's first characters and the seq, never the
 payload.
