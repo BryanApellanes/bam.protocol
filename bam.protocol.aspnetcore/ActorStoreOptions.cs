@@ -17,24 +17,39 @@ public sealed record ActorStoreOptions
     public const string PrivateDirectory = "private";
 
     /// <summary>
-    /// Gets the directory everything persists under. Required. Keep it on a volume that survives restarts and back it
-    /// up as one unit: the stores are encrypted with a key kept in <see cref="KeysDirectory"/>, so a store restored
-    /// without its keys is unreadable.
+    /// Gets the directory the stores persist under by default, and the base for a relative <see cref="KeysPath"/> or
+    /// <see cref="ProfilePath"/>. Required. Keep it on a volume that survives restarts.
     /// </summary>
+    /// <remarks>
+    /// Back up and restore <see cref="ResolveKeysPath"/> and <see cref="ResolveProfilePath"/> as one unit, wherever they
+    /// are: the profile store is encrypted with a key kept in the keys directory, so either one restored without the
+    /// other is unreadable. With the defaults both sit under this directory; with a <see cref="KeysPath"/> outside it,
+    /// a backup of this directory alone misses the keys.
+    /// </remarks>
     public required string DataRoot { get; init; }
 
     /// <summary>
-    /// Gets where the named keys live, or null for <c>&lt;DataRoot&gt;/keys</c>. A relative path is taken under
-    /// <see cref="DataRoot"/>. Set it only to keep an existing layout readable (bamgateway keeps its keys at
-    /// <c>Security:Actor:KeyStoragePath</c>); the issuer's private store is always its <see cref="PrivateDirectory"/>.
+    /// Gets where the named keys live, or null for <c>&lt;DataRoot&gt;/keys</c>. Set it only to keep an existing layout
+    /// readable (bamgateway keeps its keys at <c>Security:Actor:KeyStoragePath</c>); the issuer's private store is always
+    /// its <see cref="PrivateDirectory"/>.
     /// </summary>
+    /// <remarks>
+    /// <b>A relative value is resolved against <see cref="DataRoot"/>, not the working directory.</b> A host whose
+    /// setting is relative to the working directory must pass <c>Path.GetFullPath(setting)</c>. Pointing at the wrong
+    /// directory fails silently: an empty keys directory gets a new store key, and the existing stores are then
+    /// unreadable.
+    /// </remarks>
     public string? KeysPath { get; init; }
 
     /// <summary>
-    /// Gets where the encrypted profile and key-set store lives, or null for <c>&lt;DataRoot&gt;/profile</c>. A relative
-    /// path is taken under <see cref="DataRoot"/>. Set it only to keep an existing layout readable (bamgateway's is
-    /// <c>profiles</c>, plural).
+    /// Gets where the encrypted profile and key-set store lives, or null for <c>&lt;DataRoot&gt;/profile</c>. Set it only
+    /// to keep an existing layout readable (bamgateway's is <c>profiles</c>, plural).
     /// </summary>
+    /// <remarks>
+    /// <b>A relative value is resolved against <see cref="DataRoot"/>, not the working directory.</b> A host whose
+    /// setting is relative to the working directory must pass <c>Path.GetFullPath(setting)</c>; an empty directory
+    /// reached by mistake reads as a store with no enrolled actors.
+    /// </remarks>
     public string? ProfilePath { get; init; }
 
     /// <summary>The full path of the named keys: <see cref="KeysPath"/>, or <c>&lt;DataRoot&gt;/keys</c>.</summary>
