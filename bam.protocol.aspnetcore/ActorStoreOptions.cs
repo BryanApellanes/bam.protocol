@@ -7,21 +7,69 @@ namespace Bam.Protocol.AspNetCore;
 /// </summary>
 public sealed record ActorStoreOptions
 {
-    /// <summary>The subdirectory of <see cref="DataRoot"/> holding named keys (store key, HMAC keys, server key).</summary>
+    /// <summary>The default subdirectory of <see cref="DataRoot"/> holding named keys (store key, HMAC keys, server key), used when <see cref="KeysPath"/> is unset.</summary>
     public const string KeysDirectory = "keys";
 
-    /// <summary>The subdirectory of <see cref="DataRoot"/> holding the encrypted profile and key-set store.</summary>
+    /// <summary>The default subdirectory of <see cref="DataRoot"/> holding the encrypted profile and key-set store, used when <see cref="ProfilePath"/> is unset.</summary>
     public const string ProfileDirectory = "profile";
 
-    /// <summary>The subdirectory of <see cref="KeysDirectory"/> holding the issuer's opaque private-key store.</summary>
+    /// <summary>The subdirectory of the keys directory (<see cref="ResolveKeysPath"/>) holding the issuer's opaque private-key store.</summary>
     public const string PrivateDirectory = "private";
 
     /// <summary>
-    /// Gets the directory everything persists under. Required. Keep it on a volume that survives restarts and back it
-    /// up as one unit: the stores are encrypted with a key kept in <see cref="KeysDirectory"/>, so a store restored
-    /// without its keys is unreadable.
+    /// Gets the directory the stores persist under by default, and the base for a relative <see cref="KeysPath"/> or
+    /// <see cref="ProfilePath"/>. Required. Keep it on a volume that survives restarts.
     /// </summary>
+    /// <remarks>
+    /// Back up and restore <see cref="ResolveKeysPath"/> and <see cref="ResolveProfilePath"/> as one unit, wherever they
+    /// are: the profile store is encrypted with a key kept in the keys directory, so either one restored without the
+    /// other is unreadable. With the defaults both sit under this directory; with a <see cref="KeysPath"/> outside it,
+    /// a backup of this directory alone misses the keys.
+    /// </remarks>
     public required string DataRoot { get; init; }
+
+    /// <summary>
+    /// Gets where the named keys live, or null for <c>&lt;DataRoot&gt;/keys</c>. Set it only to keep an existing layout
+    /// readable (bamgateway keeps its keys at <c>Security:Actor:KeyStoragePath</c>); the issuer's private store is always
+    /// its <see cref="PrivateDirectory"/>.
+    /// </summary>
+    /// <remarks>
+    /// <b>A relative value is resolved against <see cref="DataRoot"/>, not the working directory.</b> A host whose
+    /// setting is relative to the working directory must pass <c>Path.GetFullPath(setting)</c>. Pointing at the wrong
+    /// directory fails silently: an empty keys directory gets a new store key, existing entries become
+    /// unreadable, and new writes into a correct profile directory are encrypted with the new key, leaving the store mixed.
+    /// </remarks>
+    public string? KeysPath { get; init; }
+
+    /// <summary>
+    /// Gets where the encrypted profile and key-set store lives, or null for <c>&lt;DataRoot&gt;/profile</c>. Set it only
+    /// to keep an existing layout readable (bamgateway's is <c>profiles</c>, plural).
+    /// </summary>
+    /// <remarks>
+    /// <b>A relative value is resolved against <see cref="DataRoot"/>, not the working directory.</b> A host whose
+    /// setting is relative to the working directory must pass <c>Path.GetFullPath(setting)</c>; an empty directory
+    /// reached by mistake reads as a store with no enrolled actors.
+    /// </remarks>
+    public string? ProfilePath { get; init; }
+
+    /// <summary>The full path of the named keys: <see cref="KeysPath"/>, or <c>&lt;DataRoot&gt;/keys</c>.</summary>
+    /// <returns>The full path.</returns>
+    public string ResolveKeysPath() => Resolve(KeysPath, KeysDirectory);
+
+    /// <summary>The full path of the profile store: <see cref="ProfilePath"/>, or <c>&lt;DataRoot&gt;/profile</c>.</summary>
+    /// <returns>The full path.</returns>
+    public string ResolveProfilePath() => Resolve(ProfilePath, ProfileDirectory);
+
+    private string Resolve(string? configured, string defaultDirectory)
+    {
+        string dataRoot = Path.GetFullPath(DataRoot);
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return Path.Combine(dataRoot, defaultDirectory);
+        }
+
+        return Path.GetFullPath(Path.IsPathRooted(configured) ? configured : Path.Combine(dataRoot, configured));
+    }
 
     /// <summary>
     /// Gets the host's own actor handle, which issues enrollment certificates. Required.

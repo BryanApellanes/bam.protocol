@@ -38,12 +38,13 @@ public static class PersistentActorStoresRegistration
     public const string StoreIvName = "actor-auth-store-aes-iv";
 
     /// <summary>
-    /// Composes the persistent stores under <see cref="ActorStoreOptions.DataRoot"/> and registers actor authentication
-    /// over them:
+    /// Composes the persistent stores (by default under <see cref="ActorStoreOptions.DataRoot"/>; see
+    /// <see cref="ActorStoreOptions.ResolveKeysPath"/> and <see cref="ActorStoreOptions.ResolveProfilePath"/>) and
+    /// registers actor authentication over them:
     /// <list type="bullet">
-    /// <item><description>named key storage in <c>keys/</c>, with the stores' AES key created once and kept there (<see cref="LoadOrCreateStoreKey"/>);</description></item>
-    /// <item><description>the encrypted profile and key-set store in <c>profile/</c>, and an <see cref="ObjectDataRepository"/> over it for challenges and confirmations;</description></item>
-    /// <item><description>the issuer's opaque private-key store in <c>keys/private/</c>, its file names keyed by HMAC keys kept in <c>keys/</c> (<see cref="NamedKeyStorageHmacKeyProvider"/>);</description></item>
+    /// <item><description>named key storage in the keys directory, with the stores' AES key created once and kept there (<see cref="LoadOrCreateStoreKey"/>);</description></item>
+    /// <item><description>the encrypted profile and key-set store in the profile directory, and an <see cref="ObjectDataRepository"/> over it for challenges and confirmations;</description></item>
+    /// <item><description>the issuer's opaque private-key store in the keys directory's <c>private/</c>, its file names keyed by HMAC keys kept in the keys directory (<see cref="NamedKeyStorageHmacKeyProvider"/>);</description></item>
     /// <item><description>the certificate manager, issuing as <see cref="ActorStoreOptions.ServerName"/>, whose key set is provisioned on first start;</description></item>
     /// <item><description>device-key account confirmation, recorded for <see cref="ConfirmedActorAdmission"/> when <see cref="ActorStoreOptions.AdmitConfirmedActors"/> is set;</description></item>
     /// <item><description>the server signing key in Hybrid mode (<see cref="ActorAuthenticationRegistration.EnsureServerKey"/>), then <see cref="ActorAuthenticationRegistration.AddActorAuthentication(ServiceRegistry, ActorAuthenticationOptions?)"/>.</description></item>
@@ -62,14 +63,13 @@ public static class PersistentActorStoresRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(storeOptions.DataRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeOptions.ServerName);
 
-        string dataRoot = Path.GetFullPath(storeOptions.DataRoot);
-        string keysRoot = Path.Combine(dataRoot, ActorStoreOptions.KeysDirectory);
+        string keysRoot = storeOptions.ResolveKeysPath();
         FileNamedKeyStorage keys = new FileNamedKeyStorage(keysRoot);
         AesKey storeKey = LoadOrCreateStoreKey(keys);
 
         // The persisted key keeps enrolled key sets readable across restarts; the one-argument overload would make a key
         // for this process only (bam.protocol#42).
-        registry.AddEncryptedProfileRepository(Path.Combine(dataRoot, ActorStoreOptions.ProfileDirectory), storeKey);
+        registry.AddEncryptedProfileRepository(storeOptions.ResolveProfilePath(), storeKey);
         if (storeOptions.RotationInterval is TimeSpan interval)
         {
             registry.For<KeySetRotationPolicy>().Use(new KeySetRotationPolicy(interval, TimeProvider.System));

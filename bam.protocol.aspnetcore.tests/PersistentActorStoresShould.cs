@@ -267,6 +267,49 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void ReadAnExistingLayoutThroughExplicitPaths()
+    {
+        When.A<StoresScenario>("composes over gateway-style keys/ and profiles/ paths, registers a key set, then recomposes with and without the paths",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                string outside = NewDataRoot();
+                try
+                {
+                    ActorStoreOptions gatewayLayout = StoreOptions(dataRoot) with { KeysPath = Path.Combine(outside, "keys"), ProfilePath = "profiles" };
+                    ServiceRegistry first = new ServiceRegistry().AddPersistentActorStores(gatewayLayout, ActorOptions());
+                    EccKeyPair ecc = TestKeys.NewEcc();
+                    first.Get<IPublicKeySetRegistrar>().Register(new PublicKeySetData { KeySetHandle = "frank", PublicRsaKey = new RsaPublicPrivateKeyPair().PublicKeyPem, PublicEccKey = ecc.PublicPem });
+                    byte[] serverKey = new FileNamedKeyStorage(Path.Combine(outside, "keys")).GetNamedKey(ActorOptions().ServerKeyName) ?? Array.Empty<byte>();
+
+                    ServiceRegistry again = new ServiceRegistry().AddPersistentActorStores(gatewayLayout, ActorOptions());
+                    bool keySetRead = again.Get<IPublicKeySetResolver>().ResolveByHandle("frank")?.PublicEccKey == ecc.PublicPem;
+                    byte[] serverKeyAgain = new FileNamedKeyStorage(Path.Combine(outside, "keys")).GetNamedKey(ActorOptions().ServerKeyName) ?? Array.Empty<byte>();
+                    bool profilesUsed = Directory.Exists(Path.Combine(dataRoot, "profiles")) && !Directory.Exists(Path.Combine(dataRoot, ActorStoreOptions.ProfileDirectory));
+                    bool keysOutside = !Directory.Exists(Path.Combine(dataRoot, ActorStoreOptions.KeysDirectory));
+                    return new LayoutOutcome(keySetRead, serverKey.Length > 0 && serverKey.SequenceEqual(serverKeyAgain), profilesUsed, keysOutside,
+                        StoreOptions(dataRoot).ResolveProfilePath() == Path.Combine(Path.GetFullPath(dataRoot), ActorStoreOptions.ProfileDirectory));
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                    Remove(outside);
+                }
+            })
+            .TheTest
+            .ShouldPass<LayoutOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a key set registered over the explicit paths is read back after recomposing", outcome.KeySetRead);
+                because.ItsTrue("the server key kept at the explicit keys path is unchanged", outcome.SameServerKey);
+                because.ItsTrue("a relative profile path is taken under the data root, in place of profile/", outcome.ProfilesUsed);
+                because.ItsTrue("an absolute keys path is used as given, outside the data root", outcome.KeysOutside);
+                because.ItsTrue("without overrides the default layout is unchanged", outcome.DefaultsUnchanged);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void KeepWhatTheHostRegisteredAndRefuseAHalfStoreKey()
     {
         When.A<StoresScenario>("composes over a host admission, then loads a store key whose IV is missing",
@@ -530,6 +573,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
         bool ConfirmedKeyAdmitted, bool UnconfirmedKeyAdmitted, bool AdmissionFollowsRotation, int StoredRows);
 
     private sealed record RecordingOutcome(int RowsAfterRefusal, bool RecordedTheEccKey, int RowsAfterSuccess, int RowsWithoutEccKey, bool InnerResultReturned);
+
+    private sealed record LayoutOutcome(bool KeySetRead, bool SameServerKey, bool ProfilesUsed, bool KeysOutside, bool DefaultsUnchanged);
 
     private sealed record AllowlistOutcome(bool Refused, string Message);
 
