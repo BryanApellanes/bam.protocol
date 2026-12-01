@@ -31,6 +31,9 @@ public sealed class RequestProofEvaluator
     private readonly TimeProvider _clock;
     private readonly ILogger? _logger;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastCapacityWarning = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastVersion1Warning = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+    private readonly HashSet<int> _acceptedVersions;
+    private readonly string? _audience;
     private long _lastUnavailableError = long.MinValue;
 
     /// <summary>Creates the evaluator.</summary>
@@ -40,8 +43,10 @@ public sealed class RequestProofEvaluator
     /// <param name="clock">The time source; the system clock when null.</param>
     /// <param name="logger">Receives a warning when the nonce store refuses a proof for capacity; optional.</param>
     /// <exception cref="InvalidOperationException">
-    /// The maximum age is not positive or exceeds <see cref="MaximumMaxAge"/>, or the retry-after is not positive or
-    /// exceeds <see cref="MaximumRetryAfter"/>.
+    /// The maximum age is not positive or exceeds <see cref="MaximumMaxAge"/>; the retry-after is not positive or
+    /// exceeds <see cref="MaximumRetryAfter"/>; <see cref="ActorAuthenticationOptions.AcceptedProofVersions"/>
+    /// lists a version other than 1 or 2 (unset means 1); or it includes 2 without an origin in
+    /// <see cref="ActorAuthenticationOptions.RequestProofAudience"/>.
     /// </exception>
     public RequestProofEvaluator(IRequestProof proof, IRequestProofNonceStore nonces, ActorAuthenticationOptions options, TimeProvider? clock = null, ILogger<RequestProofEvaluator>? logger = null)
     {
@@ -56,6 +61,23 @@ public sealed class RequestProofEvaluator
         if (options.RequestProofRetryAfter <= TimeSpan.Zero || options.RequestProofRetryAfter > MaximumRetryAfter)
         {
             throw new InvalidOperationException("ActorAuth:RequestProofRetryAfter must be positive and at most one hour (write it as hh:mm:ss; a bare number is read as days).");
+        }
+
+        IReadOnlyList<int> versions = options.ProofVersionsInEffect();
+        if (versions.Any(v => !CanonicalRequest.KnownVersions.Contains(v)))
+        {
+            throw new InvalidOperationException("ActorAuth:AcceptedProofVersions may list only 1 and 2.");
+        }
+
+        _acceptedVersions = new HashSet<int>(versions);
+        if (_acceptedVersions.Contains(2))
+        {
+            if (!CanonicalRequest.TryCanonicalOrigin(options.RequestProofAudience, out string? audience))
+            {
+                throw new InvalidOperationException("ActorAuth:AcceptedProofVersions includes 2, so ActorAuth:RequestProofAudience must be this host's origin, for example https://www.bamapps.net (no path, query or fragment).");
+            }
+
+            _audience = audience;
         }
 
         _proof = proof;
@@ -109,6 +131,26 @@ public sealed class RequestProofEvaluator
             return RequestProofResult.Failed($"Request proof required: {CanonicalRequest.NonceHeader} header missing or malformed.");
         }
 
+        string? versionText = request.Headers[CanonicalRequest.ProofVersionHeader].FirstOrDefault();
+        int proofVersion;
+        if (versionText is null)
+        {
+            proofVersion = 1;
+        }
+        else if (versionText == "1" || versionText == "2")
+        {
+            proofVersion = versionText[0] - '0';
+        }
+        else
+        {
+            return RequestProofResult.Failed($"Request proof failed: {CanonicalRequest.ProofVersionHeader} must be 1 or 2.");
+        }
+
+        if (!_acceptedVersions.Contains(proofVersion))
+        {
+            return RequestProofResult.Failed($"Request proof refused: this host does not accept version {proofVersion} proofs; it accepts {AcceptedVersionsText()} (see {CanonicalRequest.AcceptedVersionsHeader}). Change the client's configured proof version; never lower it because a host asked.", RequestProofFailure.Version);
+        }
+
         DateTimeOffset now = _clock.GetUtcNow();
         DateTimeOffset signedAt;
         try
@@ -138,7 +180,7 @@ public sealed class RequestProofEvaluator
         string canonical;
         try
         {
-            canonical = CanonicalRequest.Compose(request.Method, target.Key, target.Value, timestamp, nonce!, bodyDigest);
+            canonical = CanonicalRequest.Compose(proofVersion, proofVersion == 2 ? _audience : null, request.Method, target.Key, target.Value, timestamp, nonce!, bodyDigest);
         }
         catch (ArgumentException)
         {
@@ -147,7 +189,9 @@ public sealed class RequestProofEvaluator
         string? algorithm = request.Headers[Headers.BodySignatureAlgorithm].FirstOrDefault();
         if (!_proof.Verify(canonical, signature, algorithm, eccPublicKeyPem))
         {
-            return RequestProofResult.Failed("Request proof failed: the signature does not verify over this request with the registered ECC key.");
+            return proofVersion == 2
+                ? RequestProofResult.Failed($"Request proof failed: the signature does not verify over this request for this host's audience ({_audience}) with the registered ECC key. A proof signed for another host fails here.")
+                : RequestProofResult.Failed("Request proof failed: the signature does not verify over this request with the registered ECC key.");
         }
 
         string scope = PublicKeyFingerprint.Of(eccPublicKeyPem) ?? eccPublicKeyPem;
@@ -169,6 +213,11 @@ public sealed class RequestProofEvaluator
         switch (claim)
         {
             case NonceClaimResult.Claimed:
+                if (proofVersion == 1 && _acceptedVersions.Contains(2))
+                {
+                    WarnVersion1(scope, now);
+                }
+
                 return RequestProofResult.Verified;
             case NonceClaimResult.AlreadyUsed:
                 return RequestProofResult.Failed("Request proof failed: the nonce was already used.");
@@ -186,6 +235,35 @@ public sealed class RequestProofEvaluator
                 // logged exception names the value, for whoever debugs a store built against a newer enum.
                 ErrorUnavailable(now, new InvalidOperationException($"The nonce store answered with a claim result this host does not know ({(int)claim})."));
                 return RequestProofResult.Failed(UnavailableReason, RequestProofFailure.Unavailable);
+        }
+    }
+
+    private string AcceptedVersionsText()
+    {
+        return string.Join(" and ", _acceptedVersions.OrderBy(v => v).Select(v => v.ToString(CultureInfo.InvariantCulture)));
+    }
+
+    /// <summary>
+    /// Logs, at Warning and at most once an hour per key, that a key still signs version 1 proofs while this host also
+    /// accepts version 2, so the keys that haven't moved can be found before version 1 is turned off.
+    /// </summary>
+    private void WarnVersion1(string scope, DateTimeOffset now)
+    {
+        if (_logger is null)
+        {
+            return;
+        }
+
+        long tick = now.UtcTicks;
+        long last = _lastVersion1Warning.GetOrAdd(scope, long.MinValue);
+        if (last != long.MinValue && tick - last < TimeSpan.TicksPerHour)
+        {
+            return;
+        }
+
+        if (_lastVersion1Warning.TryUpdate(scope, tick, last))
+        {
+            _logger.LogWarning("Request proof accepted in version 1 from signing key {KeyFingerprint}; this host also accepts version 2 (audience {Audience}). Move the client to version 2 before version 1 is turned off.", scope, _audience);
         }
     }
 

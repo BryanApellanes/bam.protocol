@@ -8,7 +8,8 @@ namespace Bam.Protocol.AspNetCore;
 /// <see cref="RequestProofEvaluator"/> in this library answers the same way: 401 for a proof that is itself
 /// unacceptable; 503 with <c>Retry-After</c> when the host could not check it (a nonce-store outage) or could not
 /// record it (the store is full); and 429 with <c>Retry-After</c> when one signing key is over its own nonce
-/// quota. Without the distinction a client reads an outage as "my key is bad" and a 401-rate alert reads it as an
+/// quota. A proof in a version the host does not accept is a 401 that also lists the accepted versions in
+/// <c>Bam-Proof-Versions</c> (bam.protocol#112). Without the distinction a client reads an outage as "my key is bad" and a 401-rate alert reads it as an
 /// attack, and answering one key's quota with a 5xx would make a healthy host look down (bam.protocol#58). A host
 /// with its own error format calls
 /// <see cref="StatusCodeOf"/> or reads <see cref="RequestProofResult.Failure"/> directly.
@@ -65,6 +66,12 @@ public static class RequestProofRefusal
         {
             long seconds = Math.Max(1L, (long)Math.Ceiling(options.RequestProofRetryAfter.TotalSeconds));
             http.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (result.Failure == RequestProofFailure.Version)
+        {
+            // Diagnosis only: clients never retry at a lower version because of it (bam.protocol#112).
+            http.Response.Headers[CanonicalRequest.AcceptedVersionsHeader] = string.Join(", ", options.ProofVersionsInEffect().Select(v => v.ToString(CultureInfo.InvariantCulture)));
         }
 
         return Results.Problem(detail: result.Reason ?? "Request proof failed.", statusCode: status);
