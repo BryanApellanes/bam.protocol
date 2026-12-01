@@ -254,6 +254,12 @@ host's origin on the line after the version line, and the other six lines are ve
   never against the request's `Host` header, so a proof made for another host fails even when the
   same key is admitted at both. The client signs the origin its operator says the host has; by
   default the C# client uses the origin of the address it was built with.
+- **A host reachable under several names** lists them all *(setting: `RequestProofAudiences`, used
+  instead of `RequestProofAudience`, never with it)*. The origin built from the request's scheme and
+  `Host` header then only picks one of the listed origins, and the proof is checked against that one.
+  A request whose origin is not listed is refused before its signature is checked, so no nonce is
+  spent and an unlisted origin can never be signed for. Behind a proxy, the original scheme and host
+  must be forwarded. A list of one behaves like the single setting and ignores `Host`.
 - **The version is signed**, so the header cannot be used to downgrade a proof: a version 2 proof
   sent without its header is checked as version 1 and fails, and so does a relabelled one.
 - **Which versions a host accepts** is a setting *(`AcceptedProofVersions`; unset means 1)*. The
