@@ -32,12 +32,33 @@ public sealed class ActorAuthRequestDecoratorOptions
     /// <summary>Gets or sets the signature algorithm of the request proof; it must be on the host's allow-list.</summary>
     public string ProofAlgorithm { get; set; } = CanonicalRequest.DefaultAlgorithm;
 
+    /// <summary>
+    /// Gets or sets the canonical-request version of the request proof: 1 (the default) or 2, which names the host
+    /// (bam.protocol#112). Set it to what the host's operator says the host accepts. It is a setting on purpose: the
+    /// decorator never lowers it because a host's answer (its <c>Bam-Proof-Versions</c> header) asks, since an unsigned
+    /// answer must not be able to weaken a proof.
+    /// </summary>
+    public int ProofVersion { get; set; } = 1;
+
+    /// <summary>
+    /// Gets or sets the audience a version 2 proof is signed for: the host's canonical origin, as its operator configured
+    /// it (<c>ActorAuth:RequestProofAudience</c>). Null uses the origin of the host address the decorator was built with,
+    /// which is right unless the host is reached through an address other than its public origin. Ignored for version 1.
+    /// </summary>
+    public string? ProofAudience { get; set; }
+
     /// <summary>Gets or sets the clock. Tests replace it.</summary>
     public TimeProvider Clock { get; set; } = TimeProvider.System;
 
     /// <summary>
-    /// Gets or sets the client used for the token endpoint. Null makes one. It is never the client the
-    /// decorated requests go through, so a token request is not itself decorated.
+    /// Gets or sets the client used for the token endpoint. Null makes one that does not follow redirects. It is
+    /// never the client the decorated requests go through, so a token request is not itself decorated.
     /// </summary>
+    /// <remarks>
+    /// A client given here must not follow redirects either (<c>HttpClientHandler.AllowAutoRedirect = false</c>):
+    /// a 307 or 308 from the token endpoint would resend the signed client token to another origin. A redirect
+    /// that reaches this class is refused. The same holds for the <c>HttpClient</c> of the <c>BamClient</c> the
+    /// decorator is attached to, whose requests carry the server token and the request proof.
+    /// </remarks>
     public HttpClient? TokenClient { get; set; }
 }

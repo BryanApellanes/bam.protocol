@@ -138,6 +138,60 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseARedirectFromTheTokenEndpoint()
+    {
+        When.A<ActorAuthClient>("refuses a 3xx token answer, naming only the redirect's origin, and sends nothing", (scenario) =>
+            {
+                (HttpStatusCode Status, Uri? Location)[] answers =
+                {
+                    (HttpStatusCode.TemporaryRedirect, new Uri("https://evil.test/collect?k=1")),
+                    (HttpStatusCode.PermanentRedirect, new Uri("https://www.host.test/actor/token")),
+                    (HttpStatusCode.Found, new Uri("/elsewhere", UriKind.Relative)),
+                    (HttpStatusCode.MultipleChoices, null),
+                    (HttpStatusCode.TemporaryRedirect, new Uri("https://ada:hunter2@evil.test:8443/collect")),
+                };
+                List<RedirectAnswer> seen = new List<RedirectAnswer>();
+                int calls = 0;
+                foreach ((HttpStatusCode status, Uri? location) in answers)
+                {
+                    ManualClock clock = new ManualClock(Start);
+                    FakeHost host = new FakeHost(clock) { TokenStatus = status, TokenLocation = location };
+                    BamClient client = Client(host, clock);
+                    try
+                    {
+                        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+                        seen.Add(new RedirectAnswer(0, "none"));
+                    }
+                    catch (ActorAuthException refused)
+                    {
+                        seen.Add(new RedirectAnswer(refused.StatusCode, refused.Message));
+                    }
+
+                    calls += host.Calls.Count;
+                }
+
+                return new RedirectOutcome(seen, calls);
+            })
+            .TheTest
+            .ShouldPass<RedirectOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("each redirect is refused with its status", outcome.Answers.Select(answer => answer.Status).SequenceEqual(new[] { 307, 308, 302, 300, 307 }));
+                because.ItsTrue($"userinfo in the location never reaches the message ({outcome.Answers[4].Message})",
+                    outcome.Answers[4].Message.Contains("'https://evil.test:8443'", StringComparison.Ordinal)
+                    && !outcome.Answers[4].Message.Contains("hunter2", StringComparison.Ordinal)
+                    && !outcome.Answers[4].Message.Contains("ada", StringComparison.Ordinal));
+                because.ItsTrue("each refusal says it was a redirect", outcome.Answers.All(answer => answer.Message.Contains("answered with a redirect", StringComparison.Ordinal)));
+                because.ItsTrue($"the refusal names the target's origin only ({outcome.Answers[0].Message})",
+                    outcome.Answers[0].Message.Contains("'https://evil.test'", StringComparison.Ordinal) && !outcome.Answers[0].Message.Contains("collect", StringComparison.Ordinal));
+                because.ItsTrue("a relative location is described, not echoed", outcome.Answers[2].Message.Contains("a path on the host", StringComparison.Ordinal));
+                because.ItsTrue("a redirect with no location says so", outcome.Answers[3].Message.Contains("no location", StringComparison.Ordinal));
+                because.ItsTrue("no request is sent", outcome.CallCount == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void SayWhenTheHostIssuesNoToken()
     {
         When.A<ActorAuthClient>("throws with the host's status when no token is issued, and sends nothing", (scenario) =>
@@ -180,15 +234,118 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
-    private static BamClient Client(FakeHost host, ManualClock clock, HostBinding? sendTo = null)
+    private static BamClient Client(FakeHost host, ManualClock clock, HostBinding? sendTo = null, HostBinding? decoratorFor = null)
     {
         EccKeyPair actor = new EccKeyPair();
         ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(
             new PrivateKeyProvider(actor.PrivateKey.Value),
             "ada",
-            new Uri(Host.ToString()),
+            new Uri((decoratorFor ?? Host).ToString()),
             new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, TokenClient = new HttpClient(host) });
         return new BamClient(new JsonObjectDataEncoder(), sendTo ?? Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
+    }
+
+    [UnitTest]
+    public void SignVersionTwoProofsForTheHostsOriginUnlessToldOtherwise()
+    {
+        When.A<ActorAuthClient>("sends one request with the default settings, one at version 2, and one at version 2 with an audience set", (scenario) =>
+            {
+                ManualClock clock = new ManualClock(Start);
+                EccKeyPair actor = new EccKeyPair();
+                SentCall plain = SendOne(actor, clock, new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock });
+                SentCall two = SendOne(actor, clock, new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, ProofVersion = 2 });
+                SentCall overridden = SendOne(actor, clock, new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, ProofVersion = 2, ProofAudience = "https://www.bamapps.net" });
+                PrivateKeyProvider key = new PrivateKeyProvider(actor.PrivateKey.Value);
+                Uri host = new Uri(Host.ToString());
+                string? unknown = Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ProofVersion = 3 }));
+                bool badAudience;
+                try
+                {
+                    new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ProofVersion = 2, ProofAudience = "https://www.bamapps.net/app" }).Dispose();
+                    badAudience = false;
+                }
+                catch (ArgumentException refused) when (refused is not ArgumentOutOfRangeException)
+                {
+                    badAudience = true;
+                }
+
+                SentCall international = DecorateOne(actor, clock, new Uri("https://bücher.example:8443/"));
+                SentCall ipv6 = DecorateOne(actor, clock, new Uri("http://[::1]:8080/"));
+                DefaultAudienceOutcome defaults = new DefaultAudienceOutcome(
+                    VerifiesAs(international, actor, "https://xn--bcher-kva.example:8443"),
+                    VerifiesAs(international, actor, "https://xn--bcher-kva.example"),
+                    VerifiesAs(ipv6, actor, "http://[::1]:8080"),
+                    VerifiesAs(ipv6, actor, "http://[::1]"));
+
+                return new VersionTwoOutcome(plain.ProofVersion, two.ProofVersion,
+                    VerifiesAs(two, actor, "http://host.test"), VerifiesAs(two, actor, "https://host.test"),
+                    VerifiesAs(overridden, actor, "https://www.bamapps.net"), unknown, badAudience, defaults);
+            })
+            .TheTest
+            .ShouldPass<VersionTwoOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the default is version 1, which sends no version header", outcome.DefaultVersion is null);
+                because.ItsTrue("version 2 sends X-Bam-Proof-Version: 2", outcome.TwoVersion == "2");
+                because.ItsTrue("and signs for the host address's origin, with its default port dropped", outcome.VerifiesForHostOrigin);
+                because.ItsTrue("which another origin doesn't match", !outcome.VerifiesForOtherScheme);
+                because.ItsTrue("a configured audience is signed instead", outcome.OverrideVerifies);
+                because.ItsTrue("an unknown version is refused", outcome.UnknownVersion == "options");
+                because.ItsTrue("a version 2 audience that isn't an origin is refused", outcome.BadAudienceRefused);
+                because.ItsTrue("an internationalised host on port 8443 signs its xn-- form with the port", outcome.Defaults.InternationalWithPort);
+                because.ItsTrue("and not without the port", !outcome.Defaults.InternationalWithoutPort);
+                because.ItsTrue("an IPv6 host on port 8080 signs it in brackets with the port", outcome.Defaults.Ipv6WithPort);
+                because.ItsTrue("and not without the port", !outcome.Defaults.Ipv6WithoutPort);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static SentCall SendOne(EccKeyPair actor, ManualClock clock, ActorAuthRequestDecoratorOptions options)
+    {
+        FakeHost host = new FakeHost(clock);
+        options.TokenClient = new HttpClient(host);
+        using ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(new PrivateKeyProvider(actor.PrivateKey.Value), "ada", new Uri(Host.ToString()), options);
+        BamClient client = new BamClient(new JsonObjectDataEncoder(), Host) { HttpClient = new HttpClient(host), RequestDecorator = decorator };
+        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+        return host.Calls.Single();
+    }
+
+    /// <summary>
+    /// Decorates one POST to <paramref name="hostAddress"/> with a version 2 decorator built for that address and no
+    /// configured audience, and returns what it put on the request, so the default audience is checked by what it signs.
+    /// </summary>
+    private static SentCall DecorateOne(EccKeyPair actor, ManualClock clock, Uri hostAddress)
+    {
+        FakeHost tokens = new FakeHost(clock);
+        ActorAuthRequestDecoratorOptions options = new ActorAuthRequestDecoratorOptions { Audience = Audience, Clock = clock, TokenClient = new HttpClient(tokens), ProofVersion = 2 };
+        using ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(new PrivateKeyProvider(actor.PrivateKey.Value), "ada", hostAddress, options);
+        byte[] body = Encoding.UTF8.GetBytes("hello");
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, new Uri(hostAddress, "/things")) { Content = new ByteArrayContent(body) };
+        decorator.DecorateAsync(request, body).GetAwaiter().GetResult();
+        return new SentCall(request.Headers.Authorization?.Parameter, 0, Header(request, CanonicalRequest.NonceHeader), "hello",
+            Header(request, CanonicalRequest.ProofVersionHeader), Header(request, Bam.Web.Headers.BodySignature),
+            Header(request, CanonicalRequest.TimestampHeader), request.RequestUri!.PathAndQuery);
+    }
+
+    private static string? Header(HttpRequestMessage request, string name)
+    {
+        return request.Headers.TryGetValues(name, out IEnumerable<string>? values) ? values.First() : null;
+    }
+
+    private static bool VerifiesAs(SentCall call, EccKeyPair actor, string audience)
+    {
+        int question = call.Target!.IndexOf('?');
+        string path = question < 0 ? call.Target : call.Target.Substring(0, question);
+        string query = question < 0 ? string.Empty : call.Target.Substring(question);
+        string canonical = CanonicalRequest.Compose(2, audience, "POST", path, query, long.Parse(call.Timestamp!, System.Globalization.CultureInfo.InvariantCulture),
+            call.Nonce!, CanonicalRequest.BodyDigest(Encoding.UTF8.GetBytes(call.Body)));
+        Signature signature = new Signature
+        {
+            SignatureBytes = Convert.FromBase64String(call.Signature!),
+            Data = canonical,
+            Algorithm = CanonicalRequest.DefaultAlgorithm,
+        };
+        return new EccSignatureProvider().VerifySignature(signature, new EccPublicKey(actor.PublicPem)).Success;
     }
 
     private static string? Refusal(Action build)
@@ -198,7 +355,7 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             build();
             return null;
         }
-        catch (ArgumentOutOfRangeException refused)
+        catch (ArgumentException refused)
         {
             return refused.ParamName;
         }
@@ -231,6 +388,17 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     }
                 }
 
+                // The other direction: a decorator built for HTTPS, a client sending over HTTP.
+                BamClient downgraded = Client(host, clock, Host, new HostBinding("host.test", 443) { Ssl = true });
+                try
+                {
+                    downgraded.ReceiveResponseAsync(Post(downgraded, "hello")).GetAwaiter().GetResult();
+                }
+                catch (InvalidOperationException refused)
+                {
+                    refusals.Add(refused.Message);
+                }
+
                 BamClient sameOrigin = Client(host, clock, new HostBinding("HOST.TEST", 80));
                 int sameOriginStatus = sameOrigin.ReceiveResponseAsync(Post(sameOrigin, "hello")).GetAwaiter().GetResult().StatusCode;
 
@@ -239,8 +407,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<OriginOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"each of the three other origins is refused ({outcome.Refusals.Count})", outcome.Refusals.Count == 3);
+                because.ItsTrue($"each of the three other origins, and an HTTP client for an HTTPS decorator, is refused ({outcome.Refusals.Count})", outcome.Refusals.Count == 4);
                 because.ItsTrue("the refusal names both origins", outcome.Refusals.All(message => message.Contains("http://host.test", StringComparison.Ordinal)));
+                because.ItsTrue("an HTTP client is refused for an HTTPS decorator", outcome.Refusals.Count > 3 && outcome.Refusals[3].Contains("https://host.test", StringComparison.Ordinal));
                 because.ItsTrue("an HTTPS client is refused for an HTTP host", outcome.Refusals.Count > 1 && outcome.Refusals[1].Contains("https://host.test", StringComparison.Ordinal));
                 because.ItsTrue($"only the same-origin call asked for a token ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 1);
                 because.ItsTrue($"only the same-origin call was sent ({outcome.CallCount})", outcome.CallCount == 1);
@@ -280,6 +449,44 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 because.ItsTrue($"every call throws ActorAuthException ({string.Join(", ", outcome.Thrown)})", outcome.Thrown.All(name => name == nameof(ActorAuthException)));
                 because.ItsTrue($"each call asks again rather than keeping the token ({outcome.TokenRequestCount})", outcome.TokenRequestCount == 3);
                 because.ItsTrue("no request is sent with it", outcome.CallCount == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseATokenAnswerThatHasAlreadyExpired()
+    {
+        When.A<ActorAuthClient>("refuses a token whose expiresUtc is now, earlier, or the earliest time there is, without sending", (scenario) =>
+            {
+                string[] expiries = { "2026-11-29T12:00:00Z", "2026-11-29T11:59:00Z", "0001-01-01T00:00:01Z" };
+                List<string> thrown = new List<string>();
+                int calls = 0;
+                foreach (string expiry in expiries)
+                {
+                    ManualClock clock = new ManualClock(Start);
+                    FakeHost host = new FakeHost(clock) { TokenBody = "{\"token\":\"t\",\"expiresUtc\":\"" + expiry + "\"}" };
+                    BamClient client = Client(host, clock);
+                    try
+                    {
+                        client.ReceiveResponseAsync(Post(client, "hello")).GetAwaiter().GetResult();
+                        thrown.Add("none");
+                    }
+                    catch (ActorAuthException refused)
+                    {
+                        thrown.Add(refused.Message.Contains("Check the host's clock", StringComparison.Ordinal) ? "expired" : refused.Message);
+                    }
+
+                    calls += host.Calls.Count;
+                }
+
+                return new ExpiredOutcome(thrown, calls);
+            })
+            .TheTest
+            .ShouldPass<ExpiredOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"each answer is refused as expired ({string.Join(", ", outcome.Thrown)})", outcome.Thrown.Count == 3 && outcome.Thrown.All(reason => reason == "expired"));
+                because.ItsTrue("no request is sent with an expired token", outcome.CallCount == 0);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -328,7 +535,10 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                     Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(6) })),
                     Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.Zero })),
                     Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { RenewBefore = TimeSpan.FromSeconds(-1) })),
-                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(5) }).Dispose()));
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { ClientTokenLifetime = TimeSpan.FromMinutes(5) }).Dispose()),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { TokenPath = "https://other.test/actor/token" })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { TokenPath = "//other.test/actor/token" })),
+                    Refusal(() => new ActorAuthRequestDecorator(key, "ada", host, new ActorAuthRequestDecoratorOptions { TokenPath = "/api/actor/token" }).Dispose()));
             })
             .TheTest
             .ShouldPass<SettingsOutcome>((because, outcome) =>
@@ -337,6 +547,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 because.ItsTrue("a zero lifetime is refused", outcome.Zero == "options");
                 because.ItsTrue("a negative renewal margin is refused", outcome.NegativeRenew == "options");
                 because.ItsTrue("five minutes is allowed", outcome.FiveMinutes is null);
+                because.ItsTrue("an absolute token path on another origin is refused", outcome.AbsoluteTokenPath == "options");
+                because.ItsTrue("a scheme-relative token path on another origin is refused", outcome.SchemeRelativeTokenPath == "options");
+                because.ItsTrue("a path under a path base on the host is allowed", outcome.PathBaseTokenPath is null);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -356,7 +569,13 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
     {
     }
 
-    private sealed record SentCall(string? Bearer, int ProofHeaderCount, string? Nonce, string Body);
+    private sealed record SentCall(string? Bearer, int ProofHeaderCount, string? Nonce, string Body,
+        string? ProofVersion = null, string? Signature = null, string? Timestamp = null, string? Target = null);
+
+    private sealed record VersionTwoOutcome(string? DefaultVersion, string? TwoVersion, bool VerifiesForHostOrigin, bool VerifiesForOtherScheme,
+        bool OverrideVerifies, string? UnknownVersion, bool BadAudienceRefused, DefaultAudienceOutcome Defaults);
+
+    private sealed record DefaultAudienceOutcome(bool InternationalWithPort, bool InternationalWithoutPort, bool Ipv6WithPort, bool Ipv6WithoutPort);
 
     private sealed record SentOutcome(IReadOnlyList<SentCall> Calls, IReadOnlyList<string> TokenRequests);
 
@@ -372,7 +591,13 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
 
     private sealed record ConcurrencyOutcome(int TokenRequestCount, int CallCount, int DistinctNonces, int DistinctBearers, bool AllSucceeded);
 
-    private sealed record SettingsOutcome(string? TooLong, string? Zero, string? NegativeRenew, string? FiveMinutes);
+    private sealed record SettingsOutcome(string? TooLong, string? Zero, string? NegativeRenew, string? FiveMinutes, string? AbsoluteTokenPath, string? SchemeRelativeTokenPath, string? PathBaseTokenPath);
+
+    private sealed record ExpiredOutcome(IReadOnlyList<string> Thrown, int CallCount);
+
+    private sealed record RedirectAnswer(int Status, string Message);
+
+    private sealed record RedirectOutcome(IReadOnlyList<RedirectAnswer> Answers, int CallCount);
 
     private sealed record TokenRequestBody(string ClientToken);
 
@@ -419,6 +644,8 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
 
         internal string? TokenBody { get; init; }
 
+        internal Uri? TokenLocation { get; init; }
+
         internal TimeSpan TokenDelay { get; init; }
 
         internal IReadOnlyList<SentCall> Calls
@@ -462,7 +689,9 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
                 }
                 string expires = (_clock.GetUtcNow() + TokenLifetime).ToString("o");
                 string answer = TokenBody ?? "{\"token\":\"server-token-" + count + "\",\"expiresUtc\":\"" + expires + "\",\"keyFingerprint\":\"00\"}";
-                return new HttpResponseMessage(TokenStatus) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+                HttpResponseMessage tokenAnswer = new HttpResponseMessage(TokenStatus) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+                tokenAnswer.Headers.Location = TokenLocation;
+                return tokenAnswer;
             }
 
             int proofHeaders = 0;
@@ -478,7 +707,10 @@ public class ActorAuthRequestDecoratorShould : UnitTestMenuContainer
             HttpStatusCode status;
             lock (_calls)
             {
-                _calls.Add(new SentCall(request.Headers.Authorization?.Parameter, proofHeaders, nonce, body));
+                string? version = request.Headers.TryGetValues(CanonicalRequest.ProofVersionHeader, out IEnumerable<string>? versions) ? versions.First() : null;
+                string? signature = request.Headers.TryGetValues(Bam.Web.Headers.BodySignature, out IEnumerable<string>? signatures) ? signatures.First() : null;
+                string? timestamp = request.Headers.TryGetValues(CanonicalRequest.TimestampHeader, out IEnumerable<string>? timestamps) ? timestamps.First() : null;
+                _calls.Add(new SentCall(request.Headers.Authorization?.Parameter, proofHeaders, nonce, body, version, signature, timestamp, request.RequestUri!.PathAndQuery));
                 status = _statuses.Count > 0 ? _statuses.Dequeue() : HttpStatusCode.OK;
             }
 
