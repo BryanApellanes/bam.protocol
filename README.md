@@ -121,6 +121,35 @@ public class OrderService
 }
 ```
 
+### Hosting actor authentication with persistent stores
+
+An ASP.NET host that serves enrollment, tokens and `/invoke` composes its durable state with one call and bridges it with
+another (bam.protocol#140):
+
+```csharp
+ActorAuthenticationOptions actorOptions = builder.Configuration.GetSection("ActorAuth").Get<ActorAuthenticationOptions>()!;
+ServiceRegistry actorStores = new ServiceRegistry().AddPersistentActorStores(
+    new ActorStoreOptions { DataRoot = "/data/actor", ServerName = "www.example.com", AdmitConfirmedActors = true },
+    actorOptions);
+builder.Services.AddActorAuthentication(actorStores);
+builder.Services.AddBamInvocation(webServices, new BamInvocationOptions { InvocableTypes = new[] { typeof(MyService) } });
+
+app.UseRouting();
+app.UseActorAuthentication();
+app.MapActorEnrollment();   // /actor/register|challenge|confirm
+app.MapActorToken();        // /actor/token
+app.MapBamInvocation();     // /invoke
+```
+
+Everything persists under `DataRoot`:
+- `keys/`: the stores' AES key, HMAC keys and the server signing key;
+- `keys/private/`: the issuer's private keys;
+- `profile/`: key sets, profiles, pending challenges and confirmations.
+
+Back the directory up as one unit: the stores are unreadable without their keys. With `AdmitConfirmedActors`, an actor is
+admitted once `/actor/confirm` succeeds, and only with the ECC key it held then (`ConfirmedActorAdmission`). An
+`IActorAdmission` or `IRequestProofNonceStore` the host registers in the registry first is kept.
+
 ## Known Gaps / Not Yet Implemented
 
 - **`ISecretExchange` is deprecated** -- Marked `[Obsolete("Use Ecc keys to exchange shared secrets")]`. The `SecretExchange` class still exists but should not be used in new code; ECC key exchange via `IClientSessionState.DeriveSessionAesKey()` is the replacement.

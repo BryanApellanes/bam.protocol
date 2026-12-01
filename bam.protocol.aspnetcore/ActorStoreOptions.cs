@@ -1,0 +1,49 @@
+namespace Bam.Protocol.AspNetCore;
+
+/// <summary>
+/// Where and how <see cref="PersistentActorStoresRegistration.AddPersistentActorStores"/> keeps an actor-auth host's
+/// durable state: enrolled key sets, profiles, pending challenges, confirmations, the issuer's private keys and the
+/// server signing key.
+/// </summary>
+public sealed record ActorStoreOptions
+{
+    /// <summary>The subdirectory of <see cref="DataRoot"/> holding named keys (store key, HMAC keys, server key).</summary>
+    public const string KeysDirectory = "keys";
+
+    /// <summary>The subdirectory of <see cref="DataRoot"/> holding the encrypted profile and key-set store.</summary>
+    public const string ProfileDirectory = "profile";
+
+    /// <summary>The subdirectory of <see cref="KeysDirectory"/> holding the issuer's opaque private-key store.</summary>
+    public const string PrivateDirectory = "private";
+
+    /// <summary>
+    /// Gets the directory everything persists under. Required. Keep it on a volume that survives restarts and back it
+    /// up as one unit: the stores are encrypted with a key kept in <see cref="KeysDirectory"/>, so a store restored
+    /// without its keys is unreadable.
+    /// </summary>
+    public required string DataRoot { get; init; }
+
+    /// <summary>
+    /// Gets the host's own actor handle, which issues enrollment certificates. Required.
+    /// </summary>
+    public required string ServerName { get; init; }
+
+    /// <summary>
+    /// Gets the least time between two key rotations of one handle, or null for no limit. A limit keeps a handle from
+    /// rotating into a fresh nonce quota as often as it likes.
+    /// </summary>
+    public TimeSpan? RotationInterval { get; init; }
+
+    /// <summary>
+    /// Gets the break-glass admin RSA public key PEM that authorizes key-set revocation, or null to leave revocation
+    /// unavailable (fail-closed).
+    /// </summary>
+    public string? AdminPublicKeyPem { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether to admit exactly the actors that confirmed possession of their keys, pinned to
+    /// the ECC key they held when they confirmed (<see cref="ConfirmedActorAdmission"/>). Off by default, which leaves
+    /// admission to <see cref="ConfiguredActorAdmission"/>, or to an <see cref="IActorAdmission"/> the host registered first.
+    /// </summary>
+    public bool AdmitConfirmedActors { get; init; }
+}

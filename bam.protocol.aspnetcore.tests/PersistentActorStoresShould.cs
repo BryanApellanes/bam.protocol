@@ -1,0 +1,328 @@
+using System.Net.Http.Json;
+using Bam.Data.Repositories;
+using Bam.DependencyInjection;
+using Bam.Encryption;
+using Bam.Protocol.Client;
+using Bam.Protocol.Profile;
+using Bam.Server;
+using Bam.Test;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace Bam.Protocol.AspNetCore.Tests;
+
+/// <summary>
+/// bam.protocol#140: a host composed with <see cref="PersistentActorStoresRegistration"/> serves enrollment, confirmation,
+/// tokens and <c>/invoke</c> on Kestrel, admits exactly the confirmed actors, and keeps key sets, confirmations and the
+/// server key across a restart over the same data root.
+/// </summary>
+[UnitTestMenu("PersistentActorStores Should", Selector = "pas")]
+public class PersistentActorStoresShould : UnitTestMenuContainer
+{
+    private const string Audience = "https://host.test";
+
+    [UnitTest]
+    public void EnrollConfirmAndInvokeAcrossARestart()
+    {
+        When.A<StoresScenario>("enrolls two actors, confirms one, invokes, restarts the host over the same data root and invokes again",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    RsaPublicPrivateKeyPair aliceRsa = new RsaPublicPrivateKeyPair();
+                    EccKeyPair aliceEcc = TestKeys.NewEcc();
+                    RsaPublicPrivateKeyPair bobRsa = new RsaPublicPrivateKeyPair();
+                    EccKeyPair bobEcc = TestKeys.NewEcc();
+
+                    string firstWho;
+                    int unconfirmedStatus;
+                    byte[] serverKeyBefore;
+                    using (RunningHost host = RunningHost.Start(dataRoot))
+                    {
+                        host.Register("alice", aliceRsa, aliceEcc);
+                        host.Register("bob", bobRsa, bobEcc);
+                        host.Confirm("alice", aliceRsa);
+                        firstWho = host.Client("alice", aliceEcc).InvokeAsync<string>("WhoAmI").GetAwaiter().GetResult();
+                        unconfirmedStatus = TokenStatusOf(() => host.Client("bob", bobEcc).InvokeAsync<string>("Ping").GetAwaiter().GetResult());
+                        serverKeyBefore = ServerKey(dataRoot);
+                    }
+
+                    string afterRestart;
+                    int reRegisterStatus;
+                    using (RunningHost restarted = RunningHost.Start(dataRoot))
+                    {
+                        afterRestart = restarted.Client("alice", aliceEcc).InvokeAsync<string>("WhoAmI").GetAwaiter().GetResult();
+                        reRegisterStatus = restarted.RegisterStatus("alice", new RsaPublicPrivateKeyPair(), TestKeys.NewEcc());
+                    }
+
+                    return new StoresOutcome(
+                        firstWho,
+                        unconfirmedStatus,
+                        afterRestart,
+                        serverKeyBefore.AsSpan().SequenceEqual(ServerKey(dataRoot)),
+                        reRegisterStatus);
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<StoresOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a confirmed actor invokes through the typed client ({outcome.FirstWho})", outcome.FirstWho.StartsWith("alice@", StringComparison.Ordinal));
+                because.ItsTrue($"an enrolled but unconfirmed actor gets no token ({outcome.UnconfirmedTokenStatus})", outcome.UnconfirmedTokenStatus == 401);
+                because.ItsTrue($"after a restart the same key set and confirmation still invoke ({outcome.AfterRestart})", outcome.AfterRestart.StartsWith("alice@", StringComparison.Ordinal));
+                because.ItsTrue("the server key is the same after the restart", outcome.SameServerKey);
+                because.ItsTrue($"the enrolled handle is still taken after the restart ({outcome.ReRegisterStatus})", outcome.ReRegisterStatus == 400);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AdmitOnlyTheKeyAnActorConfirmedWith()
+    {
+        When.A<StoresScenario>("records a confirmation and asks about the confirmed key, another key, no key and a reload",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    ServiceRegistry registry = Compose(dataRoot);
+                    ConfirmedActorStore store = registry.Get<ConfirmedActorStore>();
+                    IActorAdmission admission = registry.Get<IActorAdmission>();
+                    string confirmed = new string('a', 64);
+                    string rotated = new string('b', 64);
+                    store.Record("alice", confirmed.ToUpperInvariant(), DateTime.UtcNow);
+                    TestActor alice = new TestActor("alice");
+                    ConfirmedActorStore reloaded = new ConfirmedActorStore(registry.Get<IRepository>());
+                    store.Record("alice", rotated, DateTime.UtcNow);
+                    ConfirmedActorStore afterRotation = new ConfirmedActorStore(registry.Get<IRepository>());
+                    return new AdmissionOutcome(
+                        admission is ConfirmedActorAdmission,
+                        reloaded.IsConfirmed("alice", confirmed),
+                        admission.IsAdmitted(alice, null),
+                        admission.IsAdmitted(new TestActor("mallory"), confirmed),
+                        afterRotation.IsConfirmed("alice", rotated) && !afterRotation.IsConfirmed("alice", confirmed));
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<AdmissionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("AdmitConfirmedActors installs ConfirmedActorAdmission", outcome.IsConfirmedAdmission);
+                because.ItsTrue("a confirmation persists and is read back, fingerprint case aside", outcome.ReloadedConfirmed);
+                because.ItsTrue("a null fingerprint is refused", !outcome.NullAdmitted);
+                because.ItsTrue("a handle that never confirmed is refused", !outcome.StrangerAdmitted);
+                because.ItsTrue("a later confirmation replaces the earlier key, in storage too", outcome.RotationReplaces);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepWhatTheHostRegisteredAndRefuseAHalfStoreKey()
+    {
+        When.A<StoresScenario>("composes over a host admission, then loads a store key whose IV is missing",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    ServiceRegistry registry = new ServiceRegistry();
+                    IActorAdmission hostAdmission = new FixedAdmission();
+                    registry.For<IActorAdmission>().Use(hostAdmission);
+                    registry.AddPersistentActorStores(StoreOptions(dataRoot), ActorOptions());
+
+                    FileNamedKeyStorage halfKeys = new FileNamedKeyStorage(Path.Combine(dataRoot, "half"));
+                    halfKeys.SaveNamedKey(PersistentActorStoresRegistration.StoreKeyName, new byte[32]);
+                    bool halfRefused = false;
+                    try
+                    {
+                        PersistentActorStoresRegistration.LoadOrCreateStoreKey(halfKeys);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        halfRefused = true;
+                    }
+
+                    return new HostChoiceOutcome(ReferenceEquals(registry.Get<IActorAdmission>(), hostAdmission), halfRefused);
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<HostChoiceOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("an admission the host registered first is kept", outcome.HostAdmissionKept);
+                because.ItsTrue("a store key without its IV fails rather than orphaning the stores", outcome.HalfKeyRefused);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static ServiceRegistry Compose(string dataRoot)
+    {
+        return new ServiceRegistry().AddPersistentActorStores(StoreOptions(dataRoot), ActorOptions());
+    }
+
+    private static ActorStoreOptions StoreOptions(string dataRoot)
+    {
+        return new ActorStoreOptions { DataRoot = dataRoot, ServerName = "host.test", AdmitConfirmedActors = true };
+    }
+
+    private static ActorAuthenticationOptions ActorOptions()
+    {
+        return new ActorAuthenticationOptions
+        {
+            Enabled = true,
+            EnrolledActorAccess = BamAccess.Execute,
+            ClientTokenAudience = Audience,
+        };
+    }
+
+    private static byte[] ServerKey(string dataRoot)
+    {
+        return new FileNamedKeyStorage(Path.Combine(dataRoot, ActorStoreOptions.KeysDirectory)).GetNamedKey(ActorOptions().ServerKeyName) ?? Array.Empty<byte>();
+    }
+
+    private static string NewDataRoot()
+    {
+        return Path.Combine(Path.GetTempPath(), "bam-pas-" + Guid.NewGuid().ToString("N"));
+    }
+
+    private static void Remove(string dataRoot)
+    {
+        if (Directory.Exists(dataRoot))
+        {
+            Directory.Delete(dataRoot, recursive: true);
+        }
+    }
+
+    private static int TokenStatusOf(Action call)
+    {
+        try
+        {
+            call();
+            return 200;
+        }
+        catch (ActorAuthException refused)
+        {
+            return refused.StatusCode;
+        }
+    }
+
+    /// <summary>A host composed with the two calls, on Kestrel over a loopback port.</summary>
+    private sealed class RunningHost : IDisposable
+    {
+        private readonly WebApplication _app;
+        private readonly HttpClient _http;
+        private readonly List<ActorAuthRequestDecorator> _decorators = new List<ActorAuthRequestDecorator>();
+
+        private RunningHost(WebApplication app)
+        {
+            _app = app;
+            Address = new Uri(app.Urls.First());
+            _http = new HttpClient { BaseAddress = Address };
+        }
+
+        public Uri Address { get; }
+
+        public static RunningHost Start(string dataRoot)
+        {
+            ServiceRegistry actorStores = Compose(dataRoot);
+            ServiceRegistry services = new ServiceRegistry();
+            services.For<TestInvocationService>().Use<TestInvocationService>();
+            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Services.AddActorAuthentication(actorStores);
+            builder.Services.AddBamInvocation(services, new BamInvocationOptions { InvocableTypes = new[] { typeof(TestInvocationService) } });
+            WebApplication app = builder.Build();
+            app.UseRouting();
+            app.UseActorAuthentication();
+            app.MapActorEnrollment();
+            app.MapActorToken();
+            app.MapBamInvocation();
+            app.StartAsync().GetAwaiter().GetResult();
+            return new RunningHost(app);
+        }
+
+        public void Register(string handle, RsaPublicPrivateKeyPair rsa, EccKeyPair ecc)
+        {
+            int status = RegisterStatus(handle, rsa, ecc);
+            if (status != 200)
+            {
+                throw new InvalidOperationException($"Registering {handle} answered {status}.");
+            }
+        }
+
+        public int RegisterStatus(string handle, RsaPublicPrivateKeyPair rsa, EccKeyPair ecc)
+        {
+            ActorRegistrationRequest request = new ActorRegistrationRequest { KeySetHandle = handle, PublicRsaKeyPem = rsa.PublicKeyPem, PublicEccKeyPem = ecc.PublicPem };
+            return (int)_http.PostAsJsonAsync("/actor/register", request).GetAwaiter().GetResult().StatusCode;
+        }
+
+        public void Confirm(string handle, RsaPublicPrivateKeyPair rsa)
+        {
+            HttpResponseMessage challenged = _http.PostAsJsonAsync("/actor/challenge", new ActorChallengeRequest { PersonHandle = handle }).GetAwaiter().GetResult();
+            ActorChallengeResponse challenge = challenged.Content.ReadFromJsonAsync<ActorChallengeResponse>().GetAwaiter().GetResult()
+                ?? throw new InvalidOperationException("No challenge.");
+            RsaPrivateKey privateKey = new RsaPrivateKey(rsa.GetAsymmetricCipherKeyPair().Private);
+            byte[] signature = privateKey.Sign(Convert.FromBase64String(challenge.ChallengeBase64)).SignatureBytes;
+            HttpResponseMessage confirmed = _http.PostAsJsonAsync("/actor/confirm", new ActorConfirmRequest { PersonHandle = handle, SignatureBase64 = Convert.ToBase64String(signature) }).GetAwaiter().GetResult();
+            if (!confirmed.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException($"Confirming {handle} answered {(int)confirmed.StatusCode}.");
+            }
+        }
+
+        public BamClient<TestInvocationService> Client(string handle, EccKeyPair ecc)
+        {
+            ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(
+                new PrivateKeyProvider(ecc.PrivateKey.Value), handle, Address, new ActorAuthRequestDecoratorOptions { Audience = Audience });
+            _decorators.Add(decorator);
+            return new BamClient<TestInvocationService>(new HostBinding(Address.Host, Address.Port)) { RequestDecorator = decorator };
+        }
+
+        public void Dispose()
+        {
+            foreach (ActorAuthRequestDecorator decorator in _decorators)
+            {
+                decorator.Dispose();
+            }
+
+            _http.Dispose();
+            _app.StopAsync().GetAwaiter().GetResult();
+            _app.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private sealed class FixedAdmission : IActorAdmission
+    {
+        public bool IsAdmitted(IActor actor, string? keyFingerprint)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Names the thing under test in the test output.</summary>
+    public sealed class StoresScenario
+    {
+    }
+
+    private sealed record StoresOutcome(string FirstWho, int UnconfirmedTokenStatus, string AfterRestart, bool SameServerKey, int ReRegisterStatus);
+
+    private sealed record AdmissionOutcome(bool IsConfirmedAdmission, bool ReloadedConfirmed, bool NullAdmitted, bool StrangerAdmitted, bool RotationReplaces);
+
+    private sealed record HostChoiceOutcome(bool HostAdmissionKept, bool HalfKeyRefused);
+}
