@@ -137,6 +137,11 @@ public sealed class AccountKeyChainVerifier
                 return Refuse(AccountKeyRefusal.WrongSignatureKind, position, "A device key's signature is carried as DER.");
             }
 
+            if (!AccountKeyDerSignature.IsCanonical(envelope.Value.Signature))
+            {
+                return Refuse(AccountKeyRefusal.NonCanonicalSignature, position, "The signature is not strict DER with a low S.");
+            }
+
             if (!SignatureVerifies(envelope.Value, signer))
             {
                 return Refuse(AccountKeyRefusal.BadSignature, position, "The signature doesn't verify over the payload with the signer's device key.");

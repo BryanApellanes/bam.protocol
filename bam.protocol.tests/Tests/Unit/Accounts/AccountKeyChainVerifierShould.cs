@@ -282,7 +282,109 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void AcceptOnlyLowSStrictDerSignatures()
+    {
+        When.A<AccountKeyChainVerifierShould>("signs until it gets a high S, then checks both forms, a padded integer, trailing bytes, and a chain carrying the high-S twin",
+            () => this,
+            _ =>
+            {
+                using TestDevice laptop = new TestDevice("Laptop");
+                using TestDevice phone = new TestDevice("Phone");
+                AccountChainBuilder builder = new AccountChainBuilder(laptop);
+                AccountKeyEntry entry = builder.Next(new AddDeviceOperation(phone.Key), AccountKeySigner.Device(laptop.Fingerprint));
+                byte[] payload = AccountKeyEntryCodec.Encode(entry).Value!;
+                byte[] high = Array.Empty<byte>();
+                for (int attempt = 0; attempt < 64 && high.Length == 0; attempt++)
+                {
+                    byte[] candidate = laptop.DeviceKey.SignData(payload, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+                    if (!AccountKeyDerSignature.IsCanonical(candidate))
+                    {
+                        high = candidate;
+                    }
+                }
+
+                byte[] low = AccountKeyDerSignature.Canonicalize(high);
+                byte[] padded = PadFirstInteger(low);
+                byte[] trailing = low.Append((byte)0).ToArray();
+                bool lowVerifies = laptop.DeviceKey.VerifyData(payload, low, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+                bool highVerifies = laptop.DeviceKey.VerifyData(payload, high, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+                builder.AddEnvelope(AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload, high)).Value!);
+                return new LowSOutcome(high.Length > 0, lowVerifies && highVerifies, AccountKeyDerSignature.IsCanonical(low),
+                    AccountKeyDerSignature.Canonicalize(low).AsSpan().SequenceEqual(low),
+                    AccountKeyDerSignature.IsCanonical(padded) || AccountKeyDerSignature.IsCanonical(trailing), Refusal(builder),
+                    Throws<ArgumentException>(() => AccountKeyDerSignature.Canonicalize(new byte[] { 0x30, 0x00 })));
+            })
+            .TheTest
+            .ShouldPass<LowSOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the signer produced a high-S signature to test with", outcome.FoundHigh);
+                because.ItsTrue("both S values verify, which is why only one may be carried", outcome.BothVerify);
+                because.ItsTrue("the low-S form is canonical", outcome.LowIsCanonical);
+                because.ItsTrue("canonicalizing a canonical signature changes nothing", outcome.CanonicalizeIsIdempotent);
+                because.ItsTrue("a padded integer or a trailing byte is not canonical", !outcome.LooseFormsAccepted);
+                because.ItsTrue($"a chain carrying the high-S twin is refused ({outcome.Refusal})", outcome.Refusal == "NonCanonicalSignature@1");
+                because.ItsTrue("Canonicalize refuses bytes that aren't a signature", outcome.GarbageThrows);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void CountANamesLengthInCodePointsAndRefuseWhiteSpaceAtItsEnds()
+    {
+        When.A<AccountKeyChainVerifierShould>("encodes names of 64 and 65 emoji, with inner and edge white space, and with a lone surrogate",
+            () => this,
+            _ =>
+            {
+                using TestDevice device = new TestDevice("Laptop");
+                string key = char.ConvertFromUtf32(0x1F511);
+                string? Named(string name) => Encode(new AccountKeyEntry(device.Fingerprint, 1, new string('a', 64), new AddDeviceOperation(device.Key with { Name = name }), AccountKeySigner.Device(device.Fingerprint)));
+                return new NameOutcome(
+                    Named(string.Concat(Enumerable.Repeat(key, 64))),
+                    Named(string.Concat(Enumerable.Repeat(key, 65))),
+                    Named("My laptop"),
+                    Named("Laptop "),
+                    Named("　Laptop"),
+                    Named("Laptop\ud83d"));
+            })
+            .TheTest
+            .ShouldPass<NameOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"64 emoji are 64 code points, though 128 UTF-16 units ({outcome.SixtyFour})", outcome.SixtyFour is null);
+                because.ItsTrue("65 emoji are one too many", outcome.SixtyFive is not null);
+                because.ItsTrue($"a space inside the name is fine ({outcome.InnerSpace})", outcome.InnerSpace is null);
+                because.ItsTrue("a trailing no-break space is refused", outcome.TrailingNoBreak is not null);
+                because.ItsTrue("a leading ideographic space is refused", outcome.LeadingIdeographic is not null);
+                because.ItsTrue("a lone surrogate is refused", outcome.LoneSurrogate is not null);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static string? Encode(AccountKeyEntry entry) => AccountKeyEntryCodec.Encode(entry).Error;
+
+    /// <summary>The same signature with a needless leading zero on r: valid BER, not strict DER.</summary>
+    private static byte[] PadFirstInteger(byte[] der)
+    {
+        int rLength = der[3];
+        List<byte> result = new List<byte> { 0x30, (byte)(der[1] + 1), 0x02, (byte)(rLength + 1), 0x00 };
+        result.AddRange(der.Skip(4));
+        return result.ToArray();
+    }
+
+    private static bool Throws<TException>(Action action) where TException : Exception
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (TException)
+        {
+            return true;
+        }
+    }
 
     private static string Refusal(AccountChainBuilder builder) => Describe(AccountChainBuilder.Verifier().Verify(builder.Chain));
 
@@ -317,6 +419,10 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
     }
 
     private sealed record RoundTripOutcome(int Expected, int RoundTripped, bool Genesis);
+
+    private sealed record LowSOutcome(bool FoundHigh, bool BothVerify, bool LowIsCanonical, bool CanonicalizeIsIdempotent, bool LooseFormsAccepted, string Refusal, bool GarbageThrows);
+
+    private sealed record NameOutcome(string? SixtyFour, string? SixtyFive, string? InnerSpace, string? TrailingNoBreak, string? LeadingIdeographic, string? LoneSurrogate);
 
     private sealed record RefusedEncodingOutcome(int Attempted, int Refused, string Errors);
 

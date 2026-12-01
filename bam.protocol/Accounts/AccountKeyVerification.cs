@@ -71,6 +71,10 @@ public enum AccountKeyRefusal
     /// <summary>A passkey signed the entry, or it's a <c>reset-devices</c>. Their rules (delays, cancels, the home RP id)
     /// arrive with bam.protocol#103 part C; until then such a chain is refused rather than half checked.</summary>
     NotYetSupported = 21,
+
+    /// <summary>A device key's signature is not in its one form: strict DER with a low S
+    /// (<see cref="AccountKeyDerSignature"/>). A second form would give the entry a second envelope hash.</summary>
+    NonCanonicalSignature = 22,
 }
 
 /// <summary>

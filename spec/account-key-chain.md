@@ -13,6 +13,8 @@ in [`vectors/account-key-chain.json`](vectors/account-key-chain.json) pin it, an
 keys. Entries signed by recovery passkeys (delays, cancels, `reset-devices`, the home RP id) and the
 rules for a push against a domain's accepted chain (`ConflictBelowHead`, `Fork`) arrive in part C.
 Until then a verifier refuses those entries with `NotYetSupported` rather than half checking them.
+Part C also has to give the WebAuthn envelope one encoding, as this part does for DER: the passkey's
+signature normalized to low S, and the rest of the assertion pinned so that no part can be re-spelled.
 
 ## Entries
 
@@ -71,7 +73,7 @@ that doesn't come back byte for byte is refused.
 |---|---|
 | `device` | The device key: base64url of its canonical SubjectPublicKeyInfo. It signs entries and profiles. |
 | `request` | The request key, in the same form and different from `device`. It signs request proofs and issues process certificates, and never signs an entry (D7). |
-| `name` | A name for people: 1 to 64 characters, with no space at either end. |
+| `name` | A name for people: 1 to 64 Unicode scalar values (code points, not UTF-16 units or bytes), whose first and last are not Unicode White_Space: U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. |
 | `protection` | `software`, `hardware` or `strongbox`, as the device's store reported it. |
 | `fingerprint` | A device key's fingerprint. |
 | `reason` | `retired`, or `compromised` (D11). |
@@ -93,7 +95,11 @@ parts      (each: 4-byte big-endian length, then that many bytes)
 ```
 
 - **DER (kind 1)** has two parts: the payload, then the device key's DER ECDSA signature over it
-  (SHA-256).
+  (SHA-256). The signature is strict DER (minimal lengths, minimal positive integers, nothing after
+  the sequence) with a **low S**: S at most n/2, where n is the order of P-256. ECDSA libraries
+  produce either S or n - S, and both verify, so a writer replaces S with n - S when S is above n/2
+  (`AccountKeyDerSignature.Canonicalize` in C#), and a verifier refuses any other form as
+  `NonCanonicalSignature`.
 - **WebAuthn (kind 2)** has six parts:
   1. the payload;
   2. the assertion's authenticatorData;
@@ -110,7 +116,8 @@ parts      (each: 4-byte big-endian length, then that many bytes)
   bytes after the last part is refused.
 
 **The hash.** The next entry's `prev` is the lowercase hex SHA-256 of the whole envelope. Swapping a
-signature changes it, and so does grafting a later entry onto a different history.
+signature changes it, and so does grafting a later entry onto a different history. Each entry has
+exactly one envelope encoding (one payload, one signature form), so it has exactly one hash.
 
 ## Verifying
 
@@ -128,7 +135,8 @@ For each entry, in order:
    - Genesis is signed by the key it lists.
    - Every other entry is signed by a device key that is current at that point. A request key is
      refused as `RequestKeyCannotSign`.
-   - A device key's signature is DER and verifies with SHA-256 over the payload.
+   - A device key's signature is DER, is in its one form (strict DER, low S), and verifies with
+     SHA-256 over the payload.
 4. **The operation's rules.**
    - `add-device`:
      - The signer's protection isn't `software`.
@@ -142,6 +150,13 @@ For each entry, in order:
 
 A device key may remove the last current device key, itself included. After that only a recovery
 passkey can add one (part C).
+
+**Removal never rewrites history.** Removing a key, or marking it compromised, never undoes an entry
+already in the chain, including entries the key wrote after its `compromisedSince`. The chain stays
+valid from genesis. `compromisedSince` governs only signatures made outside the chain (profiles,
+request proofs, process certificates): a relying party refuses those when they're dated at or after
+that time. If a stolen key wrote entries before it was removed, the remedy is a later entry that
+undoes each one (`unlink`, `remove-recovery`, `remove-device`), signed by a key that is still current.
 
 ### State
 
@@ -160,7 +175,7 @@ A verified chain gives:
 The codes are:
 - `EmptyChain`, `TooManyEntries`, `EnvelopeTooLarge`, `MalformedEnvelope`, `MalformedEntry`;
 - `SeqOutOfOrder`, `WrongAccount`, `BadPrev`;
-- `SignerNotCurrent`, `RequestKeyCannotSign`, `WrongSignatureKind`, `BadSignature`;
+- `SignerNotCurrent`, `RequestKeyCannotSign`, `WrongSignatureKind`, `NonCanonicalSignature`, `BadSignature`;
 - `SoftwareKeyCannotAddDevice`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
 - `NotYetSupported`.

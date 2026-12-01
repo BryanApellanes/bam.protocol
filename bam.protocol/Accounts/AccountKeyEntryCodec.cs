@@ -42,7 +42,7 @@ public sealed class AccountKeyCodecResult<T>
 /// </summary>
 public static class AccountKeyEntryCodec
 {
-    /// <summary>The most characters a device's name may have.</summary>
+    /// <summary>The most Unicode scalar values (code points) a device's name may have.</summary>
     public const int MaximumNameLength = 64;
 
     /// <summary>The most bytes a passkey credential id may have (WebAuthn's limit).</summary>
@@ -125,7 +125,7 @@ public static class AccountKeyEntryCodec
         AccountKeyOp? op = OpFromName(opText);
         if (op is null)
         {
-            return AccountKeyCodecResult<AccountKeyEntry>.Failure($"'{opText}' is not an operation.");
+            return AccountKeyCodecResult<AccountKeyEntry>.Failure("The op is not an operation.");
         }
 
         AccountKeyCodecResult<AccountKeyOperation> operation = ReadOperation(op.Value, reader);
@@ -518,14 +518,38 @@ public static class AccountKeyEntryCodec
             return "The request key must be a different key from the device key.";
         }
 
-        if (device.Name.Length is 0 or > MaximumNameLength || device.Name != device.Name.Trim())
+        if (!IsName(device.Name))
         {
-            return $"name must be 1 to {MaximumNameLength} characters with no space at either end.";
+            return $"name must be 1 to {MaximumNameLength} code points, with no Unicode White_Space at either end.";
         }
 
         return device.Protection is DeviceKeyProtection.Software or DeviceKeyProtection.Hardware or DeviceKeyProtection.StrongBox
             ? null
             : "protection is not software, hardware or strongbox.";
+    }
+
+    /// <summary>
+    /// A name: 1 to <see cref="MaximumNameLength"/> Unicode scalar values (not UTF-16 units, not bytes), whose first and
+    /// last are not Unicode White_Space (U+0009-000D, U+0020, U+0085, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F,
+    /// U+205F, U+3000; exactly what <see cref="Rune.IsWhiteSpace"/> reports). Lone surrogates never get this far: the
+    /// payload is strict UTF-8.
+    /// </summary>
+    private static bool IsName(string name)
+    {
+        List<Rune> runes = new List<Rune>();
+        ReadOnlySpan<char> rest = name.AsSpan();
+        while (!rest.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf16(rest, out Rune rune, out int used) != System.Buffers.OperationStatus.Done)
+            {
+                return false;
+            }
+
+            runes.Add(rune);
+            rest = rest[used..];
+        }
+
+        return runes.Count is > 0 and <= MaximumNameLength && !Rune.IsWhiteSpace(runes[0]) && !Rune.IsWhiteSpace(runes[^1]);
     }
 
     private static string? CheckCoseKey(byte[] coseKey)

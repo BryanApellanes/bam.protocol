@@ -76,7 +76,7 @@ internal sealed class AccountChainBuilder
     public static byte[] Envelope(AccountKeyEntry entry, ECDsa signingKey)
     {
         byte[] payload = AccountKeyEntryCodec.Encode(entry).Value ?? throw new InvalidOperationException(AccountKeyEntryCodec.Encode(entry).Error);
-        byte[] signature = signingKey.SignData(payload, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        byte[] signature = AccountKeyDerSignature.Canonicalize(signingKey.SignData(payload, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
         return AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload, signature)).Value!;
     }
 
