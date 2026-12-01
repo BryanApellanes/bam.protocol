@@ -32,6 +32,21 @@ public sealed class ActorAuthRequestDecoratorOptions
     /// <summary>Gets or sets the signature algorithm of the request proof; it must be on the host's allow-list.</summary>
     public string ProofAlgorithm { get; set; } = CanonicalRequest.DefaultAlgorithm;
 
+    /// <summary>
+    /// Gets or sets the canonical-request version of the request proof: 1 (the default) or 2, which names the host
+    /// (bam.protocol#112). Set it to what the host's operator says the host accepts. It is a setting on purpose: the
+    /// decorator never lowers it because a host's answer (its <c>Bam-Proof-Versions</c> header) asks, since an unsigned
+    /// answer must not be able to weaken a proof.
+    /// </summary>
+    public int ProofVersion { get; set; } = 1;
+
+    /// <summary>
+    /// Gets or sets the audience a version 2 proof is signed for: the host's canonical origin, as its operator configured
+    /// it (<c>ActorAuth:RequestProofAudience</c>). Null uses the origin of the host address the decorator was built with,
+    /// which is right unless the host is reached through an address other than its public origin. Ignored for version 1.
+    /// </summary>
+    public string? ProofAudience { get; set; }
+
     /// <summary>Gets or sets the clock. Tests replace it.</summary>
     public TimeProvider Clock { get; set; } = TimeProvider.System;
 

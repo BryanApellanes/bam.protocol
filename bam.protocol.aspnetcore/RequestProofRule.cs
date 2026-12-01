@@ -132,4 +132,11 @@ public enum RequestProofFailure
     /// the host is healthy, so a host answers 429, not a 5xx that a health check or an alert would count against it.
     /// </summary>
     KeyQuota = 4,
+
+    /// <summary>
+    /// The proof was signed in a canonical-request version this host does not accept (bam.protocol#112). Answered with
+    /// 401 and <see cref="CanonicalRequest.AcceptedVersionsHeader"/>; not retryable, because moving versions is a
+    /// configuration change.
+    /// </summary>
+    Version = 5,
 }

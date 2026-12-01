@@ -12,6 +12,7 @@ library in its own tests.
 | `der-raw.json` | The same signatures as DER and as raw `r‖s`. |
 | `tokens.json` | Tokens for fixed claims, tokens whose signature must be refused, and signed tokens the host cannot read. |
 | `request-proof.json` | Whole requests, with the verdict a host with default settings gives. Replays. |
+| `request-proof-v2.json` | Version 2 proofs (bam.protocol#112) judged by a host accepting versions 1 and 2, including a proof made for another host and downgrade attempts. |
 | `messages.json` | JSON request and response bodies, including the time format a real host writes. |
 | `csharp-produced.json` | Signatures, tokens and proofs written by the C# implementation. |
 
