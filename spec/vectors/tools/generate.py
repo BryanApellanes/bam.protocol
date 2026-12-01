@@ -601,3 +601,5 @@ if __name__ == '__main__':
     request_proofs()
     request_proofs_v2()
     messages()
+    import sealed
+    sealed.write_all()

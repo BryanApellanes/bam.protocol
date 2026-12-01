@@ -15,6 +15,8 @@ library in its own tests.
 | `request-proof-v2.json` | Version 2 proofs (bam.protocol#112) judged by a host accepting versions 1 and 2, including a proof made for another host and downgrade attempts. |
 | `messages.json` | JSON request and response bodies, including the time format a real host writes. |
 | `csharp-produced.json` | Signatures, tokens and proofs written by the C# implementation. |
+| `sealed-session.json` | Sealed frames (draft, [`../sealed-frames.md`](../sealed-frames.md)): session transcripts, their signatures, the shared secret and the two frame keys. Sessions a client must refuse. |
+| `sealed-frames.json` | Sealed frames (draft): frames in both directions with their nonce, associated data and ciphertext. Frames a receiver must refuse. |
 
 ## Rules for the files
 
