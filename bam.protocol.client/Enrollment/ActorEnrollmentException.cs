@@ -51,7 +51,19 @@ public sealed class ActorEnrollmentException : Exception
     private static string Describe(ActorEnrollmentStep step, int statusCode, IReadOnlyList<string> messages)
     {
         string answer = statusCode == 0 ? "an answer the client couldn't use" : statusCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        string detail = messages.Count == 0 ? string.Empty : ": " + string.Join(" ", messages);
+        // The host's text is untrusted and a CLI prints Message, so control characters (escapes, newlines) are dropped
+        // here. Messages keeps the text as the host sent it.
+        string detail = messages.Count == 0 ? string.Empty : ": " + string.Join(" ", messages.Select(Printable));
         return $"Enrollment step {step} was refused with {answer}{detail}";
+    }
+
+    private static string Printable(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        return new string(text.Where(c => !char.IsControl(c)).ToArray());
     }
 }

@@ -12,20 +12,31 @@ namespace Bam.Protocol.Client.Enrollment;
 /// </summary>
 /// <remarks>
 /// It talks only to the host it was built for, and it refuses a redirect instead of following it. Its own
-/// <see cref="HttpClient"/> doesn't follow redirects; with a supplied one, a <c>3xx</c> answer is refused all the same.
+/// <see cref="HttpClient"/> doesn't follow redirects. With a supplied one, a <c>3xx</c> answer is refused, and so is an
+/// answer that came from anywhere other than the address the step was sent to, which is what a client that follows
+/// redirects returns.
 /// </remarks>
 public sealed class ActorEnrollmentClient : IDisposable
 {
     private static readonly JsonSerializerOptions ReadOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
+    private const int MaxRefusalBodyBytes = 64 * 1024;
+
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
+    private readonly Uri _registerEndpoint;
+    private readonly Uri _challengeEndpoint;
+    private readonly Uri _confirmEndpoint;
 
     /// <summary>Creates the client for one host.</summary>
-    /// <param name="host">The host's base address; the enrollment endpoints are at <c>/actor/*</c> on its origin.</param>
+    /// <param name="host">The host's address. The enrollment endpoints are found from it with <paramref name="options"/>.</param>
     /// <param name="httpClient">The client to send with; null makes one that doesn't follow redirects.</param>
-    /// <exception cref="ArgumentException">The address isn't an absolute http or https address.</exception>
-    public ActorEnrollmentClient(Uri host, HttpClient? httpClient = null)
+    /// <param name="options">Settings; null uses the defaults (endpoints at <c>/actor/*</c> on the host's origin).</param>
+    /// <exception cref="ArgumentException">
+    /// The address isn't an absolute http or https address, carries a user name or password, or the enrollment path
+    /// resolves to another origin.
+    /// </exception>
+    public ActorEnrollmentClient(Uri host, HttpClient? httpClient = null, ActorEnrollmentClientOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(host);
         if (!host.IsAbsoluteUri || (host.Scheme != Uri.UriSchemeHttps && host.Scheme != Uri.UriSchemeHttp))
@@ -33,7 +44,29 @@ public sealed class ActorEnrollmentClient : IDisposable
             throw new ArgumentException("The host address must be an absolute http or https address.", nameof(host));
         }
 
-        Host = new Uri(host.GetLeftPart(UriPartial.Authority));
+        if (!string.IsNullOrEmpty(host.UserInfo))
+        {
+            throw new ArgumentException("The host address must not carry a user name or password.", nameof(host));
+        }
+
+        Host = new Uri(host.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));
+        string enrollmentPath = (options ?? new ActorEnrollmentClientOptions()).EnrollmentPath;
+        if (string.IsNullOrWhiteSpace(enrollmentPath))
+        {
+            throw new ArgumentException("The enrollment path must not be empty.", nameof(options));
+        }
+
+        Uri enrollmentBase = new Uri(Host, enrollmentPath.EndsWith('/') ? enrollmentPath : enrollmentPath + "/");
+        if (Uri.Compare(enrollmentBase, Host, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0
+            || !string.IsNullOrEmpty(enrollmentBase.UserInfo))
+        {
+            // An absolute or scheme-relative path would send the actor's keys and signature to another origin.
+            throw new ArgumentException("The enrollment path must resolve to a path on the host's own origin.", nameof(options));
+        }
+
+        _registerEndpoint = new Uri(enrollmentBase, "register");
+        _challengeEndpoint = new Uri(enrollmentBase, "challenge");
+        _confirmEndpoint = new Uri(enrollmentBase, "confirm");
         _ownsHttp = httpClient == null;
         _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
     }
@@ -41,11 +74,14 @@ public sealed class ActorEnrollmentClient : IDisposable
     /// <summary>Gets the host's origin.</summary>
     public Uri Host { get; }
 
+    /// <summary>Gets the address of <c>register</c>; <c>challenge</c> and <c>confirm</c> are beside it.</summary>
+    public Uri RegisterEndpoint => _registerEndpoint;
+
     /// <summary>Registers the keys' public halves under the handle, then confirms the handle with the RSA key.</summary>
     /// <param name="handle">The handle to register.</param>
     /// <param name="keys">The actor's keys.</param>
     /// <param name="cancellationToken">Cancels the calls.</param>
-    /// <returns>The handle the host registered.</returns>
+    /// <returns>The handle the host registered, which is always <paramref name="handle"/>.</returns>
     /// <exception cref="ActorEnrollmentException">A step was refused.</exception>
     public async Task<string> EnrollAsync(string handle, ActorKeys keys, CancellationToken cancellationToken = default)
     {
@@ -58,9 +94,9 @@ public sealed class ActorEnrollmentClient : IDisposable
     /// <param name="handle">The handle to register.</param>
     /// <param name="keys">The actor's keys.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
-    /// <returns>The handle the host registered.</returns>
+    /// <returns>The handle the host registered, which is always <paramref name="handle"/>.</returns>
     /// <exception cref="ActorEnrollmentException">
-    /// The host refused: a <c>400</c> for any refusal (it doesn't say which), or a <c>429</c> with
+    /// The host answered with another handle (status 0), or refused: a <c>400</c> for any refusal (it doesn't say which), or a <c>429</c> with
     /// <see cref="ActorEnrollmentException.RetryAfter"/> when its key store is full.
     /// </exception>
     public async Task<string> RegisterAsync(string handle, ActorKeys keys, CancellationToken cancellationToken = default)
@@ -74,8 +110,10 @@ public sealed class ActorEnrollmentClient : IDisposable
             PublicEccKeyPem = keys.PublicEccKeyPem,
         };
         ActorRegistrationResponse response = await PostAsync<ActorRegistrationRequest, ActorRegistrationResponse>(
-            ActorEnrollmentStep.Register, "/actor/register", request, cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(response.KeySetHandle))
+            ActorEnrollmentStep.Register, _registerEndpoint, request, cancellationToken).ConfigureAwait(false);
+        // Keys are saved under the handle that was asked for, so an answer naming another handle (which the reference
+        // host never sends) would have the client confirm, and save keys for, a handle the host chose.
+        if (!string.Equals(response.KeySetHandle, handle, StringComparison.Ordinal))
         {
             throw new ActorEnrollmentException(ActorEnrollmentStep.Register, 0, Array.Empty<string>());
         }
@@ -96,7 +134,7 @@ public sealed class ActorEnrollmentClient : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
         ArgumentNullException.ThrowIfNull(keys);
         ActorChallengeResponse challenge = await PostAsync<ActorChallengeRequest, ActorChallengeResponse>(
-            ActorEnrollmentStep.Challenge, "/actor/challenge", new ActorChallengeRequest { PersonHandle = handle }, cancellationToken).ConfigureAwait(false);
+            ActorEnrollmentStep.Challenge, _challengeEndpoint, new ActorChallengeRequest { PersonHandle = handle }, cancellationToken).ConfigureAwait(false);
 
         string signature;
         try
@@ -109,7 +147,7 @@ public sealed class ActorEnrollmentClient : IDisposable
         }
 
         ActorConfirmResponse confirmed = await PostAsync<ActorConfirmRequest, ActorConfirmResponse>(
-            ActorEnrollmentStep.Confirm, "/actor/confirm", new ActorConfirmRequest { PersonHandle = handle, SignatureBase64 = signature }, cancellationToken).ConfigureAwait(false);
+            ActorEnrollmentStep.Confirm, _confirmEndpoint, new ActorConfirmRequest { PersonHandle = handle, SignatureBase64 = signature }, cancellationToken).ConfigureAwait(false);
         if (!confirmed.Confirmed)
         {
             throw new ActorEnrollmentException(ActorEnrollmentStep.Confirm, 0, Array.Empty<string>());
@@ -125,11 +163,18 @@ public sealed class ActorEnrollmentClient : IDisposable
         }
     }
 
-    private async Task<TResponse> PostAsync<TRequest, TResponse>(ActorEnrollmentStep step, string path, TRequest body, CancellationToken cancellationToken)
+    private async Task<TResponse> PostAsync<TRequest, TResponse>(ActorEnrollmentStep step, Uri endpoint, TRequest body, CancellationToken cancellationToken)
         where TResponse : class
     {
-        using HttpResponseMessage response = await _http.PostAsJsonAsync(new Uri(Host, path), body, cancellationToken).ConfigureAwait(false);
+        using HttpResponseMessage response = await _http.PostAsJsonAsync(endpoint, body, cancellationToken).ConfigureAwait(false);
         int status = (int)response.StatusCode;
+        Uri? answeredFrom = response.RequestMessage?.RequestUri;
+        if (answeredFrom == null || Uri.Compare(answeredFrom, endpoint, UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.Unescaped, StringComparison.Ordinal) != 0)
+        {
+            // A supplied client followed a redirect: the answer (and, for a 307 or 308, the body) went elsewhere.
+            throw new ActorEnrollmentException(step, status, Array.Empty<string>());
+        }
+
         if (response.StatusCode != HttpStatusCode.OK)
         {
             IReadOnlyList<string> messages = await ReadMessagesAsync(response, cancellationToken).ConfigureAwait(false);
@@ -153,13 +198,29 @@ public sealed class ActorEnrollmentClient : IDisposable
     {
         try
         {
-            string text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(text))
+            // A refusal body is small; read no more than 64 KiB of it, and nothing that claims more.
+            if (response.Content.Headers.ContentLength > MaxRefusalBodyBytes)
             {
                 return Array.Empty<string>();
             }
 
-            ActorAuthFailure? failure = JsonSerializer.Deserialize<ActorAuthFailure>(text, ReadOptions);
+            byte[] buffer = new byte[MaxRefusalBodyBytes + 1];
+            int read = 0;
+            using (Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+            {
+                int n;
+                while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read), cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    read += n;
+                }
+            }
+
+            if (read == 0 || read > MaxRefusalBodyBytes)
+            {
+                return Array.Empty<string>();
+            }
+
+            ActorAuthFailure? failure = JsonSerializer.Deserialize<ActorAuthFailure>(buffer.AsSpan(0, read), ReadOptions);
             return failure?.Messages ?? (IReadOnlyList<string>)Array.Empty<string>();
         }
         catch (JsonException)
