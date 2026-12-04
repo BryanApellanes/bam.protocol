@@ -148,4 +148,26 @@ BamClient<OrderService> client = new BamClient<OrderService>(new HostBinding("ww
   it made when `TokenClient` was not set.
 - It applies to the HTTP path only, and to hosts that issue server tokens. A client with no
   decorator sends exactly what it sent before.
-- It does not register the actor. Enrollment (`/actor/register`, `/actor/confirm`) is bam.protocol#117.
+- It does not register the actor. Enrol first with `ActorEnrollmentClient` (below).
+
+## Enrolling an actor
+
+`ActorEnrollmentClient` (namespace `Bam.Protocol.Client.Enrollment`, bam.protocol#117) registers an actor's key set
+with a host and confirms it. `ActorKeys` generates the RSA and ECC pairs and keeps them in an `INamedKeyStorage`.
+
+```csharp
+FileNamedKeyStorage storage = new FileNamedKeyStorage(Path.Combine(BamProfile.Path, "actors"));
+using ActorKeys keys = ActorKeys.Load(storage, "ada") ?? ActorKeys.Generate();
+keys.Save(storage, "ada");
+
+using ActorEnrollmentClient enrollment = new ActorEnrollmentClient(new Uri("https://www.example.test"));
+string handle = await enrollment.EnrollAsync("ada", keys);   // /actor/register, /actor/challenge, /actor/confirm
+
+using ActorAuthRequestDecorator actorAuth = new ActorAuthRequestDecorator(keys.EccPrivateKey(), handle, new Uri("https://www.example.test"));
+```
+
+- **Keys.** `Save` keeps the keys as `actor-<handle>-rsa` and `actor-<handle>-ecc`, and `Load` returns null when either is missing. Neither private key leaves `ActorKeys` except as the `IPrivateKeyProvider` from `EccPrivateKey()`. `EccFingerprint` is the key's canonical fingerprint (`PublicKeyFingerprint.Of`, 64 lower-case hex digits).
+- **Confirmation.** `ConfirmAsync` signs the challenge the way the host verifies it: SHA512WITHRSA over the UTF-8 of the challenge's base64 text.
+- **Refusals.** A refusal throws `ActorEnrollmentException` with the step, the status, the host's messages and any `Retry-After` (a `429` from a full key store). The host doesn't say why it refused, and neither does the exception. A body that isn't a refusal body (the spec's "answers before the handler") gives no messages.
+- **Redirects.** These are refused, not followed.
+- **Admission.** Registering and confirming don't grant access by themselves. The host's operator, or a policy such as admitting confirmed actors, admits the handle.
