@@ -401,12 +401,12 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
         return new FileNamedKeyStorage(Path.Combine(dataRoot, ActorStoreOptions.KeysDirectory)).GetNamedKey(ActorOptions().ServerKeyName) ?? Array.Empty<byte>();
     }
 
-    private static string NewDataRoot()
+    internal static string NewDataRoot()
     {
         return Path.Combine(Path.GetTempPath(), "bam-pas-" + Guid.NewGuid().ToString("N"));
     }
 
-    private static void Remove(string dataRoot)
+    internal static void Remove(string dataRoot)
     {
         if (Directory.Exists(dataRoot))
         {
@@ -427,8 +427,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
         }
     }
 
-    /// <summary>A host composed with the two calls, on Kestrel over a loopback port.</summary>
-    private sealed class RunningHost : IDisposable
+    /// <summary>A host composed with the two calls, on Kestrel over a loopback port. Shared with ActorEnrollmentClientShould.</summary>
+    internal sealed class RunningHost : IDisposable
     {
         private readonly WebApplication _app;
         private readonly HttpClient _http;
@@ -494,8 +494,13 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
 
         public BamClient<TestInvocationService> Client(string handle, EccKeyPair ecc, int proofVersion = 1, string? proofAudience = null)
         {
+            return Client(handle, new PrivateKeyProvider(ecc.PrivateKey.Value), proofVersion, proofAudience);
+        }
+
+        public BamClient<TestInvocationService> Client(string handle, IPrivateKeyProvider eccKey, int proofVersion = 1, string? proofAudience = null)
+        {
             ActorAuthRequestDecorator decorator = new ActorAuthRequestDecorator(
-                new PrivateKeyProvider(ecc.PrivateKey.Value),
+                eccKey,
                 handle,
                 Address,
                 new ActorAuthRequestDecoratorOptions { Audience = Audience, ProofVersion = proofVersion, ProofAudience = proofAudience });
