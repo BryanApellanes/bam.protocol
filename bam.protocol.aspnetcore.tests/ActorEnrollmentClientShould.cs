@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -318,6 +319,44 @@ public class ActorEnrollmentClientShould
     }
 
     [UnitTest]
+    public void GiveUpOnABodyThatStallsAtTheClientsTimeout()
+    {
+        When.A<ActorEnrollmentClientShould>("gets headers and then a body that never arrives, from a client with a 500 ms timeout",
+            () => this,
+            _ =>
+            {
+                using (ActorKeys keys = ActorKeys.Generate(RsaKeyLength._2048))
+                {
+                    ScriptedHandler stalled = new ScriptedHandler(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StalledStream()) });
+                    Stopwatch watch = Stopwatch.StartNew();
+                    Exception? thrown = null;
+                    using (HttpClient http = new HttpClient(stalled) { Timeout = TimeSpan.FromMilliseconds(500) })
+                    using (ActorEnrollmentClient client = new ActorEnrollmentClient(new Uri("https://host.test/"), http))
+                    {
+                        try
+                        {
+                            client.RegisterAsync("dee", keys).GetAwaiter().GetResult();
+                        }
+                        catch (Exception ex)
+                        {
+                            thrown = ex;
+                        }
+                    }
+                    watch.Stop();
+                    return new StallOutcome(thrown?.GetType().Name ?? "none", watch.Elapsed);
+                }
+            })
+            .TheTest
+            .ShouldPass<StallOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the call ends with a timeout ({outcome.Thrown})", outcome.Thrown == nameof(TimeoutException));
+                because.ItsTrue($"soon after the client's timeout ({outcome.Elapsed.TotalMilliseconds:0} ms)", outcome.Elapsed < TimeSpan.FromSeconds(10));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseAHostThatIsntAnAbsoluteWebAddress()
     {
         When.A<ActorEnrollmentClientShould>("is built for a relative address, an ftp address, and a site address with a path",
@@ -527,6 +566,36 @@ public class ActorEnrollmentClientShould
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    /// <summary>A body that sends nothing until it is cancelled.</summary>
+    private sealed class StalledStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed record StallOutcome(string Thrown, TimeSpan Elapsed);
     private sealed record EndlessOutcome(int RefusalStatus, int RefusalMessages, long RefusalServed, int AnswerStatus, long AnswerServed);
     private sealed record EnrollOutcome(string Registered, string Who);
     private sealed record RefusalOutcome(ActorEnrollmentStep? TakenStep, int TakenStatus, string TakenMessages, ActorEnrollmentStep? WrongKeyStep, int WrongKeyStatus);

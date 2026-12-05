@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Bam.Protocol.AspNetCore;
@@ -11,10 +11,16 @@ namespace Bam.Protocol.Client.Enrollment;
 /// the handle, <see cref="ActorAuthRequestDecorator"/> gets and renews its server tokens; this client doesn't.
 /// </summary>
 /// <remarks>
+/// <para>
 /// It talks only to the host it was built for, and it refuses a redirect instead of following it. Its own
 /// <see cref="HttpClient"/> doesn't follow redirects. With a supplied one, a <c>3xx</c> answer is refused, and so is an
 /// answer that came from anywhere other than the address the step was sent to, which is what a client that follows
 /// redirects returns.
+/// </para>
+/// <para>
+/// Each step must finish, body included, within the <see cref="HttpClient"/>'s <see cref="HttpClient.Timeout"/>; one that
+/// doesn't throws <see cref="TimeoutException"/>. Bodies are read only up to 64 KiB.
+/// </para>
 /// </remarks>
 public sealed class ActorEnrollmentClient : IDisposable
 {
@@ -164,7 +170,28 @@ public sealed class ActorEnrollmentClient : IDisposable
         }
     }
 
-    private async Task<TResponse> PostAsync<TRequest, TResponse>(ActorEnrollmentStep step, Uri endpoint, TRequest body, CancellationToken cancellationToken)
+    private async Task<TResponse> PostAsync<TRequest, TResponse>(ActorEnrollmentStep stepName, Uri endpoint, TRequest body, CancellationToken cancellationToken)
+        where TResponse : class
+    {
+        // HttpClient.Timeout covers a headers-only send only up to the headers, so the whole step, body included, gets
+        // its own deadline at that timeout: a host that stalls mid-body can't hold the call open.
+        using CancellationTokenSource step = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (_http.Timeout != Timeout.InfiniteTimeSpan)
+        {
+            step.CancelAfter(_http.Timeout);
+        }
+
+        try
+        {
+            return await PostWithinAsync<TRequest, TResponse>(stepName, endpoint, body, step.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The host didn't finish answering {stepName} within {_http.Timeout}.");
+        }
+    }
+
+    private async Task<TResponse> PostWithinAsync<TRequest, TResponse>(ActorEnrollmentStep step, Uri endpoint, TRequest body, CancellationToken cancellationToken)
         where TResponse : class
     {
         using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = JsonContent.Create(body) };
