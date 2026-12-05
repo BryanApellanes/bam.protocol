@@ -280,7 +280,38 @@ public class ActorEnrollmentClientShould
                 because.ItsTrue("a 200 that isn't the answer is refused as unusable", outcome.UnusableStatus == 0);
                 because.ItsTrue("an answer from another address (a supplied client followed a redirect) is refused", outcome.FollowedRefused);
                 because.ItsTrue("a registration answer naming another handle is refused", outcome.RenamedStatus == 0);
-                because.ItsTrue("a refusal body over 64 KiB is read as no messages", outcome.OversizedStatus == 400 && outcome.OversizedMessages == 0);
+                because.ItsTrue("a refusal body that says it is over 64 KiB is read as no messages", outcome.OversizedStatus == 400 && outcome.OversizedMessages == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void StopReadingABodyWithoutALengthAtTheCap()
+    {
+        When.A<ActorEnrollmentClientShould>("gets an endless refusal and an endless 200, neither with a Content-Length",
+            () => this,
+            _ =>
+            {
+                using (ActorKeys keys = ActorKeys.Generate(RsaKeyLength._2048))
+                {
+                    EndlessStream refusalBody = new EndlessStream("{\"messages\":[\"");
+                    EndlessStream answerBody = new EndlessStream("{\"keySetHandle\":\"dee");
+                    ScriptedHandler refusal = new ScriptedHandler(() => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StreamContent(refusalBody) });
+                    ScriptedHandler answer = new ScriptedHandler(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(answerBody) });
+                    ActorEnrollmentException? refused = Refuse(refusal, keys);
+                    ActorEnrollmentException? unusable = Refuse(answer, keys);
+                    return new EndlessOutcome(refused?.StatusCode ?? -1, refused?.Messages.Count ?? -1, refusalBody.Served,
+                        unusable?.StatusCode ?? -1, answerBody.Served);
+                }
+            })
+            .TheTest
+            .ShouldPass<EndlessOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("an endless refusal is read as no messages", outcome.RefusalStatus == 400 && outcome.RefusalMessages == 0);
+                because.ItsTrue($"and no more than the cap of it is read ({outcome.RefusalServed} bytes)", outcome.RefusalServed <= 64 * 1024 + 1);
+                because.ItsTrue("an endless 200 is refused as unusable", outcome.AnswerStatus == 0);
+                because.ItsTrue($"and no more than the cap of it is read ({outcome.AnswerServed} bytes)", outcome.AnswerServed <= 64 * 1024 + 1);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -456,6 +487,47 @@ public class ActorEnrollmentClientShould
         }
     }
 
+    /// <summary>A body that starts with a prefix and then never ends, and counts what was read from it.</summary>
+    private sealed class EndlessStream : Stream
+    {
+        private readonly byte[] _prefix;
+
+        public EndlessStream(string prefix)
+        {
+            _prefix = Encoding.UTF8.GetBytes(prefix);
+        }
+
+        public long Served { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => Served; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = Math.Min(count, 4096);
+            for (int i = 0; i < n; i++)
+            {
+                long at = Served + i;
+                buffer[offset + i] = at < _prefix.Length ? _prefix[at] : (byte)'x';
+            }
+
+            Served += n;
+            return n;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed record EndlessOutcome(int RefusalStatus, int RefusalMessages, long RefusalServed, int AnswerStatus, long AnswerServed);
     private sealed record EnrollOutcome(string Registered, string Who);
     private sealed record RefusalOutcome(ActorEnrollmentStep? TakenStep, int TakenStatus, string TakenMessages, ActorEnrollmentStep? WrongKeyStep, int WrongKeyStatus);
     private sealed record SigningOutcome(bool Verifies, bool VerifiesOther, bool RefusesNonBase64, bool OracleRotates, bool RealRotates, bool RefusesShortKeys, bool RefusesAfterDispose);

@@ -20,7 +20,8 @@ public sealed class ActorEnrollmentClient : IDisposable
 {
     private static readonly JsonSerializerOptions ReadOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
-    private const int MaxRefusalBodyBytes = 64 * 1024;
+    // An enrollment answer or refusal is a few hundred bytes; nothing past this is read, whatever the client.
+    private const int MaxResponseBodyBytes = 64 * 1024;
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
@@ -166,7 +167,9 @@ public sealed class ActorEnrollmentClient : IDisposable
     private async Task<TResponse> PostAsync<TRequest, TResponse>(ActorEnrollmentStep step, Uri endpoint, TRequest body, CancellationToken cancellationToken)
         where TResponse : class
     {
-        using HttpResponseMessage response = await _http.PostAsJsonAsync(endpoint, body, cancellationToken).ConfigureAwait(false);
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = JsonContent.Create(body) };
+        // Headers only, so the body is read through the bounded reader below rather than buffered whole by HttpClient.
+        using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         int status = (int)response.StatusCode;
         Uri? answeredFrom = response.RequestMessage?.RequestUri;
         if (answeredFrom == null || Uri.Compare(answeredFrom, endpoint, UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.Unescaped, StringComparison.Ordinal) != 0)
@@ -177,13 +180,19 @@ public sealed class ActorEnrollmentClient : IDisposable
 
         if (response.StatusCode != HttpStatusCode.OK)
         {
-            IReadOnlyList<string> messages = await ReadMessagesAsync(response, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<string> messages = MessagesOf(await ReadBoundedAsync(response, cancellationToken).ConfigureAwait(false));
             throw new ActorEnrollmentException(step, status, messages, RetryAfterOf(response));
+        }
+
+        byte[]? content = await ReadBoundedAsync(response, cancellationToken).ConfigureAwait(false);
+        if (content == null || content.Length == 0)
+        {
+            throw new ActorEnrollmentException(step, 0, Array.Empty<string>());
         }
 
         try
         {
-            TResponse? answer = await response.Content.ReadFromJsonAsync<TResponse>(ReadOptions, cancellationToken).ConfigureAwait(false);
+            TResponse? answer = JsonSerializer.Deserialize<TResponse>(content, ReadOptions);
             return answer ?? throw new ActorEnrollmentException(step, 0, Array.Empty<string>());
         }
         catch (JsonException)
@@ -192,35 +201,41 @@ public sealed class ActorEnrollmentClient : IDisposable
         }
     }
 
+    // Reads the body, or returns null when it's longer than MaxResponseBodyBytes (by its Content-Length, or by what
+    // arrives when it has none). The response was read headers-only, so nothing past the cap is buffered.
+    private static async Task<byte[]?> ReadBoundedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.Content.Headers.ContentLength > MaxResponseBodyBytes)
+        {
+            return null;
+        }
+
+        byte[] buffer = new byte[MaxResponseBodyBytes + 1];
+        int read = 0;
+        using (Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+        {
+            int n;
+            while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read), cancellationToken).ConfigureAwait(false)) > 0)
+            {
+                read += n;
+            }
+        }
+
+        return read > MaxResponseBodyBytes ? null : buffer.AsSpan(0, read).ToArray();
+    }
+
     // The spec says a refusal's body may not be JSON (a 400, 401 or 415 before the handler), so only a body that parses
     // as a refusal body gives messages.
-    private static async Task<IReadOnlyList<string>> ReadMessagesAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private static IReadOnlyList<string> MessagesOf(byte[]? content)
     {
+        if (content == null || content.Length == 0)
+        {
+            return Array.Empty<string>();
+        }
+
         try
         {
-            // A refusal body is small; read no more than 64 KiB of it, and nothing that claims more.
-            if (response.Content.Headers.ContentLength > MaxRefusalBodyBytes)
-            {
-                return Array.Empty<string>();
-            }
-
-            byte[] buffer = new byte[MaxRefusalBodyBytes + 1];
-            int read = 0;
-            using (Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
-            {
-                int n;
-                while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read), cancellationToken).ConfigureAwait(false)) > 0)
-                {
-                    read += n;
-                }
-            }
-
-            if (read == 0 || read > MaxRefusalBodyBytes)
-            {
-                return Array.Empty<string>();
-            }
-
-            ActorAuthFailure? failure = JsonSerializer.Deserialize<ActorAuthFailure>(buffer.AsSpan(0, read), ReadOptions);
+            ActorAuthFailure? failure = JsonSerializer.Deserialize<ActorAuthFailure>(content, ReadOptions);
             return failure?.Messages ?? (IReadOnlyList<string>)Array.Empty<string>();
         }
         catch (JsonException)
