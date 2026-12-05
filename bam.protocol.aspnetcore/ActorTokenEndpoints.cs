@@ -99,10 +99,3 @@ public sealed record ActorTokenResponse
     /// <summary>Gets the canonical fingerprint of the key the token is bound to.</summary>
     public required string KeyFingerprint { get; init; }
 }
-
-/// <summary>A failed authentication or enrollment step, with reasons.</summary>
-public sealed record ActorAuthFailure
-{
-    /// <summary>Gets the failure reasons.</summary>
-    public required IReadOnlyList<string> Messages { get; init; }
-}

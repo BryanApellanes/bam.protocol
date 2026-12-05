@@ -148,4 +148,28 @@ BamClient<OrderService> client = new BamClient<OrderService>(new HostBinding("ww
   it made when `TokenClient` was not set.
 - It applies to the HTTP path only, and to hosts that issue server tokens. A client with no
   decorator sends exactly what it sent before.
-- It does not register the actor. Enrollment (`/actor/register`, `/actor/confirm`) is bam.protocol#117.
+- It does not register the actor. Enrol first with `ActorEnrollmentClient` (below).
+
+## Enrolling an actor
+
+`ActorEnrollmentClient` (namespace `Bam.Protocol.Client.Enrollment`, bam.protocol#117) registers an actor's key set
+with a host and confirms it. `ActorKeys` generates the RSA and ECC pairs and keeps them in an `INamedKeyStorage`.
+
+```csharp
+FileNamedKeyStorage storage = new FileNamedKeyStorage(Path.Combine(BamProfile.Path, "actors"));
+using ActorKeys keys = ActorKeys.Load(storage, "ada") ?? ActorKeys.Generate();
+keys.Save(storage, "ada");
+
+using ActorEnrollmentClient enrollment = new ActorEnrollmentClient(new Uri("https://www.example.test"));
+string handle = await enrollment.EnrollAsync("ada", keys);   // /actor/register, /actor/challenge, /actor/confirm
+
+using ActorAuthRequestDecorator actorAuth = new ActorAuthRequestDecorator(keys.EccPrivateKey(), handle, new Uri("https://www.example.test"));
+```
+
+- **Keys.** A handle is 1 to 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit (bam.protocol#158's pattern); anything else is refused. `Save` keeps the keys as `actor-<handle>-<digest>-rsa` and `-ecc`, where the digest is the first 16 hex digits of the SHA-256 of the exact handle, so handles that differ only in case never share a file on a case-insensitive file system (`RsaKeyName` and `EccKeyName` give the names). `Load` returns null when either is missing. Neither private key leaves `ActorKeys` except as the `IPrivateKeyProvider` from `EccPrivateKey()`. `EccFingerprint` is the key's canonical fingerprint (`PublicKeyFingerprint.Of`, 64 lower-case hex digits). `Generate` makes 4096-bit RSA by default, which can take several seconds, and refuses anything under 2048.
+- **Confirmation.** `ConfirmAsync` signs the challenge the way the host verifies it: SHA512WITHRSA over the UTF-8 of the challenge's base64 text. The base64 step matters: the same RSA key authorises key-set rotation, and signing the base64 text, never the host's bytes, means no challenge can come back as a rotation signature. A test pins this.
+- **Handles.** `RegisterAsync` refuses an answer that names a handle other than the one it sent, so keys are only ever confirmed and saved under the handle you asked for.
+- **Refusals.** A refusal throws `ActorEnrollmentException` with the step, the status, the host's messages and any `Retry-After` (a `429` from a full key store). The host doesn't say why it refused, and neither does the exception. A body that isn't a refusal body (the spec's "answers before the handler") gives no messages.
+- **Redirects.** These are refused, not followed. With a supplied `HttpClient` that follows redirects, an answer that came from anywhere other than the address the step was sent to is refused too.
+- **Path base.** By default the endpoints are at `/actor/*` on the host's origin. For a host served under a path base, set `ActorEnrollmentClientOptions.EnrollmentPath`, which is resolved against the host's origin: for `https://gateway.test/app/`, `app/actor/` or `/app/actor/`. A path that resolves to another origin is refused, and so is a host address with a user name or password.
+- **Admission.** Registering and confirming don't grant access by themselves. The host's operator, or a policy such as admitting confirmed actors, admits the handle.
