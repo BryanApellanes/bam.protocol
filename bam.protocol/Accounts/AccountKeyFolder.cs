@@ -40,10 +40,15 @@ public static class AccountKeyFolder
                     return new AccountKeyRuleBreak(AccountKeyRefusal.UnknownKey, "remove-device names a key that isn't a current device key.");
                 }
 
+                if (SoftwareKeyReachesPast(state, signer, remove.Fingerprint))
+                {
+                    return new AccountKeyRuleBreak(AccountKeyRefusal.SoftwareKeyCannotRemoveHardware, "A Software device key may remove only Software keys (D8).");
+                }
+
                 state.RemoveDevice(remove.Fingerprint, remove.Reason, remove.CompromisedSince, entry.Seq);
                 return null;
             case MarkCompromisedOperation mark:
-                return MarkCompromised(state, mark);
+                return MarkCompromised(state, mark, signer);
             case AddRecoveryOperation addRecovery:
                 if (state.HasRecovery(addRecovery.RpTag, addRecovery.CredentialId))
                 {
@@ -97,12 +102,25 @@ public static class AccountKeyFolder
         return null;
     }
 
+    /// <summary>
+    /// Whether a Software signer is reaching for a key whose device isn't Software (D8, as extended by the owner on
+    /// 2026-12-03): a stolen Software key, a browser profile say, can't strip an account of its Hardware and StrongBox
+    /// devices, or rewrite how their removal is recorded.
+    /// </summary>
+    private static bool SoftwareKeyReachesPast(AccountKeyState state, AccountDeviceKey signer, string targetFingerprint)
+        => signer.Protection == DeviceKeyProtection.Software && state.ProtectionOf(targetFingerprint) != DeviceKeyProtection.Software;
+
     private static AccountKeyRuleBreak? MarkCompromised(AccountKeyState state, MarkCompromisedOperation mark)
     {
         AccountKeyStatus status = state.StatusOf(mark.Fingerprint);
         if (status.Kind != AccountKeyStatusKind.Removed || status.Role != AccountKeyRole.Device)
         {
             return new AccountKeyRuleBreak(AccountKeyRefusal.UnknownKey, "mark-compromised names a key that isn't a removed device key.");
+        }
+
+        if (SoftwareKeyReachesPast(state, signer, mark.Fingerprint))
+        {
+            return new AccountKeyRuleBreak(AccountKeyRefusal.SoftwareKeyCannotRemoveHardware, "A Software device key may mark only Software keys compromised (D8).");
         }
 
         if (status.Reason == AccountKeyRemovalReason.Compromised && mark.Since >= status.CompromisedSince)

@@ -75,6 +75,10 @@ public enum AccountKeyRefusal
     /// <summary>A device key's signature is not in its one form: strict DER with a low S
     /// (<see cref="AccountKeyDerSignature"/>). A second form would give the entry a second envelope hash.</summary>
     NonCanonicalSignature = 22,
+
+    /// <summary>A Software device key signed a <c>remove-device</c> or <c>mark-compromised</c> naming a Hardware or
+    /// StrongBox key. Software keys may remove or mark only Software keys, themselves included (D8).</summary>
+    SoftwareKeyCannotRemoveHardware = 23,
 }
 
 /// <summary>

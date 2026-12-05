@@ -63,12 +63,12 @@ that doesn't come back byte for byte is refused.
 |---|---|---|
 | `genesis` | `device`, `request`, `name`, `protection` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
 | `add-device` | `device`, `request`, `name`, `protection` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
-| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed. A recovery passkey (part C). |
+| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed, except that a `software` key may remove only `software` keys (D8). A recovery passkey (part C). |
 | `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key. |
 | `remove-recovery` | `rptag`, `credential` | A current device key. |
 | `link` | `domaintag`, `handletag`, `nonce` | A current device key. |
 | `unlink` | `domaintag` | A current device key. |
-| `mark-compromised` | `fingerprint`, `since` | A current device key, or a recovery passkey (part C). |
+| `mark-compromised` | `fingerprint`, `since` | A current device key, except that a `software` key may mark only `software` keys (D8). A recovery passkey (part C). |
 | `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled` | A recovery passkey on the home domain (part C). |
 
 | Field | Form |
@@ -144,6 +144,9 @@ For each entry, in order:
      - The signer's protection isn't `software`.
      - Neither key has been listed before. A removed key never comes back.
    - `remove-device` names a current device key, and removes it and its request key.
+   - A `software` signer may `remove-device` or `mark-compromised` only a key whose device is `software`, its own
+     included. Otherwise the entry is refused as `SoftwareKeyCannotRemoveHardware`, so a stolen browser key can't
+     strip an account of its hardware devices (D8).
    - `mark-compromised` names a removed device key. It may only tighten the removal:
      - a `retired` key becomes `compromised` since T;
      - a key already compromised since T₀ needs T earlier than T₀.
@@ -183,7 +186,7 @@ The codes are:
 - `EmptyChain`, `TooManyEntries`, `EnvelopeTooLarge`, `MalformedEnvelope`, `MalformedEntry`;
 - `SeqOutOfOrder`, `WrongAccount`, `BadPrev`;
 - `SignerNotCurrent`, `RequestKeyCannotSign`, `WrongSignatureKind`, `NonCanonicalSignature`, `BadSignature`;
-- `SoftwareKeyCannotAddDevice`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
+- `SoftwareKeyCannotAddDevice`, `SoftwareKeyCannotRemoveHardware`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
 - `NotYetSupported`.
 

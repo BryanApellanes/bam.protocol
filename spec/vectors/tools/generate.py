@@ -695,6 +695,10 @@ def account_key_chain():
     refused = [
         ('a Software key signs add-device', after(5, 'add-device', device_fields(device_x, request_x, 'Tablet', 'hardware'), device_s),
          'SoftwareKeyCannotAddDevice', 5),
+        ('a Software key removes a Hardware key', after(5, 'remove-device', [('fingerprint', device_a.fingerprint()), ('reason', 'retired'), ('since', '')], device_s),
+         'SoftwareKeyCannotRemoveHardware', 5),
+        ('a Software key marks a Hardware key compromised', after(8, 'mark-compromised', [('fingerprint', device_a.fingerprint()), ('since', str(since_a))], device_s),
+         'SoftwareKeyCannotRemoveHardware', 8),
         ('a request key signs an entry', after(2, 'link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], request_a),
          'RequestKeyCannotSign', 2),
         ('a removed device key signs an entry', after(8, 'link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], device_a),
