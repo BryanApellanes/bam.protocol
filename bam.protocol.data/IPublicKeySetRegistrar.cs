@@ -18,9 +18,11 @@ public interface IPublicKeySetRegistrar
     /// already registered for <see cref="Bam.Protocol.IKeySet.KeySetHandle"/>, the attempt is
     /// rejected and the registered key set is unchanged.
     /// <para>
-    /// Handle equality is <b>ordinal and case-sensitive</b>; a consumer that treats handles
-    /// case-insensitively must canonicalize before calling, or <c>alice</c> and <c>Alice</c>
-    /// become distinct trust anchors.  The registrar stamps the persisted row's creation time
+    /// Handle equality is <b>ordinal and case-sensitive</b>: handles are stored as typed and
+    /// resolved exactly.  Registration refuses a handle that differs only by case from a
+    /// registered one (bam.protocol#169), so <c>alice</c> and <c>Alice</c> can never both be
+    /// trust anchors, and a store that compares text without case can't fold two actors into
+    /// one row.  The registrar stamps the persisted row's creation time
     /// server-side (a caller-supplied <c>Created</c> is ignored) and enforces that public key
     /// material maps to exactly one handle.
     /// </para>
@@ -30,7 +32,7 @@ public interface IPublicKeySetRegistrar
     /// <exception cref="ArgumentNullException"><paramref name="publicKeySetData"/> is null.</exception>
     /// <exception cref="ArgumentException">The key set's handle is null, empty, or whitespace.</exception>
     /// <exception cref="InvalidKeySetHandleException">The handle doesn't match <see cref="KeySetHandles.Pattern"/> (bam.protocol#158).</exception>
-    /// <exception cref="PublicKeySetConflictException">A key set is already registered for the handle.</exception>
+    /// <exception cref="PublicKeySetConflictException">A key set is already registered for the handle, or for a handle that differs from it only by case.</exception>
     /// <exception cref="PublicKeySetKeyMaterialConflictException">The key material is already registered under a different handle.</exception>
     /// <exception cref="InvalidPublicKeySetException">The key material is not a parseable public key, or a slot holds a key of the wrong kind (the RSA slot must hold an RSA public key and the ECC slot an EC public key; a private key is refused).</exception>
     PublicKeySetData Register(PublicKeySetData publicKeySetData);

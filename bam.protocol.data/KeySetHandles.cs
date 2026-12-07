@@ -59,5 +59,20 @@ public static class KeySetHandles
         }
     }
 
+    /// <summary>
+    /// Gets whether two handles are case variants of each other: equal ignoring ASCII case, but not equal (bam.protocol#169).
+    /// Registration refuses a handle that is a case variant of a registered one, so a database that compares text without
+    /// case can't fold two actors into one row. Handles are still stored as typed and looked up exactly.
+    /// </summary>
+    /// <param name="first">One handle.</param>
+    /// <param name="second">The other handle.</param>
+    /// <returns>True if the handles differ only by case.</returns>
+    public static bool AreCaseVariants(string? first, string? second)
+    {
+        return first != null && second != null
+            && !string.Equals(first, second, StringComparison.Ordinal)
+            && string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsAsciiLetterOrDigit(char character) => char.IsAsciiLetterOrDigit(character);
 }

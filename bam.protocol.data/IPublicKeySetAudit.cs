@@ -43,4 +43,15 @@ public interface IPublicKeySetAudit
     /// <param name="report">The duplicate report to repair from.</param>
     /// <returns>The verified repair outcome; see <see cref="PublicKeySetRepairResult"/>.</returns>
     PublicKeySetRepairResult Repair(PublicKeySetDuplicateReport report);
+
+    /// <summary>
+    /// Reports the handles that differ only by case (bam.protocol#169) among the handles that claim themselves: every
+    /// ACTIVE key set, plus the governing revocation tombstone of a handle with no active row when it binds an
+    /// authorized successor (that handle is reserved, and an active case variant would refuse its successor).
+    /// Registration refuses a new case variant, so these exist only in stores written before that rule. Report only:
+    /// case variants are different actors with different keys, so nothing here is repaired or archived; the operator
+    /// decides. Read-only.
+    /// </summary>
+    /// <returns>One group per set of case-variant handles, each with its rows; empty for a store without any.</returns>
+    IReadOnlyList<PublicKeySetCaseVariantGroup> FindCaseVariants();
 }
