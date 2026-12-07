@@ -403,14 +403,6 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
     }
 
     /// <summary>
-    /// Selects the <i>governing</i> tombstone for a handle — the same-handle revoked row with the most
-    /// recent <see cref="PublicKeySetData.RevokedUtc"/> (<see cref="Bam.Data.Repositories.RepoData.Id"/>
-    /// as a deterministic tiebreak) — or null when the handle has no revoked rows.  Its
-    /// <see cref="PublicKeySetData.AuthorizedSuccessorFingerprint"/> is the binding a re-registration
-    /// must satisfy, so a later revocation always supersedes an earlier one (bam.protocol#21).  Read
-    /// from the shared admission snapshot (ground truth), consistent with the other admission checks.
-    /// </summary>
-    /// <summary>
     /// Finds a row that claims a case variant of <paramref name="handle"/> (bam.protocol#169): an active row, or the
     /// governing revocation tombstone of a variant handle when it binds an authorized successor, since that handle is
     /// reserved for its successor. A variant freed by an unbound revocation claims nothing. Null when no variant claims
@@ -439,7 +431,15 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
         return null;
     }
 
-    private static PublicKeySetData? FindGoverningTombstone(string handle, Func<List<PublicKeySetData>> snapshot)
+    /// <summary>
+    /// Selects the <i>governing</i> tombstone for a handle — the same-handle revoked row with the most
+    /// recent <see cref="PublicKeySetData.RevokedUtc"/> (<see cref="Bam.Data.Repositories.RepoData.Id"/>
+    /// as a deterministic tiebreak) — or null when the handle has no revoked rows.  Its
+    /// <see cref="PublicKeySetData.AuthorizedSuccessorFingerprint"/> is the binding a re-registration
+    /// must satisfy, so a later revocation always supersedes an earlier one (bam.protocol#21).  Read
+    /// from the shared admission snapshot (ground truth), consistent with the other admission checks.
+    /// </summary>
+    internal static PublicKeySetData? FindGoverningTombstone(string handle, Func<List<PublicKeySetData>> snapshot)
     {
         // A rotation tombstone (bam.protocol#72) only blocklists retired keys; it never governs
         // re-registration, or its empty successor binding could open a handle an admin bound.
