@@ -386,6 +386,65 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
         }
     }
 
+    [UnitTest]
+    public void LetASoftwareKeyRemoveOrMarkOnlySoftwareKeys()
+    {
+        When.A<AccountKeyChainVerifierShould>("has a Software key remove and mark Software, Hardware and StrongBox keys (D8)",
+            () => this,
+            _ =>
+            {
+                using TestDevice laptop = new TestDevice("Laptop");
+                using TestDevice phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
+                using TestDevice browser = new TestDevice("Browser", DeviceKeyProtection.Software);
+                using TestDevice tablet = new TestDevice("Tablet", DeviceKeyProtection.Software);
+                AccountChainBuilder Start() => new AccountChainBuilder(laptop)
+                    .Add(new AddDeviceOperation(phone.Key), laptop)
+                    .Add(new AddDeviceOperation(browser.Key), laptop)
+                    .Add(new AddDeviceOperation(tablet.Key), laptop);
+                List<string> results = new List<string>
+                {
+                    Refusal(Start().Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Compromised, 100), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), laptop)
+                        .Add(new MarkCompromisedOperation(phone.Fingerprint, 100), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(browser.Fingerprint, AccountKeyRemovalReason.Retired, null), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(tablet.Fingerprint, AccountKeyRemovalReason.Compromised, 100), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(tablet.Fingerprint, AccountKeyRemovalReason.Retired, null), laptop)
+                        .Add(new MarkCompromisedOperation(tablet.Fingerprint, 100), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(browser.Fingerprint, AccountKeyRemovalReason.Compromised, 100), phone)
+                        .Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), phone)),
+                    Refusal(Start().Add(new MarkCompromisedOperation(laptop.Fingerprint, 100), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Compromised, 100), laptop)
+                        .Add(new MarkCompromisedOperation(phone.Fingerprint, 200), browser)),
+                };
+                return new RulesOutcome(results);
+            })
+            .TheTest
+            .ShouldPass<RulesOutcome>((because, outcome) =>
+            {
+                string[] expected =
+                {
+                    "SoftwareKeyCannotRemoveHardware@4", "SoftwareKeyCannotRemoveHardware@4", "SoftwareKeyCannotRemoveHardware@5",
+                    "Verified", "Verified", "Verified", "Verified",
+                    "UnknownKey@4", "SoftwareKeyCannotRemoveHardware@5",
+                };
+                string[] cases =
+                {
+                    "a Software key can't remove a Hardware key", "or a StrongBox key", "or mark a removed StrongBox key compromised",
+                    "it may remove itself", "or another Software key", "or mark a removed Software key compromised",
+                    "and a StrongBox key may still remove a Software key and a Hardware key",
+                    "the target lookup runs first: marking a current Hardware key is UnknownKey",
+                    "and D8 runs before tightening: a later T on a compromised StrongBox key is D8, not WouldLoosenRemoval",
+                };
+                for (int index = 0; index < expected.Length; index++)
+                {
+                    because.ItsTrue($"{cases[index]}: {expected[index]} ({outcome.Results[index]})", outcome.Results[index] == expected[index]);
+                }
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static string Refusal(AccountChainBuilder builder) => Describe(AccountChainBuilder.Verifier().Verify(builder.Chain));
 
     private static string Describe(AccountKeyVerification verification) => verification is AccountKeyVerification.Refused refused ? $"{refused.Code}@{refused.Seq}" : "Verified";

@@ -1,3 +1,5 @@
+using Bam.Encryption.DeviceKeys;
+
 namespace Bam.Protocol.Accounts;
 
 /// <summary>A device key that is current, with the seq of the entry that added it.</summary>
@@ -126,6 +128,9 @@ public sealed class AccountKeyState
 
     internal AccountKeyRole RoleOf(string fingerprint) => _keys.TryGetValue(fingerprint, out KeyRecord? record) ? record.Role : AccountKeyRole.None;
 
+    /// <summary>The protection of the device a key belongs to, current or removed, or null for a key never listed.</summary>
+    internal DeviceKeyProtection? ProtectionOf(string fingerprint) => _keys.TryGetValue(fingerprint, out KeyRecord? record) ? record.Protection : null;
+
     internal AccountKeyStatus StatusOf(string fingerprint) => KeyStatusAt(fingerprint);
 
     internal bool HasRecovery(string rpTag, byte[] credentialId) => _recoveries.ContainsKey(RecoveryKey(rpTag, credentialId));
@@ -135,8 +140,8 @@ public sealed class AccountKeyState
     internal void AddDevice(AccountDeviceKey device, long seq)
     {
         _devices[device.DeviceFingerprint] = new AccountDeviceRecord(device, seq);
-        _keys[device.DeviceFingerprint] = new KeyRecord(AccountKeyRole.Device, seq, device.DeviceFingerprint);
-        _keys[device.RequestFingerprint] = new KeyRecord(AccountKeyRole.Request, seq, device.DeviceFingerprint);
+        _keys[device.DeviceFingerprint] = new KeyRecord(AccountKeyRole.Device, seq, device.DeviceFingerprint, device.Protection);
+        _keys[device.RequestFingerprint] = new KeyRecord(AccountKeyRole.Request, seq, device.DeviceFingerprint, device.Protection);
     }
 
     internal void RemoveDevice(string deviceFingerprint, AccountKeyRemovalReason reason, long? compromisedSince, long seq)
@@ -170,12 +175,15 @@ public sealed class AccountKeyState
 
     private sealed class KeyRecord
     {
-        public KeyRecord(AccountKeyRole role, long addedSeq, string deviceFingerprint)
+        public KeyRecord(AccountKeyRole role, long addedSeq, string deviceFingerprint, DeviceKeyProtection protection)
         {
             Role = role;
             AddedSeq = addedSeq;
             DeviceFingerprint = deviceFingerprint;
+            Protection = protection;
         }
+
+        public DeviceKeyProtection Protection { get; }
 
         public AccountKeyRole Role { get; }
 

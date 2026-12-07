@@ -63,12 +63,12 @@ that doesn't come back byte for byte is refused.
 |---|---|---|
 | `genesis` | `device`, `request`, `name`, `protection` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
 | `add-device` | `device`, `request`, `name`, `protection` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
-| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed. A recovery passkey (part C). |
+| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed, except that a `software` key may remove only `software` keys (D8). A recovery passkey (part C). |
 | `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key. |
 | `remove-recovery` | `rptag`, `credential` | A current device key. |
 | `link` | `domaintag`, `handletag`, `nonce` | A current device key. |
 | `unlink` | `domaintag` | A current device key. |
-| `mark-compromised` | `fingerprint`, `since` | A current device key, or a recovery passkey (part C). |
+| `mark-compromised` | `fingerprint`, `since` | A current device key, except that a `software` key may mark only `software` keys (D8). A recovery passkey (part C). |
 | `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled` | A recovery passkey on the home domain (part C). |
 
 | Field | Form |
@@ -143,10 +143,21 @@ For each entry, in order:
    - `add-device`:
      - The signer's protection isn't `software`.
      - Neither key has been listed before. A removed key never comes back.
-   - `remove-device` names a current device key, and removes it and its request key.
-   - `mark-compromised` names a removed device key. It may only tighten the removal:
-     - a `retired` key becomes `compromised` since T;
-     - a key already compromised since T₀ needs T earlier than T₀.
+   - `remove-device`, checked in this order:
+     - It names a current device key, else `UnknownKey`.
+     - A `software` signer may name only a key whose device is `software`, its own included, else
+       `SoftwareKeyCannotRemoveHardware` (D8).
+     - It removes the key and its request key.
+   - `mark-compromised`, checked in this order:
+     - It names a removed device key, else `UnknownKey`.
+     - A `software` signer may name only a key whose device is `software`, else
+       `SoftwareKeyCannotRemoveHardware` (D8).
+     - It may only tighten the removal, else `WouldLoosenRemoval`:
+       - a `retired` key becomes `compromised` since T;
+       - a key already compromised since T₀ needs T earlier than T₀.
+   - D8 stops a stolen Software key, a browser profile say, from directly removing or marking compromised a
+     `hardware` or `strongbox` key. It says nothing about recovery passkeys: `add-recovery` and `remove-recovery`
+     are open to any current device key (see bam.protocol#103 part C).
    - `add-recovery` names a passkey not already listed, and `remove-recovery` one that is listed.
    - `link` names a domain not already linked, and `unlink` one that is linked.
 
@@ -183,7 +194,7 @@ The codes are:
 - `EmptyChain`, `TooManyEntries`, `EnvelopeTooLarge`, `MalformedEnvelope`, `MalformedEntry`;
 - `SeqOutOfOrder`, `WrongAccount`, `BadPrev`;
 - `SignerNotCurrent`, `RequestKeyCannotSign`, `WrongSignatureKind`, `NonCanonicalSignature`, `BadSignature`;
-- `SoftwareKeyCannotAddDevice`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
+- `SoftwareKeyCannotAddDevice`, `SoftwareKeyCannotRemoveHardware`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
 - `NotYetSupported`.
 
