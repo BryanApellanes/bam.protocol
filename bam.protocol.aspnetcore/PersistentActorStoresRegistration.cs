@@ -54,6 +54,7 @@ public static class PersistentActorStoresRegistration
     /// <param name="storeOptions">Where the stores live and the host's identity.</param>
     /// <param name="actorOptions">The actor-auth options, used as given.</param>
     /// <returns><paramref name="registry"/>.</returns>
+    /// <exception cref="ArgumentException"><see cref="ActorStoreOptions.DataRoot"/> or <see cref="ActorStoreOptions.ServerName"/> is blank, or <see cref="ActorStoreOptions.ServerName"/> doesn't match <see cref="KeySetHandles.Pattern"/>.</exception>
     /// <exception cref="InvalidOperationException">Only one of the store key and IV exists, or the issuer's key set exists but its private keys can't be read.</exception>
     public static ServiceRegistry AddPersistentActorStores(this ServiceRegistry registry, ActorStoreOptions storeOptions, ActorAuthenticationOptions actorOptions)
     {
@@ -62,6 +63,14 @@ public static class PersistentActorStoresRegistration
         ArgumentNullException.ThrowIfNull(actorOptions);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeOptions.DataRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeOptions.ServerName);
+        // The issuer's key set registers under ServerName, so it is held to the handle pattern (bam.protocol#158).
+        // Checked before anything touches the data root, so a bad name fails at startup with the setting named.
+        if (!KeySetHandles.IsValid(storeOptions.ServerName))
+        {
+            throw new ArgumentException(
+                $"ActorStoreOptions.ServerName '{storeOptions.ServerName}' must match {KeySetHandles.Pattern}: the issuer's key set registers under it, and key set handles are limited to that pattern.",
+                nameof(storeOptions));
+        }
 
         string keysRoot = storeOptions.ResolveKeysPath();
         FileNamedKeyStorage keys = new FileNamedKeyStorage(keysRoot);
