@@ -110,7 +110,7 @@ public static class AccountKeyFolder
     private static bool SoftwareKeyReachesPast(AccountKeyState state, AccountDeviceKey signer, string targetFingerprint)
         => signer.Protection == DeviceKeyProtection.Software && state.ProtectionOf(targetFingerprint) != DeviceKeyProtection.Software;
 
-    private static AccountKeyRuleBreak? MarkCompromised(AccountKeyState state, MarkCompromisedOperation mark)
+    private static AccountKeyRuleBreak? MarkCompromised(AccountKeyState state, MarkCompromisedOperation mark, AccountDeviceKey signer)
     {
         AccountKeyStatus status = state.StatusOf(mark.Fingerprint);
         if (status.Kind != AccountKeyStatusKind.Removed || status.Role != AccountKeyRole.Device)
