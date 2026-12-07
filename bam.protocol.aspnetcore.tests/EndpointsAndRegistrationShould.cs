@@ -184,6 +184,32 @@ public class ActorEndpointsShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseHandlesOutsideThePatternAtRegister()
+    {
+        string eccPem = TestKeys.NewEcc().PublicPem;
+
+        When.A<BoundedMemoryKeySetStore>("registers owner:alice, a fullwidth lookalike, an untaken bad key, and alice through /actor/register",
+            () => new BoundedMemoryKeySetStore(),
+            store => new HandleRefusalOutcome(
+                Describe(ActorEnrollmentEndpoints.Register(new ActorRegistrationRequest { PublicRsaKeyPem = "", KeySetHandle = "owner:alice", PublicEccKeyPem = eccPem }, store)),
+                Describe(ActorEnrollmentEndpoints.Register(new ActorRegistrationRequest { PublicRsaKeyPem = "", KeySetHandle = "ｏwner:alice", PublicEccKeyPem = eccPem }, store)),
+                Describe(ActorEnrollmentEndpoints.Register(new ActorRegistrationRequest { PublicRsaKeyPem = "", KeySetHandle = "bob", PublicEccKeyPem = "not a key" }, store)),
+                StatusOf(ActorEnrollmentEndpoints.Register(new ActorRegistrationRequest { PublicRsaKeyPem = "", KeySetHandle = "alice", PublicEccKeyPem = eccPem }, store)),
+                store.Resolve("owner:alice") is null))
+            .TheTest
+            .ShouldPass<HandleRefusalOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"owner:alice gets 400 ({outcome.Reserved})", outcome.Reserved.StartsWith("400:", StringComparison.Ordinal));
+                because.ItsTrue($"so does a fullwidth lookalike ({outcome.Lookalike})", outcome.Lookalike == outcome.Reserved);
+                because.ItsTrue($"with the same generic answer as a bad key ({outcome.BadKey})", outcome.BadKey == outcome.Reserved);
+                because.ItsTrue($"alice registers ({outcome.AliceStatus})", outcome.AliceStatus == StatusCodes.Status200OK);
+                because.ItsTrue("owner:alice wasn't stored", outcome.ReservedAbsent);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static string Describe(IResult result)
     {
         IReadOnlyList<string> messages = (result as JsonHttpResult<ActorAuthFailure>)?.Value?.Messages ?? Array.Empty<string>();
@@ -193,6 +219,8 @@ public class ActorEndpointsShould : UnitTestMenuContainer
     private sealed record AdmissionIssueOutcome(int? AdmittedStatus, string Unadmitted, string Forged);
 
     private sealed record GenericFailureOutcome(string UnknownHandle, string BadSignature, string Malformed);
+
+    private sealed record HandleRefusalOutcome(string Reserved, string Lookalike, string BadKey, int? AliceStatus, bool ReservedAbsent);
 
     private sealed record RegistrationRefusalOutcome(string TakenHandle, string BadKey, string OtherRefusal);
 
