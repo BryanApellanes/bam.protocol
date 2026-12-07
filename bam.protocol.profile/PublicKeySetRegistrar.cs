@@ -111,6 +111,7 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
         {
             throw new ArgumentException("A key set handle is required.", nameof(publicKeySetData));
         }
+        KeySetHandles.ThrowIfInvalid(handle);
         if (string.IsNullOrEmpty(publicKeySetData.PublicRsaKey) && string.IsNullOrEmpty(publicKeySetData.PublicEccKey))
         {
             Log.Warn("Rejected key-set registration for handle '{0}': no public key material.", handle);

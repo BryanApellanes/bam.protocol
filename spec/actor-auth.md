@@ -16,7 +16,7 @@ Defaults below are the host's defaults. A host can change the ones marked *(sett
 
 | Piece | What it is |
 |---|---|
-| Handle | The actor's name. A string the actor chooses at registration. |
+| Handle | The actor's name. A string the actor chooses at registration: an ASCII letter or digit, then up to 63 ASCII letters, digits, `.`, `_` or `-` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`). |
 | Actor key | One ECDSA key pair on P-256 (also called prime256v1 and secp256r1). The private half never leaves the client. |
 | Key fingerprint | 64 lowercase hex characters naming a public key. See [Key fingerprint](#key-fingerprint). |
 | Client token | A token the client signs with the actor key, good for at most 5 minutes. |
@@ -63,8 +63,10 @@ Vectors: `keys.json`.
 - `Content-Type: application/json` is required. See [Answers before the handler](#answers-before-the-handler).
 - `200` with `{ "keySetHandle": "ada" }` when accepted.
 - `400` with `{ "messages": ["Registration was not accepted."] }` when the registration is refused.
-  The reason is not given: a taken handle, a key already registered under another handle, a revoked
-  key and a malformed key all look the same.
+  The reason is not given: a taken handle, a handle that doesn't match the handle pattern (see
+  [The pieces](#the-pieces)), a key already registered under another handle, a revoked key and a malformed key
+  all look the same. The pattern keeps handles ASCII, so a host can reserve a prefix with a character
+  outside it (such as `owner:`) and no collation can fold another handle onto one.
 - `429` with `Retry-After` and `{ "messages": ["Registration is not available right now; try again later."] }`
   when the host keeps key sets in a bounded store that is full. A full store answers this to every
   registration, so it says nothing about the handle or the key. `Retry-After` is the time until the

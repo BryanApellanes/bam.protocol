@@ -112,6 +112,7 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
             throw new InvalidPublicKeySetException(handle,
                 $"Each public key may be at most {Options.MaxKeyLength} characters.", null);
         }
+        KeySetHandles.ThrowIfInvalid(handle);
         if (string.IsNullOrEmpty(publicKeySetData.PublicRsaKey) && string.IsNullOrEmpty(publicKeySetData.PublicEccKey))
         {
             throw new InvalidPublicKeySetException(handle,

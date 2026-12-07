@@ -363,6 +363,51 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseAServerNameOutsideTheHandlePatternBeforeTouchingTheDataRoot()
+    {
+        When.A<StoresScenario>("composes with ServerName host:test, then a fullwidth lookalike, then api.lumberjack.live",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    string colon = ServerNameRefusal(dataRoot, "host:test");
+                    string lookalike = ServerNameRefusal(dataRoot, "ｈost.test");
+                    bool untouched = !Directory.Exists(dataRoot);
+                    string valid = ServerNameRefusal(dataRoot, "api.lumberjack.live");
+                    return new ServerNameOutcome(colon, lookalike, untouched, valid);
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<ServerNameOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"host:test is refused, naming the setting ({outcome.Colon})", outcome.Colon.Contains("ActorStoreOptions.ServerName", StringComparison.Ordinal));
+                because.ItsTrue($"so is a fullwidth lookalike ({outcome.Lookalike})", outcome.Lookalike.Contains("ActorStoreOptions.ServerName", StringComparison.Ordinal));
+                because.ItsTrue("nothing was written to the data root", outcome.DataRootUntouched);
+                because.ItsTrue($"api.lumberjack.live composes ({outcome.Valid})", outcome.Valid == "composed");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static string ServerNameRefusal(string dataRoot, string serverName)
+    {
+        try
+        {
+            new ServiceRegistry().AddPersistentActorStores(new ActorStoreOptions { DataRoot = dataRoot, ServerName = serverName, AdmitConfirmedActors = true }, ActorOptions());
+            return "composed";
+        }
+        catch (ArgumentException refused)
+        {
+            return refused.Message;
+        }
+    }
+
     private static ServiceRegistry Compose(string dataRoot, ActorAuthenticationOptions? actorOptions = null)
     {
         return new ServiceRegistry().AddPersistentActorStores(StoreOptions(dataRoot), actorOptions ?? ActorOptions());
@@ -582,6 +627,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     private sealed record LayoutOutcome(bool KeySetRead, bool SameServerKey, bool ProfilesUsed, bool KeysOutside, bool DefaultsUnchanged);
 
     private sealed record AllowlistOutcome(bool Refused, string Message);
+
+    private sealed record ServerNameOutcome(string Colon, string Lookalike, bool DataRootUntouched, string Valid);
 
     private sealed record HostChoiceOutcome(bool HostAdmissionKept, bool HalfKeyRefused, bool NonceStoreKept, bool AdmissionBridged);
 }

@@ -72,7 +72,10 @@ public sealed record ActorStoreOptions
     }
 
     /// <summary>
-    /// Gets the host's own actor handle, which issues enrollment certificates. Required.
+    /// Gets the host's own actor handle, which issues enrollment certificates. Required. The issuer's key set registers
+    /// under it, so it must match <see cref="Bam.Protocol.Data.KeySetHandles.Pattern"/> (an ASCII letter or digit, then
+    /// up to 63 ASCII letters, digits, dots, underscores or hyphens, e.g. <c>api.lumberjack.live</c>);
+    /// <see cref="PersistentActorStoresRegistration.AddPersistentActorStores"/> refuses any other value.
     /// </summary>
     public required string ServerName { get; init; }
 

@@ -29,6 +29,7 @@ public interface IPublicKeySetRegistrar
     /// <returns>The persisted key set.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="publicKeySetData"/> is null.</exception>
     /// <exception cref="ArgumentException">The key set's handle is null, empty, or whitespace.</exception>
+    /// <exception cref="InvalidKeySetHandleException">The handle doesn't match <see cref="KeySetHandles.Pattern"/> (bam.protocol#158).</exception>
     /// <exception cref="PublicKeySetConflictException">A key set is already registered for the handle.</exception>
     /// <exception cref="PublicKeySetKeyMaterialConflictException">The key material is already registered under a different handle.</exception>
     /// <exception cref="InvalidPublicKeySetException">The key material is not a parseable public key, or a slot holds a key of the wrong kind (the RSA slot must hold an RSA public key and the ECC slot an EC public key; a private key is refused).</exception>
