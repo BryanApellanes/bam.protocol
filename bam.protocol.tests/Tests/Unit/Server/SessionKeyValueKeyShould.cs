@@ -1,4 +1,7 @@
+using System.Data;
+using System.Data.Common;
 using Bam;
+using Bam.Data;
 using Bam.Data.SQLite;
 using Bam.Protocol.Data.Client;
 using Bam.Protocol.Data.Server;
@@ -57,37 +60,76 @@ public class SessionKeyValueKeyShould : UnitTestMenuContainer
     [UnitTest]
     public void StoreDifferentKeysForTwoSessionsValuesWithTheSameName()
     {
-        When.A<ServerSessionSchemaRepository>("saves two sessions that each hold a value named theme, then reloads them",
+        When.A<ServerSessionSchemaRepository>("saves two sessions that each hold a value named theme to a fresh database, then reads the stored value keys",
             () => new ServerSessionSchemaRepository
             {
-                Database = new SQLiteDatabase(new FileInfo($"./.bam/tests/{nameof(StoreDifferentKeysForTwoSessionsValuesWithTheSameName)}.sqlite"))
+                Database = new SQLiteDatabase(Path.Combine(Path.GetTempPath(), "bam_protocol_tests", Guid.NewGuid().ToString()), "SessionKeyValueKey")
             },
             repository =>
             {
-                ServerSession first = new ServerSession { SessionId = 16.RandomLetters() };
-                first.KeyValues.Add(new ServerSessionKeyValuePair { Key = "theme", Value = "dark" });
-                ServerSession second = new ServerSession { SessionId = 16.RandomLetters() };
-                second.KeyValues.Add(new ServerSessionKeyValuePair { Key = "theme", Value = "dark" });
-                first = repository.Save(first);
-                second = repository.Save(second);
-                ServerSessionKeyValuePair? firstValue = repository.Retrieve<ServerSession>(first.Id)?.KeyValues.SingleOrDefault();
-                ServerSessionKeyValuePair? secondValue = repository.Retrieve<ServerSession>(second.Id)?.KeyValues.SingleOrDefault();
-                return new StoredOutcome(
-                    firstValue?.ServerSessionId ?? 0,
-                    secondValue?.ServerSessionId ?? 0,
-                    firstValue?.CompositeKeyId ?? 0,
-                    secondValue?.CompositeKeyId ?? 0);
+                try
+                {
+                    ServerSession first = new ServerSession { SessionId = 16.RandomLetters() };
+                    first.KeyValues.Add(new ServerSessionKeyValuePair { Key = "theme", Value = "dark" });
+                    ServerSession second = new ServerSession { SessionId = 16.RandomLetters() };
+                    second.KeyValues.Add(new ServerSessionKeyValuePair { Key = "theme", Value = "dark" });
+                    first = repository.Save(first);
+                    second = repository.Save(second);
+
+                    // The stored columns, not the reloaded objects: CompositeKeyId recomputes on read, so only the row
+                    // shows the key that was written.
+                    DataTable rows = ((SQLiteDatabase)repository.Database).GetDataTableFromReader(
+                        "SELECT ServerSessionId, CompositeKey, CompositeKeyId FROM ServerSessionKeyValuePair ORDER BY ServerSessionId", Array.Empty<DbParameter>());
+                    StoredKey[] stored = rows.Rows.Cast<DataRow>()
+                        .Select(row => new StoredKey(
+                            Convert.ToUInt64(row["ServerSessionId"]),
+                            Convert.ToString(row["CompositeKey"]) ?? string.Empty,
+                            // A ulong column is stored as a long offset by long.MinValue (Dao.MapUlongToLong).
+                            Dao.MapLongToUlong(Convert.ToInt64(row["CompositeKeyId"]))))
+                        .ToArray();
+                    return new StoredOutcome(stored, Expected(first.Id), Expected(second.Id));
+                }
+                finally
+                {
+                    Cleanup(repository);
+                }
             })
             .TheTest
             .ShouldPass<StoredOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"each stored value belongs to its own session ({outcome.FirstSession}, {outcome.SecondSession})",
-                    outcome.FirstSession != 0 && outcome.SecondSession != 0 && outcome.FirstSession != outcome.SecondSession);
-                because.ItsTrue($"their keys differ ({outcome.FirstKey}, {outcome.SecondKey})",
-                    outcome.FirstKey != 0 && outcome.FirstKey != outcome.SecondKey);
+                because.ItsTrue($"two values are stored ({outcome.Stored.Length})", outcome.Stored.Length == 2);
+                if (outcome.Stored.Length == 2)
+                {
+                    because.ItsTrue($"the first stored key is the one its session gives ({outcome.Stored[0]} vs {outcome.ExpectedFirst})", outcome.Stored[0] == outcome.ExpectedFirst);
+                    because.ItsTrue($"so is the second ({outcome.Stored[1]} vs {outcome.ExpectedSecond})", outcome.Stored[1] == outcome.ExpectedSecond);
+                    because.ItsTrue("the two stored keys differ",
+                        outcome.Stored[0].CompositeKey != outcome.Stored[1].CompositeKey && outcome.Stored[0].CompositeKeyId != outcome.Stored[1].CompositeKeyId);
+                }
             })
             .SoBeHappy()
             .UnlessItFailed();
+    }
+
+    private static StoredKey Expected(ulong sessionId)
+    {
+        ServerSessionKeyValuePair value = new ServerSessionKeyValuePair { ServerSessionId = sessionId, Key = "theme" };
+        return new StoredKey(sessionId, value.CompositeKey, value.CompositeKeyId);
+    }
+
+    private static void Cleanup(ServerSessionSchemaRepository repository)
+    {
+        try
+        {
+            string directory = Path.GetDirectoryName((repository.Database as SQLiteDatabase)?.DatabaseFile?.FullName) ?? string.Empty;
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, true);
+            }
+        }
+        catch (IOException)
+        {
+            // best effort: SQLite may still hold the file briefly
+        }
     }
 
     private static void AssertKeys(Bam.Test.Because because, KeyOutcome outcome)
@@ -100,5 +142,7 @@ public class SessionKeyValueKeyShould : UnitTestMenuContainer
 
     private sealed record KeyOutcome(bool OtherSessionKeyDiffers, bool OtherSessionEquals, bool SameSessionKeyMatches, bool SameSessionEquals);
 
-    private sealed record StoredOutcome(ulong FirstSession, ulong SecondSession, ulong FirstKey, ulong SecondKey);
+    private sealed record StoredKey(ulong SessionId, string CompositeKey, ulong CompositeKeyId);
+
+    private sealed record StoredOutcome(StoredKey[] Stored, StoredKey ExpectedFirst, StoredKey ExpectedSecond);
 }
