@@ -143,13 +143,21 @@ For each entry, in order:
    - `add-device`:
      - The signer's protection isn't `software`.
      - Neither key has been listed before. A removed key never comes back.
-   - `remove-device` names a current device key, and removes it and its request key.
-   - A `software` signer may `remove-device` or `mark-compromised` only a key whose device is `software`, its own
-     included. Otherwise the entry is refused as `SoftwareKeyCannotRemoveHardware`, so a stolen browser key can't
-     strip an account of its hardware devices (D8).
-   - `mark-compromised` names a removed device key. It may only tighten the removal:
-     - a `retired` key becomes `compromised` since T;
-     - a key already compromised since T₀ needs T earlier than T₀.
+   - `remove-device`, checked in this order:
+     - It names a current device key, else `UnknownKey`.
+     - A `software` signer may name only a key whose device is `software`, its own included, else
+       `SoftwareKeyCannotRemoveHardware` (D8).
+     - It removes the key and its request key.
+   - `mark-compromised`, checked in this order:
+     - It names a removed device key, else `UnknownKey`.
+     - A `software` signer may name only a key whose device is `software`, else
+       `SoftwareKeyCannotRemoveHardware` (D8).
+     - It may only tighten the removal, else `WouldLoosenRemoval`:
+       - a `retired` key becomes `compromised` since T;
+       - a key already compromised since T₀ needs T earlier than T₀.
+   - D8 stops a stolen Software key, a browser profile say, from directly removing or marking compromised a
+     `hardware` or `strongbox` key. It says nothing about recovery passkeys: `add-recovery` and `remove-recovery`
+     are open to any current device key (see bam.protocol#103 part C).
    - `add-recovery` names a passkey not already listed, and `remove-recovery` one that is listed.
    - `link` names a domain not already linked, and `unlink` one that is linked.
 

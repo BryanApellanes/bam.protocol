@@ -104,8 +104,9 @@ public static class AccountKeyFolder
 
     /// <summary>
     /// Whether a Software signer is reaching for a key whose device isn't Software (D8, as extended by the owner on
-    /// 2026-12-03): a stolen Software key, a browser profile say, can't strip an account of its Hardware and StrongBox
-    /// devices, or rewrite how their removal is recorded.
+    /// 2026-12-03): a stolen Software key, a browser profile say, can't directly remove a Hardware or StrongBox key,
+    /// or mark one compromised. It runs after the target is found and before mark-compromised's tightening check. It
+    /// doesn't cover recovery passkeys, which any current device key may add or remove.
     /// </summary>
     private static bool SoftwareKeyReachesPast(AccountKeyState state, AccountDeviceKey signer, string targetFingerprint)
         => signer.Protection == DeviceKeyProtection.Software && state.ProtectionOf(targetFingerprint) != DeviceKeyProtection.Software;

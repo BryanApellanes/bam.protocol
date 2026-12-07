@@ -112,7 +112,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 15);
+                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 17);
                 because.ItsTrue($"each is refused with its code at its seq ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()

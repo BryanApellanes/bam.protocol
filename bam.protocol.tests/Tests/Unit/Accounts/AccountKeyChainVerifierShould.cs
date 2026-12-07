@@ -413,6 +413,9 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                         .Add(new MarkCompromisedOperation(tablet.Fingerprint, 100), browser)),
                     Refusal(Start().Add(new RemoveDeviceOperation(browser.Fingerprint, AccountKeyRemovalReason.Compromised, 100), phone)
                         .Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), phone)),
+                    Refusal(Start().Add(new MarkCompromisedOperation(laptop.Fingerprint, 100), browser)),
+                    Refusal(Start().Add(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Compromised, 100), laptop)
+                        .Add(new MarkCompromisedOperation(phone.Fingerprint, 200), browser)),
                 };
                 return new RulesOutcome(results);
             })
@@ -423,12 +426,15 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 {
                     "SoftwareKeyCannotRemoveHardware@4", "SoftwareKeyCannotRemoveHardware@4", "SoftwareKeyCannotRemoveHardware@5",
                     "Verified", "Verified", "Verified", "Verified",
+                    "UnknownKey@4", "SoftwareKeyCannotRemoveHardware@5",
                 };
                 string[] cases =
                 {
                     "a Software key can't remove a Hardware key", "or a StrongBox key", "or mark a removed StrongBox key compromised",
                     "it may remove itself", "or another Software key", "or mark a removed Software key compromised",
                     "and a StrongBox key may still remove a Software key and a Hardware key",
+                    "the target lookup runs first: marking a current Hardware key is UnknownKey",
+                    "and D8 runs before tightening: a later T on a compromised StrongBox key is D8, not WouldLoosenRemoval",
                 };
                 for (int index = 0; index < expected.Length; index++)
                 {
