@@ -2,6 +2,7 @@ using Bam.Protocol.Profile;
 using Bam.Protocol.Server;
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -18,7 +19,9 @@ namespace Bam.Protocol.AspNetCore;
 /// binding. After verification the actor must be admitted (<see cref="IActorAdmission"/>, given the
 /// fingerprint of the key it presented); an unadmitted actor gets the same 401. Access-level checks and the
 /// body signature apply to endpoints mapped with <c>RequireActorAccess</c>; any other non-anonymous endpoint
-/// (including MVC controllers) gets authentication and admission only.
+/// (including MVC controllers) gets authentication and admission only. Every request's body is bounded by
+/// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/>: a larger one ends with 413 and the fixed body
+/// <see cref="BodyTooLargeMessage"/>, before buffering or the proof's digest reads past the limit (bam.protocol#126).
 /// </summary>
 public sealed class ActorAuthenticationMiddleware
 {
@@ -27,14 +30,33 @@ public sealed class ActorAuthenticationMiddleware
     /// <summary>The body of every authentication failure, whatever the reason.</summary>
     public const string FailureMessage = "Authentication failed.";
 
+    /// <summary>The body of a 413 for a request body over <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/>.</summary>
+    public const string BodyTooLargeMessage = "Request body too large.";
+
     private readonly RequestDelegate _next;
+    private readonly long _maxRequestBodyBytes;
+
+    /// <summary>Creates the middleware with the default body limit of <see cref="ActorAuthenticationOptions"/>.</summary>
+    /// <param name="next">The next delegate in the pipeline.</param>
+    public ActorAuthenticationMiddleware(RequestDelegate next) : this(next, new ActorAuthenticationOptions())
+    {
+    }
 
     /// <summary>Creates the middleware.</summary>
     /// <param name="next">The next delegate in the pipeline.</param>
-    public ActorAuthenticationMiddleware(RequestDelegate next)
+    /// <param name="options">The options; <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> bounds every request body.</param>
+    /// <exception cref="InvalidOperationException"><see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is out of range.</exception>
+    public ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options)
     {
         ArgumentNullException.ThrowIfNull(next);
+        ArgumentNullException.ThrowIfNull(options);
+        string? problem = options.MaxRequestBodyBytesProblem();
+        if (problem is not null)
+        {
+            throw new InvalidOperationException(problem);
+        }
         _next = next;
+        _maxRequestBodyBytes = options.MaxRequestBodyBytes;
     }
 
     /// <summary>
@@ -52,15 +74,23 @@ public sealed class ActorAuthenticationMiddleware
         ArgumentNullException.ThrowIfNull(anonymousActors);
         ArgumentNullException.ThrowIfNull(admission);
 
-        context.Request.EnableBuffering();
+        if (context.Request.ContentLength > _maxRequestBodyBytes)
+        {
+            await RejectTooLargeAsync(context).ConfigureAwait(false);
+            return;
+        }
+        BoundBody(context);
 
         AnonymousAccessAttribute? anonymous = context.GetEndpoint()?.Metadata.GetMetadata<AnonymousAccessAttribute>();
         if (anonymous is not null && anonymous.AllowAnonymous)
         {
             context.SetActor(anonymousActors.GetAnonymousActor(), null);
-            await _next(context).ConfigureAwait(false);
+            await NextAsync(context).ConfigureAwait(false);
             return;
         }
+
+        // Only a gated request is buffered, for RequestProofEndpointFilter to re-read; the buffer is bounded too.
+        context.Request.EnableBuffering(bufferThreshold: 30 * 1024, bufferLimit: _maxRequestBodyBytes);
 
         string? authorization = context.Request.Headers[Headers.Authorization].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(authorization))
@@ -91,7 +121,63 @@ public sealed class ActorAuthenticationMiddleware
         }
 
         context.SetActor(verification.Actor, verification.EccPublicKeyPem);
-        await _next(context).ConfigureAwait(false);
+        await NextAsync(context).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lowers the server's own body limit to this one when it is higher and can still change, and wraps the body so a
+    /// read past the limit fails with 413 whether or not the server enforces one (a test host, or a limit already
+    /// fixed).
+    /// </summary>
+    private void BoundBody(HttpContext context)
+    {
+        IHttpMaxRequestBodySizeFeature? serverLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (serverLimit is not null && !serverLimit.IsReadOnly && (serverLimit.MaxRequestBodySize is null || serverLimit.MaxRequestBodySize > _maxRequestBodyBytes))
+        {
+            serverLimit.MaxRequestBodySize = _maxRequestBodyBytes;
+        }
+        context.Request.Body = new BoundedRequestBodyStream(context.Request.Body, _maxRequestBodyBytes);
+    }
+
+    /// <summary>
+    /// Runs the rest of the pipeline, turning a body read past the limit into 413 when nothing has been written yet.
+    /// </summary>
+    private async Task NextAsync(HttpContext context)
+    {
+        try
+        {
+            await _next(context).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsBodyTooLarge(ex) && !context.Response.HasStarted)
+        {
+            await RejectTooLargeAsync(context).ConfigureAwait(false);
+        }
+    }
+
+    // A body over the limit surfaces as the server's or the bounded stream's 413 BadHttpRequestException, or, read
+    // through the request buffer, as the IOException EnableBuffering's bufferLimit throws.
+    private static bool IsBodyTooLarge(Exception ex)
+    {
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is BadHttpRequestException bad && bad.StatusCode == StatusCodes.Status413PayloadTooLarge)
+            {
+                return true;
+            }
+            if (current is IOException io && io.Message.Contains("buffer limit", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static async Task RejectTooLargeAsync(HttpContext context)
+    {
+        context.Response.Clear();
+        context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+        context.Response.ContentType = "text/plain";
+        await context.Response.WriteAsync(BodyTooLargeMessage).ConfigureAwait(false);
     }
 
     private static async Task RejectAsync(HttpContext context, string reason)

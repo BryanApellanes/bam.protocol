@@ -89,6 +89,30 @@ public sealed record ActorAuthenticationOptions
     /// </summary>
     public TimeSpan RequestProofMaxAge { get; init; } = TimeSpan.FromMinutes(5);
 
+    /// <summary>The largest <see cref="MaxRequestBodyBytes"/> a host may configure: 100 MiB.</summary>
+    public const long MaximumRequestBodyBytesLimit = 100L * 1024 * 1024;
+
+    /// <summary>
+    /// The largest request body <see cref="ActorAuthenticationMiddleware"/> lets through, in bytes, on every request it
+    /// gates, anonymous routes included. A larger <c>Content-Length</c> is refused with 413 before the body is read,
+    /// and a body without one is cut off with 413 once it passes the limit, so neither buffering nor the request
+    /// proof's digest reads more than this (bam.protocol#126). It also lowers the server's own limit
+    /// (<c>IHttpMaxRequestBodySizeFeature</c>) when that is higher. Defaults to 1 MiB. Must be positive and at most
+    /// <see cref="MaximumRequestBodyBytesLimit"/>; anything else refuses start-up.
+    /// </summary>
+    public long MaxRequestBodyBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
+    /// Describes what is wrong with <see cref="MaxRequestBodyBytes"/>, or returns null when it is in range.
+    /// </summary>
+    /// <returns>The problem, or null.</returns>
+    public string? MaxRequestBodyBytesProblem()
+    {
+        return MaxRequestBodyBytes <= 0 || MaxRequestBodyBytes > MaximumRequestBodyBytesLimit
+            ? $"ActorAuth:MaxRequestBodyBytes must be positive and at most {MaximumRequestBodyBytesLimit} bytes (100 MiB); it is {MaxRequestBodyBytes}."
+            : null;
+    }
+
     /// <summary>
     /// How long a client is told to wait, in the <c>Retry-After</c> header, when a request proof is refused with 503
     /// (the nonce store is unavailable or full) or 429 (the signing key is over its own nonce quota); see

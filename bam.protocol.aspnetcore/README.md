@@ -204,7 +204,7 @@ verified actor is present.
 | `400` | The body is not an invocation envelope, or an argument cannot be converted to its parameter type or was not supplied (`InvocationArgumentException`, naming the parameter). |
 | `401` | No verified actor (`Authentication failed.`), or the request proof is missing or invalid. |
 | `403` | The actor's access is below the method's requirement, or the method allows anonymous access. |
-| `413` | The body exceeds `BamInvocationOptions.MaxBodyBytes` (default 1 MiB). |
+| `413` | The body exceeds `BamInvocationOptions.MaxBodyBytes` (default 1 MiB), or, before authentication, `ActorAuth:MaxRequestBodyBytes` (default 1 MiB; the response body is `Request body too large.`). |
 | `429` | The request proof is valid but the signing key is over `ActorAuth:RequestProofNoncesPerKey`. Carries `Retry-After`. |
 | `461` | The operation does not name a registered public method, or the registry would not supply the instance. |
 | `500` | The method threw. The caller sees only `Invocation failed.`; the exception is logged on the host. |
@@ -279,6 +279,7 @@ Every authentication failure, from the middleware and from `/actor/token`, answe
 | `RequestProofNonceCapacity` | `200000` | Unexpired nonces `MemoryRequestProofNonceStore` holds in all before refusing new proofs (503) |
 | `RequestProofNoncesPerKey` | `10000` | Unexpired nonces it holds for one signing key before refusing that key's new proofs (429) |
 | `RequestProofRetryAfter` | `00:00:30` | The `Retry-After` sent with those 503 and 429 refusals; positive, at most one hour |
+| `MaxRequestBodyBytes` | `1048576` | The largest request body the middleware lets through, on every route it gates, anonymous ones included: a larger `Content-Length` gets 413 before the body is read, and a body without one is cut off with 413 once it passes the limit. Also lowers the server's own limit when that is higher. Positive, at most 100 MiB (bam.protocol#126) |
 | `ClientTokenAudience` | none (required when `Enabled`) | `aud` required in client-signed tokens |
 | `AllowMissingClientTokenAudience` | `false` | Explicit opt-out that lets an enabled host start without `ClientTokenAudience` |
 

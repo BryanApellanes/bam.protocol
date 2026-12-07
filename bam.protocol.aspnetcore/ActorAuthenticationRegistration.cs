@@ -68,7 +68,7 @@ public static class ActorAuthenticationRegistration
         ActorAuthenticationOptions effective = options ?? new ActorAuthenticationOptions();
         // A ServiceRegistry host never passes through UseActorAuthentication's prerequisite check, so the audience
         // requirement is enforced here for it.
-        string? audienceProblem = AudienceProblem(effective);
+        string? audienceProblem = AudienceProblem(effective) ?? effective.MaxRequestBodyBytesProblem();
         if (audienceProblem is not null)
         {
             throw new InvalidOperationException(audienceProblem);
@@ -180,7 +180,7 @@ public static class ActorAuthenticationRegistration
         }
 
         VerifyPrerequisites(app.ApplicationServices, options);
-        return app.UseMiddleware<ActorAuthenticationMiddleware>();
+        return app.UseMiddleware<ActorAuthenticationMiddleware>(options);
     }
 
     /// <summary>
@@ -297,6 +297,12 @@ public static class ActorAuthenticationRegistration
         if (audienceProblem is not null)
         {
             problems.Add(audienceProblem);
+        }
+
+        string? bodyLimitProblem = options.MaxRequestBodyBytesProblem();
+        if (bodyLimitProblem is not null)
+        {
+            problems.Add(bodyLimitProblem);
         }
 
         if (problems.Count > 0)
