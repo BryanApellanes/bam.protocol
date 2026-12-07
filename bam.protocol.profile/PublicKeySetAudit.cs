@@ -58,6 +58,19 @@ public class PublicKeySetAudit : IPublicKeySetAudit
     }
 
     /// <inheritdoc />
+    public IReadOnlyList<PublicKeySetCaseVariantGroup> FindCaseVariants()
+    {
+        return Repository.RetrieveAll<PublicKeySetData>()
+            .Where(keySet => keySet.RevokedUtc == null && keySet.KeySetHandle != null)
+            .GroupBy(keySet => keySet.KeySetHandle.ToLowerInvariant(), StringComparer.Ordinal)
+            .Where(group => group.Select(keySet => keySet.KeySetHandle).Distinct(StringComparer.Ordinal).Count() > 1)
+            .Select(group => new PublicKeySetCaseVariantGroup(group.Key,
+                group.OrderBy(keySet => keySet.KeySetHandle, StringComparer.Ordinal).ThenBy(keySet => keySet.Created).ToList()))
+            .OrderBy(group => group.FoldedHandle, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <inheritdoc />
     public PublicKeySetRepairResult Repair(PublicKeySetDuplicateReport report)
     {
         ArgumentNullException.ThrowIfNull(report);

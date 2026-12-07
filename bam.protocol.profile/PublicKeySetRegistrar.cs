@@ -151,6 +151,14 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
                 throw new PublicKeySetConflictException(handle);
             }
 
+            // Case variants (bam.protocol#169): refuse "Alice" while "alice" holds the handle, so a store that compares
+            // text without case can't fold two actors into one. Same refusal as a taken handle.
+            if (FindCaseVariantClaim(handle, Snapshot) is PublicKeySetData variant)
+            {
+                Log.Warn("Rejected key-set registration for handle '{0}': it differs only by case from registered handle '{1}'.", handle, variant.KeySetHandle);
+                throw new PublicKeySetConflictException(handle);
+            }
+
             // One-handle-to-one-key-material, by canonical identity. Revoked matches are
             // asymmetric: the material stays blocklisted under ANY handle (bam.protocol#11).
             PublicKeySetData? materialClaim = FindMaterialClaimConfirmed(publicKeySetData, excludeOwnActiveRow: false, Snapshot);
@@ -402,6 +410,35 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
     /// must satisfy, so a later revocation always supersedes an earlier one (bam.protocol#21).  Read
     /// from the shared admission snapshot (ground truth), consistent with the other admission checks.
     /// </summary>
+    /// <summary>
+    /// Finds a row that claims a case variant of <paramref name="handle"/> (bam.protocol#169): an active row, or the
+    /// governing revocation tombstone of a variant handle when it binds an authorized successor, since that handle is
+    /// reserved for its successor. A variant freed by an unbound revocation claims nothing. Null when no variant claims
+    /// the handle.
+    /// </summary>
+    private static PublicKeySetData? FindCaseVariantClaim(string handle, Func<List<PublicKeySetData>> snapshot)
+    {
+        List<string> variants = snapshot()
+            .Select(keySet => keySet.KeySetHandle)
+            .Where(other => KeySetHandles.AreCaseVariants(handle, other))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        foreach (string variant in variants)
+        {
+            PublicKeySetData? active = snapshot().FirstOrDefault(keySet => keySet.KeySetHandle == variant && keySet.RevokedUtc == null);
+            if (active != null)
+            {
+                return active;
+            }
+            PublicKeySetData? governing = FindGoverningTombstone(variant, snapshot);
+            if (governing?.AuthorizedSuccessorFingerprint != null)
+            {
+                return governing;
+            }
+        }
+        return null;
+    }
+
     private static PublicKeySetData? FindGoverningTombstone(string handle, Func<List<PublicKeySetData>> snapshot)
     {
         // A rotation tombstone (bam.protocol#72) only blocklists retired keys; it never governs

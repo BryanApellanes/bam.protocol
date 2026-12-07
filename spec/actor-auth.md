@@ -16,7 +16,7 @@ Defaults below are the host's defaults. A host can change the ones marked *(sett
 
 | Piece | What it is |
 |---|---|
-| Handle | The actor's name. A string the actor chooses at registration: an ASCII letter or digit, then up to 63 ASCII letters, digits, `.`, `_` or `-` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`). |
+| Handle | The actor's name. A string the actor chooses at registration: an ASCII letter or digit, then up to 63 ASCII letters, digits, `.`, `_` or `-` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`). Compared exactly, but a handle that differs from a registered one only by case can't be registered. |
 | Actor key | One ECDSA key pair on P-256 (also called prime256v1 and secp256r1). The private half never leaves the client. |
 | Key fingerprint | 64 lowercase hex characters naming a public key. See [Key fingerprint](#key-fingerprint). |
 | Client token | A token the client signs with the actor key, good for at most 5 minutes. |
@@ -63,7 +63,7 @@ Vectors: `keys.json`.
 - `Content-Type: application/json` is required. See [Answers before the handler](#answers-before-the-handler).
 - `200` with `{ "keySetHandle": "ada" }` when accepted.
 - `400` with `{ "messages": ["Registration was not accepted."] }` when the registration is refused.
-  The reason is not given: a taken handle, a handle that doesn't match the handle pattern (see
+  The reason is not given: a taken handle (or one that differs from a taken handle only by case), a handle that doesn't match the handle pattern (see
   [The pieces](#the-pieces)), a key already registered under another handle, a revoked key and a malformed key
   all look the same. The pattern keeps handles ASCII, so a host can reserve a prefix with a character
   outside it (such as `owner:`) and no collation can fold another handle onto one.
