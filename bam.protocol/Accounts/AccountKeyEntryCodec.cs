@@ -535,13 +535,12 @@ public static class AccountKeyEntryCodec
     }
 
     /// <summary>
-    /// A name: 1 to <see cref="MaximumNameLength"/> Unicode scalar values (not UTF-16 units, not bytes), whose first and
-    /// last are not Unicode White_Space (U+0009-000D, U+0020, U+0085, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F,
-    /// U+205F, U+3000; exactly what <see cref="Rune.IsWhiteSpace"/> reports). On encode, this is where a lone surrogate
-    /// is refused; on decode, strict UTF-8 refuses it first.
+    /// Whether <paramref name="name"/> holds U+2028 or U+2029, the only characters in the Unicode categories Zl and Zp,
+    /// anywhere. <see cref="TaggedPayload"/> refuses them in every field (bam.encryption#41); checking a name here first
+    /// gives it its own reason (bam.protocol#177).
     /// </summary>
-    // U+2028 and U+2029, the only characters in the categories Zl and Zp. TaggedPayload refuses them in every field
-    // (bam.encryption#41); checking here first gives the name its own reason (bam.protocol#177).
+    /// <param name="name">The device name.</param>
+    /// <returns>True when the name holds a line or paragraph separator.</returns>
     private static bool HasLineOrParagraphSeparator(string name)
     {
         foreach (char character in name)
@@ -556,6 +555,13 @@ public static class AccountKeyEntryCodec
         return false;
     }
 
+    /// <summary>
+    /// A name: 1 to <see cref="MaximumNameLength"/> Unicode scalar values (not UTF-16 units, not bytes), whose first and
+    /// last are not Unicode White_Space (U+0009-000D, U+0020, U+0085, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F,
+    /// U+205F, U+3000; exactly what <see cref="Rune.IsWhiteSpace"/> reports). On encode, this is where a lone surrogate
+    /// is refused; on decode, strict UTF-8 refuses it first. U+2028 and U+2029 are refused anywhere in a name, not only
+    /// at its ends, by <see cref="HasLineOrParagraphSeparator"/>, which <see cref="CheckDevice"/> runs after this.
+    /// </summary>
     private static bool IsName(string name)
     {
         List<Rune> runes = new List<Rune>();
