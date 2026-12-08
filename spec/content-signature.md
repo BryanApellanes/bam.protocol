@@ -120,7 +120,9 @@ Given the content's bytes, the envelope, and the signer's account key chain:
 2. **The content matches:** its length is `length` and its SHA-256 is `sha256` (`ContentMismatch`).
    The content type is reported, not checked against the bytes.
 3. **The signature verifies** against the public key in the process certificate
-   (`NonCanonicalSignature`, `BadSignature`). This is #75's rule 1.
+   (`NonCanonicalSignature`, `BadSignature`). This is #75's rule 1. A process certificate that isn't
+   an X.509 certificate with a P-256 key fails here as `BadSignature`: there is no key the signature
+   could verify under.
 4. **The certificates and the chain** check under #75's rules 2 to 6, at the reference time, with the
    receipts this envelope carries: the process certificate's issuer, validity and `chainRef`; the
    device certificate; the chain from genesis; the keys' status at the head; the account the verifier

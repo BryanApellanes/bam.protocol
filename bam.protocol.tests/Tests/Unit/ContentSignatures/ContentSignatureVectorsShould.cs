@@ -1,0 +1,338 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using Bam.Encryption;
+using Bam.Protocol.ContentSignatures;
+using Bam.Test;
+
+namespace Bam.Protocol.Tests.Unit.ContentSignatures;
+
+/// <summary>
+/// Holds the C# content signature code to spec/vectors/content-signature.json, which spec/vectors/tools/generate.py
+/// writes independently of this code, certificates included (bam.protocol#122).
+/// </summary>
+[UnitTestMenu("Content signature vectors Should", Selector = "csv")]
+public class ContentSignatureVectorsShould : UnitTestMenuContainer
+{
+    [UnitTest]
+    public void VerifyEachValidVectorAndWriteTheSameBytes()
+    {
+        When.A<ContentSignatureVectorsShould>("decodes, re-encodes and verifies every valid vector",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                List<string> problems = new List<string>();
+                int count = 0;
+                foreach (JsonElement vector in document.RootElement.GetProperty("valid").EnumerateArray())
+                {
+                    count++;
+                    string name = vector.GetProperty("name").GetString()!;
+                    byte[] content = Bytes(vector, "contentBase64");
+                    byte[] envelope = Bytes(vector, "envelopeBase64");
+                    byte[] payloadBytes = Encoding.UTF8.GetBytes(vector.GetProperty("payloadText").GetString()!);
+                    JsonElement expect = vector.GetProperty("expect");
+
+                    ContentSignatureCodecResult<ContentSignatureEnvelope> decoded = ContentSignatureEnvelopeCodec.Decode(envelope);
+                    ContentSignatureCodecResult<ContentSignaturePayload> payload = ContentSignaturePayloadCodec.Decode(payloadBytes);
+                    if (!decoded.Succeeded || !payload.Succeeded)
+                    {
+                        problems.Add($"{name}: {decoded.Error ?? payload.Error}");
+                        continue;
+                    }
+
+                    ContentSignaturePayload expected = new ContentSignaturePayload(expect.GetProperty("accountId").GetString()!, expect.GetProperty("type").GetString()!,
+                        expect.GetProperty("length").GetInt64(), expect.GetProperty("sha256").GetString()!, expect.GetProperty("signed").GetInt64());
+                    bool sameBytes = decoded.Value!.Payload.AsSpan().SequenceEqual(payloadBytes)
+                        && ContentSignatureEnvelopeCodec.Encode(decoded.Value).AsSpan().SequenceEqual(envelope)
+                        && ContentSignaturePayloadCodec.Encode(payload.Value!).AsSpan().SequenceEqual(payloadBytes)
+                        && ContentSignaturePayloadCodec.Encode(ContentSignaturePayload.For(expected.AccountId, expected.Type, content, DateTimeOffset.FromUnixTimeSeconds(expected.Signed))).AsSpan().SequenceEqual(payloadBytes)
+                        && Convert.ToHexStringLower(decoded.Value.Signature) == vector.GetProperty("signatureHex").GetString();
+                    if (!sameBytes || payload.Value != expected)
+                    {
+                        problems.Add($"{name}: bytes or fields differ");
+                    }
+
+                    ContentSignatureResult result = Verifier().VerifyAsync(content, envelope).GetAwaiter().GetResult();
+                    if (!result.Verified || result.AccountId != expected.AccountId || result.Type != expected.Type
+                        || result.ReferenceTime.ToUnixTimeSeconds() != expect.GetProperty("referenceTime").GetInt64() || result.TimeFromReceipt)
+                    {
+                        problems.Add($"{name}: {result}");
+                    }
+                }
+
+                return new VectorOutcome(count, problems.ToArray());
+            })
+            .TheTest
+            .ShouldPass<VectorOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"there are valid vectors ({outcome.Count})", outcome.Count >= 4);
+                because.ItsTrue($"each decodes, re-encodes to the same bytes and verifies ({string.Join("; ", outcome.Problems)})", outcome.Problems.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseEachRefusedVectorWithItsCode()
+    {
+        When.A<ContentSignatureVectorsShould>("verifies every refused vector, every malformed payload and every malformed envelope",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement root = document.RootElement;
+                List<string> problems = new List<string>();
+                int count = 0;
+                foreach (JsonElement vector in root.GetProperty("refused").EnumerateArray())
+                {
+                    count++;
+                    ContentSignatureResult result = Verifier().VerifyAsync(Bytes(vector, "contentBase64"), Bytes(vector, "envelopeBase64")).GetAwaiter().GetResult();
+                    if (result.Refusal.ToString() != vector.GetProperty("refusal").GetString())
+                    {
+                        problems.Add($"{vector.GetProperty("name").GetString()}: {result}");
+                    }
+                }
+
+                foreach (JsonElement vector in root.GetProperty("malformedPayloads").EnumerateArray())
+                {
+                    count++;
+                    ContentSignatureCodecResult<ContentSignaturePayload> payload = ContentSignaturePayloadCodec.Decode(Bytes(vector, "payloadBase64"));
+                    if (payload.Refusal != ContentSignatureRefusal.MalformedPayload)
+                    {
+                        problems.Add($"payload {vector.GetProperty("name").GetString()}: {payload.Refusal}");
+                    }
+                }
+
+                foreach (JsonElement vector in root.GetProperty("malformedEnvelopes").EnumerateArray())
+                {
+                    count++;
+                    ContentSignatureCodecResult<ContentSignatureEnvelope> envelope = ContentSignatureEnvelopeCodec.Decode(Bytes(vector, "envelopeBase64"));
+                    if (envelope.Refusal.ToString() != vector.GetProperty("refusal").GetString())
+                    {
+                        problems.Add($"envelope {vector.GetProperty("name").GetString()}: {envelope.Refusal}");
+                    }
+                }
+
+                ContentSignatureCodecResult<ContentSignatureEnvelope> eight = ContentSignatureEnvelopeCodec.Decode(Bytes(root.GetProperty("eightReceipts"), "envelopeBase64"));
+                if (!eight.Succeeded || eight.Value!.Receipts.Count != root.GetProperty("eightReceipts").GetProperty("receiptCount").GetInt32())
+                {
+                    problems.Add($"eight receipts: {eight.Error}");
+                }
+
+                return new VectorOutcome(count, problems.ToArray());
+            })
+            .TheTest
+            .ShouldPass<VectorOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 40);
+                because.ItsTrue($"each is refused with its code, and eight receipts decode ({string.Join("; ", outcome.Problems)})", outcome.Problems.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReadEachInlineVector()
+    {
+        When.A<ContentSignatureVectorsShould>("reads every inline text vector",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                List<string> problems = new List<string>();
+                int count = 0;
+                foreach (JsonElement vector in document.RootElement.GetProperty("inline").EnumerateArray())
+                {
+                    count++;
+                    string name = vector.GetProperty("name").GetString()!;
+                    byte[] post = Encoding.UTF8.GetBytes(vector.GetProperty("postText").GetString()!);
+                    string expected = vector.GetProperty("result").GetString()!;
+                    ContentSignatureResult? result = Verifier().VerifyInlineAsync(post).GetAwaiter().GetResult();
+                    string actual = result is null ? "None" : result.Verified ? "Signed" : result.Refusal.ToString();
+                    if (actual != expected)
+                    {
+                        problems.Add($"{name}: {actual} ({result})");
+                        continue;
+                    }
+
+                    ContentSignatureInlineRead read = ContentSignatureInline.Read(post);
+                    if (expected == "Signed" && (!read.Content.AsSpan().SequenceEqual(Bytes(vector, "contentBase64")) || !read.Envelope.AsSpan().SequenceEqual(Bytes(vector, "envelopeBase64"))))
+                    {
+                        problems.Add($"{name}: the content or envelope read differs");
+                    }
+
+                    if (expected == "None" && !read.Content.AsSpan().SequenceEqual(post))
+                    {
+                        problems.Add($"{name}: a text with no signature is hashed whole");
+                    }
+                }
+
+                return new VectorOutcome(count, problems.ToArray());
+            })
+            .TheTest
+            .ShouldPass<VectorOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"there are inline vectors ({outcome.Count})", outcome.Count >= 15);
+                because.ItsTrue($"each reads as the vector says ({string.Join("; ", outcome.Problems)})", outcome.Problems.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SignWithTheVectorProcessKeyAndCarryItInline()
+    {
+        When.A<ContentSignatureVectorsShould>("signs a post with the vector process key, carries it inline, and refuses text it can't carry",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement signer = document.RootElement.GetProperty("signer");
+                string spki = signer.GetProperty("processKey").GetProperty("spkiBase64Url").GetString()!;
+                byte[] point = Convert.FromBase64String(spki.Replace('-', '+').Replace('_', '/') + new string('=', (4 - spki.Length % 4) % 4))[^64..];
+                using ECDsa processKey = ECDsa.Create(new ECParameters
+                {
+                    Curve = ECCurve.NamedCurves.nistP256,
+                    D = Convert.FromHexString(signer.GetProperty("processKey").GetProperty("privateScalarHex").GetString()!),
+                    Q = new ECPoint { X = point[..32], Y = point[32..] },
+                });
+                byte[] post = Encoding.UTF8.GetBytes("Signed here in C#.\nTwo lines.");
+                ContentSignaturePayload payload = ContentSignaturePayload.For(signer.GetProperty("accountId").GetString()!, "text/plain", post, DateTimeOffset.FromUnixTimeSeconds(signer.GetProperty("processNotBefore").GetInt64() + 60));
+                byte[] envelope = ContentSigner.Sign(processKey, payload, Bytes(signer, "processCertificateBase64"), Bytes(signer, "deviceCertificateBase64"));
+                ContentSignatureResult detached = Verifier().VerifyAsync(post, envelope).GetAwaiter().GetResult();
+                byte[] inline = ContentSignatureInline.Append(post, envelope);
+                ContentSignatureResult? carried = Verifier().VerifyInlineAsync(inline).GetAwaiter().GetResult();
+                string? appendRefusal = Refusal(() => ContentSignatureInline.Append(Encoding.UTF8.GetBytes("Hello\nbam-signature: is how I sign"), envelope));
+                string? payloadRefusal = Refusal(() => ContentSignaturePayloadCodec.Encode(payload with { Type = "Text/Plain" }));
+                ContentSignatureResult refusedByRules = new ContentSignatureVerifier(new DetachedSignatureVerifier(), new RefusingRules()).VerifyAsync(post, envelope).GetAwaiter().GetResult();
+                return new SignOutcome(detached.ToString(), carried?.ToString(), appendRefusal, payloadRefusal, refusedByRules.Refusal, refusedByRules.CertificateCode,
+                    AccountKeyDerSignatureIsCanonical(envelope));
+            })
+            .TheTest
+            .ShouldPass<SignOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the detached signature verifies ({outcome.Detached})", outcome.Detached.StartsWith("Verified ", StringComparison.Ordinal));
+                because.ItsTrue($"so does the same envelope carried inline ({outcome.Inline})", outcome.Inline?.StartsWith("Verified ", StringComparison.Ordinal) == true);
+                because.ItsTrue("the signature is written with a low S", outcome.LowS);
+                because.ItsTrue($"a text whose last line starts with the prefix is not carried inline ({outcome.AppendRefusal})", outcome.AppendRefusal?.Contains("detached", StringComparison.Ordinal) == true);
+                because.ItsTrue($"a payload outside its rules is not written ({outcome.PayloadRefusal})", outcome.PayloadRefusal is not null);
+                because.ItsTrue($"a refusal from the certificate rules carries their code ({outcome.RulesRefusal} {outcome.RulesCode})", outcome.RulesRefusal == ContentSignatureRefusal.CertificateRefused && outcome.RulesCode == RefusingRules.Code);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAnEnvelopeOverTheLimitsBeforeReadingIt()
+    {
+        When.A<ContentSignatureVectorsShould>("decodes an envelope one byte over 262 144 bytes, and one with a 65 537-byte part",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                byte[] valid = Bytes(document.RootElement.GetProperty("valid")[0], "envelopeBase64");
+                byte[] tooLarge = new byte[ContentSignatureEnvelopeCodec.MaximumEnvelopeBytes + 1];
+                valid.CopyTo(tooLarge, 0);
+                byte[] longPart = new byte[valid.Length + 4 + ContentSignatureEnvelopeCodec.MaximumPartBytes + 1];
+                valid.CopyTo(longPart, 0);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(longPart.AsSpan(valid.Length), ContentSignatureEnvelopeCodec.MaximumPartBytes + 1);
+                byte[] atLimitPart = new byte[valid.Length + 4 + ContentSignatureEnvelopeCodec.MaximumPartBytes];
+                valid.CopyTo(atLimitPart, 0);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(atLimitPart.AsSpan(valid.Length), ContentSignatureEnvelopeCodec.MaximumPartBytes);
+                return new LimitOutcome(ContentSignatureEnvelopeCodec.Decode(tooLarge).Refusal, ContentSignatureEnvelopeCodec.Decode(longPart).Refusal,
+                    ContentSignatureEnvelopeCodec.Decode(atLimitPart).Value?.Receipts.Count);
+            })
+            .TheTest
+            .ShouldPass<LimitOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"one byte over the envelope limit is EnvelopeTooLarge ({outcome.TooLarge})", outcome.TooLarge == ContentSignatureRefusal.EnvelopeTooLarge);
+                because.ItsTrue($"a part one byte over its limit is MalformedEnvelope ({outcome.LongPart})", outcome.LongPart == ContentSignatureRefusal.MalformedEnvelope);
+                because.ItsTrue($"a receipt part exactly at its limit decodes ({outcome.AtLimitReceipts})", outcome.AtLimitReceipts == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void BuildTheDeviceCertificateOnThisPlatformWithOnlyTheChainRefUnhandled()
+    {
+        // The account-key-chain "chainRef" rule: the device certificate is its own root, nothing else is trusted, no
+        // store or network is used, and the only status allowed is the unhandled critical chainRef (Windows:
+        // HasNotSupportedCriticalExtension, with or without InvalidExtension; OpenSSL: the same flag .NET maps
+        // X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION to). CI runs this on Linux as well as Windows.
+        When.A<ContentSignatureVectorsShould>("builds the vector device certificate at the signing time, its own root and nothing else trusted",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement signer = document.RootElement.GetProperty("signer");
+                using X509Certificate2 device = X509CertificateLoader.LoadCertificate(Bytes(signer, "deviceCertificateBase64"));
+                using X509Chain chain = new X509Chain();
+                chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.CustomTrustStore.Add(device);
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                chain.ChainPolicy.DisableCertificateDownloads = true;
+                chain.ChainPolicy.VerificationTime = DateTimeOffset.FromUnixTimeSeconds(signer.GetProperty("processNotBefore").GetInt64() + 3600).UtcDateTime;
+                chain.Build(device);
+                X509ChainStatusFlags flags = chain.ChainStatus.Aggregate(X509ChainStatusFlags.NoError, (all, status) => all | status.Status);
+                X509ChainStatusFlags allowed = X509ChainStatusFlags.HasNotSupportedCriticalExtension | X509ChainStatusFlags.InvalidExtension;
+                return new PlatformOutcome(flags, (flags & ~allowed) == X509ChainStatusFlags.NoError && flags.HasFlag(X509ChainStatusFlags.HasNotSupportedCriticalExtension),
+                    chain.ChainElements.Count, chain.ChainPolicy.ExtraStore.Count);
+            })
+            .TheTest
+            .ShouldPass<PlatformOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"only the unhandled critical extension is reported ({outcome.Flags})", outcome.OnlyTheChainRef);
+                because.ItsTrue($"the chain is the certificate alone ({outcome.Elements})", outcome.Elements == 1);
+                because.ItsTrue("with nothing in the extra store", outcome.ExtraStore == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static bool AccountKeyDerSignatureIsCanonical(byte[] envelope) => Bam.Protocol.Accounts.AccountKeyDerSignature.IsCanonical(ContentSignatureEnvelopeCodec.Decode(envelope).Value!.Signature);
+
+    private static ContentSignatureVerifier Verifier() => new ContentSignatureVerifier(new DetachedSignatureVerifier(), new AcceptingRules());
+
+    private static byte[] Bytes(JsonElement element, string property) => Convert.FromBase64String(element.GetProperty(property).GetString()!);
+
+    private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "content-signature.json")));
+
+    private static string? Refusal(Action action)
+    {
+        try
+        {
+            action();
+            return null;
+        }
+        catch (ArgumentException ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    /// <summary>Stands in for socialkeyinfrastructure.io#77's rules: accepts, at the signer's time.</summary>
+    private sealed class AcceptingRules : IContentCertificateRules
+    {
+        public Task<ContentCertificateVerdict> CheckAsync(ContentSignatureEnvelope envelope, ContentSignaturePayload payload, CancellationToken cancellationToken)
+            => Task.FromResult(ContentCertificateVerdict.Accept(payload.SignedAt, false));
+    }
+
+    private sealed class RefusingRules : IContentCertificateRules
+    {
+        public const string Code = "KeyNotCurrent";
+
+        public Task<ContentCertificateVerdict> CheckAsync(ContentSignatureEnvelope envelope, ContentSignaturePayload payload, CancellationToken cancellationToken)
+            => Task.FromResult(ContentCertificateVerdict.Refuse(Code, "The device key was removed."));
+    }
+
+    private sealed record VectorOutcome(int Count, string[] Problems);
+
+    private sealed record SignOutcome(string Detached, string? Inline, string? AppendRefusal, string? PayloadRefusal, ContentSignatureRefusal RulesRefusal, string? RulesCode, bool LowS);
+
+    private sealed record LimitOutcome(ContentSignatureRefusal TooLarge, ContentSignatureRefusal LongPart, int? AtLimitReceipts);
+
+    private sealed record PlatformOutcome(X509ChainStatusFlags Flags, bool OnlyTheChainRef, int Elements, int ExtraStore);
+}
