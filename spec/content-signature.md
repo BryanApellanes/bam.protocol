@@ -1,0 +1,122 @@
+# Content signature
+
+A content signature lets anyone check, later and without asking a server, that a post, a photo or a
+video came from an account, and when (bam.protocol#122, part of threeheadz-tracker#55). It is signed
+by a short-lived **process key**, whose certificate leads back through the person's device to their
+[account key chain](account-key-chain.md). The key structure is socialkeyinfrastructure.io#75's design,
+whose section "SKIP certificates" of threeheadz-tracker#45 is normative; this file adds the bytes.
+
+This file is the wire format. Every implementation produces and reads the same bytes: C# in
+`Bam.Protocol.Content` (bam.protocol), and the clients in bam.js and bam.py. The vectors in
+[`vectors/content-signature.json`](vectors/content-signature.json) pin it, and are written by
+`vectors/tools/generate.py`, independently of the C# code.
+
+**Version:** `BAM-CONTENT-1`, the payload tag, and `BAMCSE1`, the envelope magic. A change to either
+is a new version; a reader refuses a version it doesn't know.
+
+**Status:** draft for review. The envelope, the payload and rule 1 below are defined and tested here.
+The certificate rules (2, 3 and 6) are socialkeyinfrastructure.io#77's, and the chain rules (4 and 5),
+the `chainRef` codec and the `BAM-RECEIPT-1` receipt are bam.protocol#103's. This file names where each
+is checked but doesn't redefine them.
+
+## What is signed
+
+The signature covers the content's exact bytes, through their SHA-256, never a re-encoding of them.
+
+- **Text** is the UTF-8 bytes exactly as published. Nothing is normalised: not Unicode form, not line
+  endings, not trailing white space. A client signs the bytes it posts and a verifier hashes the bytes
+  it was given. A post that a platform reformats no longer verifies, which is the point: what was
+  signed is exactly what is shown.
+- **Images and video** are the file's bytes, metadata included. A recompressed, resized or
+  re-encoded copy is different bytes and doesn't verify: the result is `ContentMismatch`, which says
+  only that this file isn't the signed one, not that anything was forged.
+
+Hashing a canonical rendering instead (decoded pixels, a perceptual hash) would let a recompressed copy
+verify, but it would tie every implementation to one image decoder, and two different images could
+share a rendering hash. Version 1 doesn't. A later version can add a signed "derived from" statement by
+whoever re-encodes, naming the original's hash, which is the approach C2PA manifests take.
+
+## Payload
+
+A payload is a [`TaggedPayload`](../../bam.encryption/bam.encryption/DeviceKeys/TaggedPayload.cs) with
+the tag `BAM-CONTENT-1`: UTF-8 text, the tag, then one `key:value` field per line, joined by a line
+feed, with no line feed at the end, under the field rules of the [account key chain](account-key-chain.md)
+(no control characters, no U+2028 or U+2029). The fields come in this order, and no others:
+
+| Field | Value |
+|---|---|
+| `account` | The account id: 64 lowercase hex digits, the fingerprint of the chain's genesis device key. |
+| `type` | The content's media type: lowercase `type/subtype`, no parameters, 3 to 127 bytes of `a-z`, `0-9` and `!#$&-^_.+`, with exactly one `/`. `text/*` content is UTF-8. |
+| `length` | The content's length in bytes: a decimal integer, no sign, no leading zero (`0` is itself), at most 2^53 - 1. |
+| `sha256` | SHA-256 of the content's bytes: 64 lowercase hex digits. |
+| `signed` | When the signer says it signed: Unix seconds, a decimal integer as `length`. Only asserted by the signer (see [Time](#time)). |
+
+A payload with a field missing, out of order, repeated or unknown, a value outside its rule, or bytes
+that aren't its one encoding is refused as `MalformedPayload`.
+
+## Envelope
+
+An envelope carries the signature, and the certificates a verifier needs, apart from the content:
+
+```
+"BAMCSE1"  (7 ASCII bytes)
+kind       (1 byte: 1 = process key)
+parts      (each: 4-byte big-endian length, then that many bytes)
+```
+
+Kind 1 has four parts, then any number of receipts:
+1. the payload;
+2. the process key's DER ECDSA signature over the payload (P-256, SHA-256), strict DER with a low S, as
+   the account key chain's DER envelope requires (`NonCanonicalSignature` otherwise);
+3. the process certificate, DER;
+4. the device certificate, DER;
+5. zero or more `BAM-RECEIPT-1` receipts (bam.protocol#103), each the bytes of one receipt envelope.
+
+The signature covers the payload alone. Receipts are added after signing, by a domain that received
+the content, so attaching one doesn't change what the signer signed.
+
+**Limits.**
+- Parts 1 to 4 are each 1 to 65 536 bytes; a receipt part is 1 to 65 536 bytes; there are at most 8
+  receipts; an envelope is at most 262 144 bytes.
+- An envelope with the wrong magic, an unknown kind, a part cut short, fewer than four parts, more than
+  12, or bytes after the last part is refused as `MalformedEnvelope`, or `EnvelopeTooLarge`.
+
+**Carrying it.**
+- **Detached:** the envelope's bytes as a file named for the content plus `.bamsig`
+  (`photo.jpg.bamsig`).
+- **Inline, for text:** the post, then a line feed, then the line `bam-signature:` followed by the
+  envelope in base64url without padding. A verifier given such a text removes the last line feed and
+  everything after it, and hashes what is left. A post whose own text ends with such a line is signed
+  with the detached form instead.
+- Embedding in an image's or video's own metadata (EXIF, XMP, an MP4 box) is not part of version 1: an
+  editor that rewrites metadata would break it, and a detached file is enough to start.
+
+## Time
+
+`signed` is chosen by whoever holds the key. So the **reference time** a verifier uses is the receipt
+time of a trusted domain's `BAM-RECEIPT-1` for this content, when the envelope carries one that
+verifies; otherwise it is `signed`, and the result says the time is only asserted by the signer
+(socialkeyinfrastructure.io#75, "Signing time").
+
+## Verifying
+
+Given the content's bytes, the envelope, and the signer's account key chain:
+
+1. **The envelope and payload decode** (`MalformedEnvelope`, `EnvelopeTooLarge`, `MalformedPayload`).
+2. **The content matches:** its length is `length` and its SHA-256 is `sha256` (`ContentMismatch`).
+   The content type is reported, not checked against the bytes.
+3. **The signature verifies** against the public key in the process certificate
+   (`NonCanonicalSignature`, `BadSignature`). This is #75's rule 1.
+4. **The certificates and the chain** check under #75's rules 2 to 6, at the reference time, with the
+   receipts this envelope carries: the process certificate's issuer, validity and `chainRef`; the
+   device certificate; the chain from genesis; the keys' status at the head; the account the verifier
+   means to trust. Their codes are the certificate verifier's and the chain verifier's.
+
+The result names the first step that failed, never a bare false. On success it carries the account id,
+the content type, the reference time and whether that time came from a receipt or only from the signer.
+
+### Refusal codes
+- `MalformedEnvelope`, `EnvelopeTooLarge`, `MalformedPayload`;
+- `ContentMismatch`;
+- `NonCanonicalSignature`, `BadSignature`;
+- then the certificate and chain verifiers' own codes.
