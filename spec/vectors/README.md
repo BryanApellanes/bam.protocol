@@ -43,7 +43,9 @@ CI runs those two commands on every pull request (the `vectors` job in `.github/
 and fails if anything differs. That check is what lets `.gitguardian.yaml` skip secret scanning
 for the generated files, whose test keys would otherwise be flagged on every change: a file listed
 there must be one `generate.py` writes, so nothing hand-written can hide in it. A new file the
-generator writes goes into `.gitguardian.yaml` in the same change.
+generator writes goes into `.gitguardian.yaml` in the same change. A real GitGuardian finding
+anywhere else is resolved in the GitGuardian dashboard, never in that file:
+`ggshield secret ignore` writes entries the check refuses, and the `vectors` job will fail.
 
 `csharp-produced.json` runs the other way. It was written once by the C# implementation
 (`EccSignatureProvider.Sign`, `BamJwtToken.Encode`, `RequestProofSigner.Sign`) with the test keys, by a

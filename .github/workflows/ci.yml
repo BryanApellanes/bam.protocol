@@ -25,6 +25,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Delete every file GitGuardian skips first, so one the generator doesn't really write shows as deleted below,
+      # whatever generate.py prints.
+      - name: Delete the skipped files
+        shell: bash
+        run: sed -nE 's#^    - (spec/vectors/[a-z0-9-]+\.json)$#\1#p' .gitguardian.yaml | xargs -r rm -f --
       - name: Regenerate the vectors
         shell: bash
         run: python3 spec/vectors/tools/generate.py | tee "$RUNNER_TEMP/wrote.txt"

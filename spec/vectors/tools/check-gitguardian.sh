@@ -22,7 +22,8 @@ if [ -n "${TRACKED_FILES:-}" ]; then
 else
   tracked=$(git ls-files)
 fi
-others=$(printf '%s\n' "$tracked" | grep -E '(^|/)\.gitguardian(\.ya?ml)?$' | grep -vxF '.gitguardian.yaml' || true)
+# Case-insensitive: on a case-insensitive filesystem .GitGuardian.yml is the same file as .gitguardian.yml.
+others=$(printf '%s\n' "$tracked" | grep -iE '(^|/)\.gitguardian(\.ya?ml)?$' | grep -vxF '.gitguardian.yaml' || true)
 if [ -n "$others" ]; then
   echo "::error::only the root .gitguardian.yaml may configure GitGuardian; also found:" $others
   exit 1

@@ -53,6 +53,9 @@ refuse_config() {
 refuse_config '.gitguardian'
 refuse_config '.gitguardian.yml'
 refuse_config 'spec/.gitguardian.yaml'
+refuse_config '.GitGuardian.yml'
+refuse_config '.gitguardian.YAML'
+refuse_config '.GITGUARDIAN'
 
 [ "$failures" -eq 0 ] || exit 1
 echo "every crafted widening was refused"
