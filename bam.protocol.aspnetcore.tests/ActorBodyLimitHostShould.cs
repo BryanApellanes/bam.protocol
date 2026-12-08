@@ -224,7 +224,7 @@ public partial class ActorBodyLimitShould
         WebApplication app = builder.Build();
         app.UseRouting();
         app.UseActorAuthentication();
-        app.MapPost(ProofRoute, async (HttpRequest request) =>
+        app.MapPost(ProofRoute, async (Microsoft.AspNetCore.Http.HttpRequest request) =>
         {
             request.Body.Position = 0;
             using MemoryStream copy = new MemoryStream();
