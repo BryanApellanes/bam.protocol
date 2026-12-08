@@ -83,7 +83,9 @@ public static class BamInvocationRegistration
     /// <returns>The route handler, for chaining.</returns>
     /// <exception cref="InvalidOperationException">
     /// <see cref="AddBamInvocation"/> or <c>AddActorAuthentication</c> was not called, or actor authentication is
-    /// not enabled, so the bridge would run without authentication.
+    /// not enabled, so the bridge would run without authentication; or
+    /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is below <see cref="BamInvocationOptions.MaxBodyBytes"/>,
+    /// so the middleware would answer 413 to bodies the endpoint accepts (bam.protocol#184).
     /// </exception>
     public static RouteHandlerBuilder MapBamInvocation(this IEndpointRouteBuilder routes, string? pattern = null)
     {
@@ -104,6 +106,13 @@ public static class BamInvocationRegistration
         if (!authentication.Enabled)
         {
             throw new InvalidOperationException("MapBamInvocation requires ActorAuthenticationOptions.Enabled = true: without the middleware no request to the invocation endpoint can succeed.");
+        }
+
+        if (authentication.MaxRequestBodyBytes < options.MaxBodyBytes)
+        {
+            // The middleware ends every request with a body over its own cap with 413 before any endpoint runs
+            // (bam.protocol#126), so a smaller cap silently shrinks the invocation limit clients size requests to.
+            throw new InvalidOperationException($"MapBamInvocation requires ActorAuthenticationOptions.MaxRequestBodyBytes (ActorAuth:MaxRequestBodyBytes, {authentication.MaxRequestBodyBytes} bytes) to be at least BamInvocationOptions.MaxBodyBytes ({options.MaxBodyBytes} bytes): the actor middleware answers 413 to any body over its cap before the invocation endpoint runs. Raise the actor cap or lower the invocation limit.");
         }
 
         // Resolve the handler only once both prerequisites are known present, so a missing registration surfaces
