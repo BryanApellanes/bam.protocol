@@ -1070,6 +1070,19 @@ def content_signature(context):
         tbs = content[:2 + tbs_count + tbs_length]
         return der_tlv(0x30, long_form(tbs) + content[len(tbs):])
 
+    def with_outer_algorithm(certificate_der, algorithm):
+        # The same certificate with its outer signatureAlgorithm replaced; tbsCertificate.signature is untouched.
+        content = outer_content(certificate_der)
+        tbs_count = content[1] & 0x7F
+        tbs = content[:2 + tbs_count + int.from_bytes(content[2:2 + tbs_count], 'big')]
+        rest = content[len(tbs):]
+        assert rest.startswith(ECDSA_WITH_SHA256)
+        return der_tlv(0x30, tbs + algorithm + rest[len(ECDSA_WITH_SHA256):])
+
+    null_parameters = der_tlv(0x30, der_oid('1.2.840.10045.4.3.2') + b'\x05\x00')
+    ber_parameters = der_tlv(0x30, der_oid('1.2.840.10045.4.3.2') + b'\x05\x81\x00')
+    sha384_algorithm = der_tlv(0x30, der_oid('1.2.840.10045.4.3.3'))
+
     def indefinite(certificate_der):
         return b'\x30\x80' + outer_content(certificate_der) + b'\x00\x00'
 
@@ -1091,6 +1104,11 @@ def content_signature(context):
         ('the process certificate with a non-minimal outer length', text, with_parts(long_form(process_certificate)), 'BadSignature'),
         ('the process certificate with a non-minimal tbsCertificate length', text, with_parts(tbs_long_form(process_certificate)), 'BadSignature'),
         ('the process certificate with an indefinite outer length', text, with_parts(indefinite(process_certificate)), 'BadSignature'),
+        ('the process certificate with NULL signature algorithm parameters', text, with_parts(with_outer_algorithm(process_certificate, null_parameters)), 'BadSignature'),
+        ('the process certificate with BER inside the signature algorithm parameters', text, with_parts(with_outer_algorithm(process_certificate, ber_parameters)), 'BadSignature'),
+        ('the process certificate with an outer algorithm that is not its tbsCertificate algorithm', text, with_parts(with_outer_algorithm(process_certificate, sha384_algorithm)), 'BadSignature'),
+        ('the device certificate with NULL signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, null_parameters)), 'CertificateRefused'),
+        ('the device certificate with BER inside the signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, ber_parameters)), 'CertificateRefused'),
         ('the device certificate with a non-minimal outer length', text, with_parts(process_certificate, long_form(device_certificate)), 'CertificateRefused'),
         ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused'),
         ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused'),

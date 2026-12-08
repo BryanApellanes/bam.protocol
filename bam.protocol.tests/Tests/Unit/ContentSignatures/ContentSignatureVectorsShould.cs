@@ -126,7 +126,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<VectorOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 58);
+                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 63);
                 because.ItsTrue($"each is refused with its code, and eight receipts decode ({string.Join("; ", outcome.Problems)})", outcome.Problems.Length == 0);
             })
             .SoBeHappy()

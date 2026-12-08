@@ -79,7 +79,10 @@ Parts 3 and 4 are never PEM, BER, a bundle, or a certificate followed by other b
 strictness is whose:
 - **The verifier's:** the certificate's outer structure is DER: the `Certificate` `SEQUENCE`, the
   `tbsCertificate` header, `signatureAlgorithm` and `signatureValue`, each with a minimal definite
-  length, and nothing after the certificate. The verifier reads those elements one level deep, without
+  length, and nothing after the certificate. The certificate is signed with ecdsa-with-SHA256
+  (1.2.840.10045.4.3.2) and its parameters are absent: `signatureAlgorithm` is exactly
+  `30 0A 06 08 2A 86 48 CE 3D 04 03 02`, and `tbsCertificate.signature`, read flat past the version and
+  the serial number, is the same bytes. The verifier reads those elements one level deep, without
   recursing, then loads the certificate and requires what it loaded to be exactly the part's bytes. So
   every verifier, and every step of one, reads the same certificate.
 - **The certificate rules':** DER inside `tbsCertificate` (names, validity, the key, the extensions),
