@@ -22,31 +22,27 @@ jobs:
   vectors:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Regenerate the vectors
+        shell: bash
         run: python3 spec/vectors/tools/generate.py | tee "$RUNNER_TEMP/wrote.txt"
       - name: The committed vectors are the generated ones
+        shell: bash
         run: |
-          git status --porcelain -- spec/vectors
           if [ -n "$(git status --porcelain -- spec/vectors)" ]; then
+            git status --porcelain -- spec/vectors
             git diff --stat -- spec/vectors
             echo "::error::spec/vectors differs from what generate.py writes; rerun it and commit the result"
             exit 1
           fi
       - name: GitGuardian skips only generated files
-        run: |
-          ignored=$(sed -n 's#^ *- spec/vectors/\([^/]*\.json\) *$#\1#p' .gitguardian.yaml)
-          [ -n "$ignored" ] || { echo "::error::.gitguardian.yaml lists no vector files; the check below would pass vacuously"; exit 1; }
-          if grep -vE '^ *(#|$|version: 2$|secret:$|ignored_paths:$|- spec/vectors/[^/]+\.json$)' .gitguardian.yaml; then
-            echo "::error::.gitguardian.yaml may only ignore generated files under spec/vectors"
-            exit 1
-          fi
-          for file in $ignored; do
-            grep -qx "wrote $file" "$RUNNER_TEMP/wrote.txt" || { echo "::error::$file is ignored by GitGuardian but generate.py does not write it"; exit 1; }
-          done
-          echo "ignored and generated: $ignored"
+        shell: bash
+        run: bash spec/vectors/tools/check-gitguardian.sh .gitguardian.yaml "$RUNNER_TEMP/wrote.txt"
+      - name: The skip-list check refuses every widening
+        shell: bash
+        run: bash spec/vectors/tools/check-gitguardian-selftest.sh .gitguardian.yaml "$RUNNER_TEMP/wrote.txt"
 
   # The one check the ruleset requires. It stands for every job above, so the required check name stays the same
   # when jobs are added.
