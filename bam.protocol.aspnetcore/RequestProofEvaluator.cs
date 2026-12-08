@@ -43,7 +43,8 @@ public sealed class RequestProofEvaluator
     /// <param name="clock">The time source; the system clock when null.</param>
     /// <param name="logger">Receives a warning when the nonce store refuses a proof for capacity; optional.</param>
     /// <exception cref="InvalidOperationException">
-    /// The maximum age is not positive or exceeds <see cref="MaximumMaxAge"/>; the retry-after is not positive or
+    /// The maximum age is not positive or exceeds <see cref="MaximumMaxAge"/>;
+    /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is out of range; the retry-after is not positive or
     /// exceeds <see cref="MaximumRetryAfter"/>; <see cref="ActorAuthenticationOptions.AcceptedProofVersions"/>
     /// lists a version other than 1 or 2 (unset means 1); or it includes 2 and the audiences are not exactly one of
     /// <see cref="ActorAuthenticationOptions.RequestProofAudience"/> or <see cref="ActorAuthenticationOptions.RequestProofAudiences"/>,
@@ -57,6 +58,12 @@ public sealed class RequestProofEvaluator
         if (options.RequestProofMaxAge <= TimeSpan.Zero || options.RequestProofMaxAge > MaximumMaxAge)
         {
             throw new InvalidOperationException("ActorAuth:RequestProofMaxAge must be positive and at most one day.");
+        }
+
+        string? bodyLimitProblem = options.MaxRequestBodyBytesProblem();
+        if (bodyLimitProblem is not null)
+        {
+            throw new InvalidOperationException(bodyLimitProblem);
         }
 
         if (options.RequestProofRetryAfter <= TimeSpan.Zero || options.RequestProofRetryAfter > MaximumRetryAfter)
@@ -185,7 +192,11 @@ public sealed class RequestProofEvaluator
         }
 
         KeyValuePair<string, string> target = CanonicalRequest.SplitTarget(requestTarget);
-        string bodyDigest = await DigestBodyAsync(request).ConfigureAwait(false);
+        string? bodyDigest = await DigestBodyAsync(request).ConfigureAwait(false);
+        if (bodyDigest is null)
+        {
+            return RequestProofResult.Failed($"Request proof failed: the body is larger than {_options.MaxRequestBodyBytes} bytes (ActorAuth:MaxRequestBodyBytes).");
+        }
         string canonical;
         try
         {
@@ -423,15 +434,42 @@ public sealed class RequestProofEvaluator
         return request.PathBase.Add(request.Path).ToUriComponent() + request.QueryString.Value;
     }
 
-    private static async Task<string> DigestBodyAsync(HttpRequest request)
+    /// <summary>
+    /// Digests the body, reading no more than <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> of it, so a
+    /// host that calls the evaluator without <see cref="ActorAuthenticationMiddleware"/> in front is bounded too
+    /// (bam.protocol#126). A declared length over the limit is refused without reading; an unbuffered body is wrapped
+    /// in a <see cref="BoundedRequestBodyStream"/> and buffered with the same limit, so another reader can still re-read it.
+    /// The digest itself always reads through a bounded wrapper as well: a body someone else buffered (with no limit)
+    /// reports only what it has buffered so far as its length, so its length can't be trusted.
+    /// </summary>
+    /// <returns>The digest, or null when the body is over the limit.</returns>
+    private async Task<string?> DigestBodyAsync(HttpRequest request)
     {
+        long limit = _options.MaxRequestBodyBytes;
+        if (request.ContentLength > limit)
+        {
+            return null;
+        }
+
         if (!request.Body.CanSeek)
         {
-            request.EnableBuffering();
+            request.Body = new BoundedRequestBodyStream(request.Body, limit);
+            request.EnableBuffering(bufferThreshold: 30 * 1024, bufferLimit: limit);
         }
 
         request.Body.Position = 0;
-        string digest = await CanonicalRequest.BodyDigestAsync(request.Body).ConfigureAwait(false);
+        string digest;
+        try
+        {
+            // Not disposed: it doesn't own the body, and disposing it leaves the body alone anyway.
+            BoundedRequestBodyStream bounded = new BoundedRequestBodyStream(request.Body, limit);
+            digest = await CanonicalRequest.BodyDigestAsync(bounded).ConfigureAwait(false);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            return null;
+        }
+
         request.Body.Position = 0;
         return digest;
     }
