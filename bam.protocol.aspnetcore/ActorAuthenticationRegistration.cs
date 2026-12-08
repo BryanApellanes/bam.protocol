@@ -68,10 +68,10 @@ public static class ActorAuthenticationRegistration
         ActorAuthenticationOptions effective = options ?? new ActorAuthenticationOptions();
         // A ServiceRegistry host never passes through UseActorAuthentication's prerequisite check, so the audience
         // requirement is enforced here for it.
-        string? audienceProblem = AudienceProblem(effective) ?? effective.MaxRequestBodyBytesProblem();
-        if (audienceProblem is not null)
+        string? problem = AudienceProblem(effective) ?? effective.MaxRequestBodyBytesProblem();
+        if (problem is not null)
         {
-            throw new InvalidOperationException(audienceProblem);
+            throw new InvalidOperationException(problem);
         }
         registry.For<ActorAuthenticationOptions>().UseSingleton(effective);
         registry.For<SignedActorTokenVerifier>().UseSingleton<SignedActorTokenVerifier>();

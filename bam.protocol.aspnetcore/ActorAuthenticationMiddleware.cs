@@ -79,13 +79,13 @@ public sealed class ActorAuthenticationMiddleware
             await RejectTooLargeAsync(context).ConfigureAwait(false);
             return;
         }
-        BoundBody(context);
+        BoundedRequestBodyStream body = BoundBody(context);
 
         AnonymousAccessAttribute? anonymous = context.GetEndpoint()?.Metadata.GetMetadata<AnonymousAccessAttribute>();
         if (anonymous is not null && anonymous.AllowAnonymous)
         {
             context.SetActor(anonymousActors.GetAnonymousActor(), null);
-            await NextAsync(context).ConfigureAwait(false);
+            await NextAsync(context, body).ConfigureAwait(false);
             return;
         }
 
@@ -121,7 +121,7 @@ public sealed class ActorAuthenticationMiddleware
         }
 
         context.SetActor(verification.Actor, verification.EccPublicKeyPem);
-        await NextAsync(context).ConfigureAwait(false);
+        await NextAsync(context, body).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -129,47 +129,40 @@ public sealed class ActorAuthenticationMiddleware
     /// read past the limit fails with 413 whether or not the server enforces one (a test host, or a limit already
     /// fixed).
     /// </summary>
-    private void BoundBody(HttpContext context)
+    private BoundedRequestBodyStream BoundBody(HttpContext context)
     {
         IHttpMaxRequestBodySizeFeature? serverLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
         if (serverLimit is not null && !serverLimit.IsReadOnly && (serverLimit.MaxRequestBodySize is null || serverLimit.MaxRequestBodySize > _maxRequestBodyBytes))
         {
             serverLimit.MaxRequestBodySize = _maxRequestBodyBytes;
         }
-        context.Request.Body = new BoundedRequestBodyStream(context.Request.Body, _maxRequestBodyBytes);
+        BoundedRequestBodyStream body = new BoundedRequestBodyStream(context.Request.Body, _maxRequestBodyBytes);
+        context.Request.Body = body;
+        return body;
     }
 
     /// <summary>
-    /// Runs the rest of the pipeline, turning a body read past the limit into 413 when nothing has been written yet.
+    /// Runs the rest of the pipeline, then answers 413 if the body turned out to be over the limit and nothing has been
+    /// written yet. The flag on <paramref name="body"/> is what counts: minimal-API body binding catches the 413
+    /// exception (it is an <see cref="IOException"/>) and answers 400, so the exception alone can't be relied on. A
+    /// raw reader that lets it propagate is caught here too.
     /// </summary>
-    private async Task NextAsync(HttpContext context)
+    private async Task NextAsync(HttpContext context, BoundedRequestBodyStream body)
     {
         try
         {
             await _next(context).ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsBodyTooLarge(ex) && !context.Response.HasStarted)
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge && !context.Response.HasStarted)
+        {
+            await RejectTooLargeAsync(context).ConfigureAwait(false);
+            return;
+        }
+
+        if (body.LimitExceeded && !context.Response.HasStarted)
         {
             await RejectTooLargeAsync(context).ConfigureAwait(false);
         }
-    }
-
-    // A body over the limit surfaces as the server's or the bounded stream's 413 BadHttpRequestException, or, read
-    // through the request buffer, as the IOException EnableBuffering's bufferLimit throws.
-    private static bool IsBodyTooLarge(Exception ex)
-    {
-        for (Exception? current = ex; current is not null; current = current.InnerException)
-        {
-            if (current is BadHttpRequestException bad && bad.StatusCode == StatusCodes.Status413PayloadTooLarge)
-            {
-                return true;
-            }
-            if (current is IOException io && io.Message.Contains("buffer limit", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static async Task RejectTooLargeAsync(HttpContext context)

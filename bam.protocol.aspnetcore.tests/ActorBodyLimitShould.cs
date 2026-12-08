@@ -14,7 +14,7 @@ namespace Bam.Protocol.AspNetCore.Tests;
 /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/>, before buffering or the proof's digest reads it.
 /// </summary>
 [UnitTestMenu("Actor body limit should", Selector = "abl")]
-public class ActorBodyLimitShould : UnitTestMenuContainer
+public partial class ActorBodyLimitShould : UnitTestMenuContainer
 {
     private const long Limit = 16 * 1024;
 

@@ -5,8 +5,15 @@ namespace Bam.Protocol.AspNetCore;
 /// <summary>
 /// A read-only request body that fails with a 413 <see cref="BadHttpRequestException"/> as soon as more than a set
 /// number of bytes has been read, so a body without a <c>Content-Length</c> can't be read past the limit
-/// (bam.protocol#126). <see cref="ActorAuthenticationMiddleware"/> wraps every request body it gates in one.
+/// (bam.protocol#126). <see cref="ActorAuthenticationMiddleware"/> wraps every request body it sees in one, and
+/// <see cref="RequestProofEvaluator"/> wraps an unbuffered body before it digests it.
 /// </summary>
+/// <remarks>
+/// <see cref="LimitExceeded"/> records that the body was too large even when the exception never reaches the
+/// caller: minimal-API body binding catches it (it is an <see cref="IOException"/>) and answers 400, so the
+/// middleware checks the flag after the endpoint has run. A 413 from the stream it wraps (the server's own limit)
+/// sets the flag too.
+/// </remarks>
 internal sealed class BoundedRequestBodyStream : Stream
 {
     private readonly Stream _inner;
@@ -25,6 +32,9 @@ internal sealed class BoundedRequestBodyStream : Stream
     /// <summary>Gets the number of bytes read so far.</summary>
     public long BytesRead => _read;
 
+    /// <summary>Gets whether a read found the body larger than the limit, here or in the server's own limit.</summary>
+    public bool LimitExceeded { get; private set; }
+
     public override bool CanRead => _inner.CanRead;
 
     public override bool CanSeek => false;
@@ -41,22 +51,54 @@ internal sealed class BoundedRequestBodyStream : Stream
 
     public override int Read(byte[] buffer, int offset, int count)
     {
-        return Count(_inner.Read(buffer, offset, Allowed(count)));
+        try
+        {
+            return Count(_inner.Read(buffer, offset, Allowed(count)));
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            LimitExceeded = true;
+            throw;
+        }
     }
 
     public override int Read(Span<byte> buffer)
     {
-        return Count(_inner.Read(buffer.Slice(0, Allowed(buffer.Length))));
+        try
+        {
+            return Count(_inner.Read(buffer.Slice(0, Allowed(buffer.Length))));
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            LimitExceeded = true;
+            throw;
+        }
     }
 
     public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-        return Count(await _inner.ReadAsync(buffer, offset, Allowed(count), cancellationToken).ConfigureAwait(false));
+        try
+        {
+            return Count(await _inner.ReadAsync(buffer, offset, Allowed(count), cancellationToken).ConfigureAwait(false));
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            LimitExceeded = true;
+            throw;
+        }
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        return Count(await _inner.ReadAsync(buffer.Slice(0, Allowed(buffer.Length)), cancellationToken).ConfigureAwait(false));
+        try
+        {
+            return Count(await _inner.ReadAsync(buffer.Slice(0, Allowed(buffer.Length)), cancellationToken).ConfigureAwait(false));
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            LimitExceeded = true;
+            throw;
+        }
     }
 
     // Reads at most one byte past the limit, so a body exactly at the limit ends cleanly and a longer one is caught
