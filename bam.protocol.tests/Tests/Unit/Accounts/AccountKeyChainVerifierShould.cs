@@ -362,6 +362,42 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseALineOrParagraphSeparatorInsideAName()
+    {
+        When.A<AccountKeyChainVerifierShould>("encodes names with U+2028 and U+2029 inside them, and decodes a payload whose name carries one",
+            () => this,
+            _ =>
+            {
+                using TestDevice device = new TestDevice("Laptop");
+                AccountKeyEntry Entry(string name) => new AccountKeyEntry(device.Fingerprint, 1, new string('a', 64), new AddDeviceOperation(device.Key with { Name = name }), AccountKeySigner.Device(device.Fingerprint));
+                string? line = Encode(Entry("phone" + (char)0x2028 + "laptop"));
+                string? paragraph = Encode(Entry("phone" + (char)0x2029 + "laptop"));
+                string? control = Encode(Entry("phone laptop"));
+
+                // A payload as a client following the old spec would sign it: the valid encoding of "phone laptop"
+                // with the space replaced by U+2028's UTF-8 bytes. TaggedPayload.Build can't make it, so it's spliced.
+                byte[] valid = AccountKeyEntryCodec.Encode(Entry("phone laptop")).Value!;
+                byte[] spaced = System.Text.Encoding.UTF8.GetBytes("name:phone laptop");
+                byte[] separated = System.Text.Encoding.UTF8.GetBytes("name:phone").Concat(new byte[] { 0xE2, 0x80, 0xA8 }).Concat(System.Text.Encoding.UTF8.GetBytes("laptop")).ToArray();
+                int at = valid.AsSpan().IndexOf(spaced);
+                byte[] spliced = at < 0 ? Array.Empty<byte>() : valid.Take(at).Concat(separated).Concat(valid.Skip(at + spaced.Length)).ToArray();
+                string? decoded = at < 0 ? "the name line wasn't found" : AccountKeyEntryCodec.Decode(spliced).Error;
+                return new SeparatorNameOutcome(line, paragraph, control, at >= 0, decoded);
+            })
+            .TheTest
+            .ShouldPass<SeparatorNameOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"U+2028 inside a name is refused for the name ({outcome.Line})", (outcome.Line ?? string.Empty).StartsWith("name may not contain a line or paragraph separator", StringComparison.Ordinal));
+                because.ItsTrue($"so is U+2029 ({outcome.Paragraph})", (outcome.Paragraph ?? string.Empty).StartsWith("name may not contain a line or paragraph separator", StringComparison.Ordinal));
+                because.ItsTrue($"the same name with a space encodes ({outcome.Control})", outcome.Control is null);
+                because.ItsTrue("the spliced payload was built", outcome.Spliced);
+                because.ItsTrue($"and decoding it is refused for the same reason ({outcome.Decoded})", (outcome.Decoded ?? string.Empty).StartsWith("name may not contain a line or paragraph separator", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static string? Encode(AccountKeyEntry entry) => AccountKeyEntryCodec.Encode(entry).Error;
 
     /// <summary>The same signature with a needless leading zero on r: valid BER, not strict DER.</summary>
@@ -480,6 +516,8 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
     private sealed record RoundTripOutcome(int Expected, int RoundTripped, bool Genesis);
 
     private sealed record LowSOutcome(bool FoundHigh, bool BothVerify, bool LowIsCanonical, bool CanonicalizeIsIdempotent, bool LooseFormsAccepted, string Refusal, bool GarbageThrows);
+
+    private sealed record SeparatorNameOutcome(string? Line, string? Paragraph, string? Control, bool Spliced, string? Decoded);
 
     private sealed record NameOutcome(string? SixtyFour, string? SixtyFive, string? InnerSpace, string? TrailingNoBreak, string? LeadingIdeographic, string? LoneSurrogate);
 
