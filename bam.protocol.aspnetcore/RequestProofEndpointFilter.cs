@@ -1,5 +1,7 @@
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Bam.Protocol.AspNetCore;
 
@@ -12,7 +14,8 @@ namespace Bam.Protocol.AspNetCore;
 /// form (method, path and query, timestamp, single-use nonce, raw body digest) against the actor's
 /// registered ECC key. A proof that fails is answered 401; a proof the host could not check or record (a
 /// nonce-store outage, or the store full) is answered 503 with <c>Retry-After</c>; a signing key over its own
-/// nonce quota is answered 429 with <c>Retry-After</c> (<see cref="RequestProofRefusal"/>).
+/// nonce quota is answered 429 with <c>Retry-After</c>; a body over the limit is answered 413
+/// (<see cref="RequestProofRefusal"/>). The refusal's kind and reason are logged, never returned for a 413.
 /// </summary>
 public sealed class RequestProofEndpointFilter : IEndpointFilter
 {
@@ -54,8 +57,14 @@ public sealed class RequestProofEndpointFilter : IEndpointFilter
         RequestProofResult result = await _evaluator.EvaluateAsync(http.Request, http.GetActorEccPublicKeyPem()).ConfigureAwait(false);
         if (!result.Success)
         {
+            // The reason names no handle or key (RequestProofEvaluator), so it can go to the host's log; a 413 doesn't
+            // carry it in the response.
+            ILogger? logger = http.RequestServices?.GetService<ILoggerFactory>()?.CreateLogger<RequestProofEndpointFilter>();
+            logger?.LogWarning("Request proof refused ({Failure}): {Reason}", result.Failure, result.Reason);
+
             // 401 for a bad proof; 503 with Retry-After when the nonce store is down or full; 429 with Retry-After
-            // when the key is over its own quota (bam.protocol#58).
+            // when the key is over its own quota (bam.protocol#58); 413 when the body is over the limit, which the
+            // middleware can't answer once this response has started (bam.protocol#176).
             return RequestProofRefusal.ToProblem(http, result, _options);
         }
 

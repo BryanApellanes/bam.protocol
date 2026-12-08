@@ -5,6 +5,7 @@ using Bam.Protocol.Profile;
 using Bam.Protocol.Server;
 using Bam.Test;
 using Bam.UserAccounts;
+using Bam.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -20,6 +21,8 @@ namespace Bam.Protocol.AspNetCore.Tests;
 public partial class ActorBodyLimitShould
 {
     private const string Audience = "https://host.test";
+
+    private const string ProofRoute = "/actor-api/echo";
 
     private static readonly DateTimeOffset ProofTime = new DateTimeOffset(2026, 10, 15, 12, 0, 0, TimeSpan.Zero);
 
@@ -122,7 +125,8 @@ public partial class ActorBodyLimitShould
                 upstream.Request.EnableBuffering();
                 RequestProofResult upstreamResult = evaluator.EvaluateAsync(upstream.Request, pair.PublicPem).GetAwaiter().GetResult();
 
-                return new EvaluatorOutcome(fitsResult.Success, rereads, unsizedResult.Success, unsizedResult.Reason, unsizedSource.BytesRead, declaredResult.Success, declaredSource.BytesRead, bufferedResult.Success, upstreamResult.Success, upstreamResult.Reason, upstreamSource.BytesRead);
+                return new EvaluatorOutcome(fitsResult.Success, rereads, unsizedResult.Success, unsizedResult.Reason, unsizedSource.BytesRead, declaredResult.Success, declaredSource.BytesRead, bufferedResult.Success, upstreamResult.Success, upstreamResult.Reason, upstreamSource.BytesRead,
+                    new[] { unsizedResult.Failure, declaredResult.Failure, bufferedResult.Failure, upstreamResult.Failure });
             })
             .TheTest
             .ShouldPass<EvaluatorOutcome>((because, outcome) =>
@@ -136,9 +140,112 @@ public partial class ActorBodyLimitShould
                 because.ItsTrue("an already-buffered body over the limit fails the proof", !outcome.BufferedVerifies);
                 because.ItsTrue($"a body buffered upstream with no limit, nothing read yet, fails the proof ({outcome.UpstreamReason})", !outcome.UpstreamVerifies && (outcome.UpstreamReason ?? string.Empty).Contains("larger than", StringComparison.Ordinal));
                 because.ItsTrue($"after at most one byte past the limit ({outcome.UpstreamBytesRead} of {Limit})", outcome.UpstreamBytesRead <= Limit + 1);
+                because.ItsTrue($"every over-limit failure is BodyTooLarge, not Invalid ({string.Join(", ", outcome.OverLimitFailures)})", outcome.OverLimitFailures.All(failure => failure == RequestProofFailure.BodyTooLarge));
             })
             .SoBeHappy()
             .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AnswerAnOversizedSignedBodyOnAProofRouteWith413()
+    {
+        // bam.protocol#176 (bam.sites#67, bamgateway#120): with no declared length, the proof filter meets the size first.
+        // It used to answer 401, which started the response on a real server, so the middleware could no longer turn it
+        // into 413. A real host is needed: on a bare DefaultHttpContext the response never starts, and the middleware's
+        // post-check would mask the bug.
+        EccKeyPair alice = TestKeys.NewEcc();
+        FakeKeySetResolver resolver = new FakeKeySetResolver().Add(TestKeys.KeySet("alice", alice));
+
+        When.A<ActorAuthenticationOptions>("hosts a proof-gated route on Kestrel and gets signed bodies over the limit chunked and declared, at the limit declared, and well under it chunked",
+            () => new ActorAuthenticationOptions
+            {
+                Enabled = true,
+                Mode = ActorAuthenticationMode.ClientSignedOnly,
+                OpenEnrollment = true,
+                EnrolledActorAccess = BamAccess.Execute,
+                AllowMissingClientTokenAudience = true,
+                MaxRequestBodyBytes = Limit,
+            },
+            options => ProofHostAsync(options, resolver, async client =>
+            {
+                byte[] over = new byte[64 * 1024];
+                byte[] atLimit = Enumerable.Range(0, (int)Limit).Select(i => (byte)(i % 251)).ToArray();
+                string token = TestKeys.ClientToken(alice, "alice");
+                HostAnswer chunked = await SignedPostAsync(client, alice, token, over, chunked: true);
+                HostAnswer declared = await SignedPostAsync(client, alice, token, over, chunked: false);
+                HostAnswer fits = await SignedPostAsync(client, alice, token, atLimit, chunked: false);
+                // Under half the limit: Kestrel, with its own limit lowered to this one, refuses chunked bodies nearer
+                // the limit on its own (bam.protocol#188).
+                HostAnswer chunkedFits = await SignedPostAsync(client, alice, token, atLimit[..4096], chunked: true);
+                RequestProofResult tooLarge = RequestProofResult.Failed("too large", RequestProofFailure.BodyTooLarge);
+                return new ProofRouteOutcome(chunked, declared, fits, chunkedFits, RequestProofRefusal.StatusCodeOf(tooLarge), tooLarge.IsRetryable);
+            }).GetAwaiter().GetResult())
+            .TheTest
+            .ShouldPass<ProofRouteOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a signed chunked body over the limit gets 413 with the middleware's body ({outcome.Chunked})", outcome.Chunked.Status == StatusCodes.Status413PayloadTooLarge && outcome.Chunked.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
+                because.ItsTrue($"so does a declared one ({outcome.Declared})", outcome.Declared.Status == StatusCodes.Status413PayloadTooLarge && outcome.Declared.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
+                because.ItsTrue($"a signed body exactly at the limit reaches the handler ({outcome.Fits})", outcome.Fits.Status == StatusCodes.Status200OK && outcome.Fits.Body == "handled " + Limit);
+                because.ItsTrue($"so does a signed chunked body under it ({outcome.ChunkedFits})", outcome.ChunkedFits.Status == StatusCodes.Status200OK && outcome.ChunkedFits.Body == "handled 4096");
+                because.ItsTrue($"BodyTooLarge maps to 413 ({outcome.MappedStatus})", outcome.MappedStatus == StatusCodes.Status413PayloadTooLarge);
+                because.ItsTrue("and is not retryable: the client must send less, not sign again", !outcome.Retryable);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static async Task<HostAnswer> SignedPostAsync(HttpClient client, EccKeyPair prover, string token, byte[] body, bool chunked)
+    {
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, ProofRoute) { Content = new ByteArrayContent(body) };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        if (chunked)
+        {
+            request.Headers.TransferEncodingChunked = true;
+        }
+
+        RequestProofHeaders proof = RequestProofSigner.Sign(new PrivateKeyProvider(prover.PrivateKey.Value), "POST", new Uri(ProofRoute, UriKind.Relative), body, DateTimeOffset.UtcNow);
+        foreach (KeyValuePair<string, string> header in proof.ToHeaders())
+        {
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        using HttpResponseMessage response = await client.SendAsync(request);
+        return new HostAnswer((int)response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>Hosts one proof-gated route, mapped with <c>RequireActorAccess(Execute)</c> as a consumer maps one.</summary>
+    private static async Task<T> ProofHostAsync<T>(ActorAuthenticationOptions options, FakeKeySetResolver resolver, Func<HttpClient, Task<T>> calls)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton<IPublicKeySetResolver>(resolver);
+        builder.Services.AddSingleton<IPublicKeySetRegistrar>(new FakeKeySetRegistrar());
+        builder.Services.AddSingleton<IAccountConfirmation>(new FakeAccountConfirmation(Array.Empty<byte>()));
+        builder.Services.AddSingleton<INamedKeyStorage>(new InMemoryNamedKeyStorage());
+        builder.Services.AddActorAuthentication(options);
+        WebApplication app = builder.Build();
+        app.UseRouting();
+        app.UseActorAuthentication();
+        app.MapPost(ProofRoute, async (Microsoft.AspNetCore.Http.HttpRequest request) =>
+        {
+            request.Body.Position = 0;
+            using MemoryStream copy = new MemoryStream();
+            await request.Body.CopyToAsync(copy);
+            return Results.Text("handled " + copy.Length);
+        }).RequireActorAccess(BamAccess.Execute);
+        await app.StartAsync();
+        try
+        {
+            using HttpClient client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+            return await calls(client);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
     }
 
     private static DefaultHttpContext Signed(EccKeyPair pair, byte[] body)
@@ -202,5 +309,7 @@ public partial class ActorBodyLimitShould
 
     private sealed record HostOutcome(HostAnswer Declared, HostAnswer Chunked, HostAnswer Small);
 
-    private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead);
+    private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead, RequestProofFailure[] OverLimitFailures);
+
+    private sealed record ProofRouteOutcome(HostAnswer Chunked, HostAnswer Declared, HostAnswer Fits, HostAnswer ChunkedFits, int MappedStatus, bool Retryable);
 }

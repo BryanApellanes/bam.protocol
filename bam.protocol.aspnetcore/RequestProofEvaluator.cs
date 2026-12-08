@@ -101,7 +101,9 @@ public sealed class RequestProofEvaluator
     /// Success, or a failure with a reason that names no handle or key and a <see cref="RequestProofResult.Failure"/>
     /// kind: <see cref="RequestProofFailure.Invalid"/> for the proof itself, <see cref="RequestProofFailure.Unavailable"/>
     /// for a nonce-store outage, <see cref="RequestProofFailure.Capacity"/> for a store at its total limit,
-    /// <see cref="RequestProofFailure.KeyQuota"/> for a signing key at its own limit.
+    /// <see cref="RequestProofFailure.KeyQuota"/> for a signing key at its own limit,
+    /// <see cref="RequestProofFailure.Version"/> for a proof version the host doesn't accept, and
+    /// <see cref="RequestProofFailure.BodyTooLarge"/> for a body over the limit, declared or found while reading.
     /// </returns>
     /// <exception cref="OperationCanceledException">
     /// The client aborted the request (<c>RequestAborted</c>) before or while the nonce store was asked. The nonce is
@@ -195,7 +197,7 @@ public sealed class RequestProofEvaluator
         string? bodyDigest = await DigestBodyAsync(request).ConfigureAwait(false);
         if (bodyDigest is null)
         {
-            return RequestProofResult.Failed($"Request proof failed: the body is larger than {_options.MaxRequestBodyBytes} bytes (ActorAuth:MaxRequestBodyBytes).");
+            return RequestProofResult.Failed($"Request proof failed: the body is larger than {_options.MaxRequestBodyBytes} bytes (ActorAuth:MaxRequestBodyBytes).", RequestProofFailure.BodyTooLarge);
         }
         string canonical;
         try
