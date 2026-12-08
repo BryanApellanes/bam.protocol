@@ -569,6 +569,136 @@
       "envelopeBase64": "QkFNQUtFMQEAAAAAAAAAATA="
     }
   ],
+  "chainRef": {
+    "note": "The chainRef X.509 extension (spec/account-key-chain.md, \"chainRef\"): critical, under the OID below, its value the DER of SEQUENCE { accountId OCTET STRING (32), seq INTEGER, envelopeHash OCTET STRING (32) }. Each reference resolves against the chain above to the resolution given, for the key and role named. Each malformed value is refused.",
+    "oid": "2.25.320290451382072283964116274086000803232",
+    "references": [
+      {
+        "name": "the genesis device key",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 0,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010004206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "role": "Device",
+        "resolution": "Resolved"
+      },
+      {
+        "name": "the genesis request key, listed by the same entry",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 0,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010004206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "431a807a47269c2b36b063049b82607edd2b6fdaab631abbdcfb8bc43e4bc68f",
+        "role": "Request",
+        "resolution": "Resolved"
+      },
+      {
+        "name": "a device added at seq 1",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 1,
+        "envelopeHash": "5065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa",
+        "keyFingerprint": "85bd27342f8eb9081a94091d1dc98ee5ca06f6400e320be3361f66277a5d3da0",
+        "role": "Device",
+        "resolution": "Resolved"
+      },
+      {
+        "name": "a request key named as a device key",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 1,
+        "envelopeHash": "5065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa",
+        "keyFingerprint": "b80039fe7be8cd4968ebdf31bb96355fda9afe2dfcb0aa336588cbc6d0e8fe71",
+        "role": "Device",
+        "resolution": "KeyNotListedThere"
+      },
+      {
+        "name": "a key named at an entry that did not list it",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 0,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010004206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "85bd27342f8eb9081a94091d1dc98ee5ca06f6400e320be3361f66277a5d3da0",
+        "role": "Device",
+        "resolution": "KeyNotListedThere"
+      },
+      {
+        "name": "a key the chain never listed",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 0,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010004206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "dfb0e0ac9b53e5efe8bda7cd0662682bc098691600ee322766948608c71eac20",
+        "role": "Device",
+        "resolution": "KeyNotListedThere"
+      },
+      {
+        "name": "the wrong envelope hash",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 1,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "85bd27342f8eb9081a94091d1dc98ee5ca06f6400e320be3361f66277a5d3da0",
+        "role": "Device",
+        "resolution": "HashMismatch"
+      },
+      {
+        "name": "a seq past the head",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 10,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010a04206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "85bd27342f8eb9081a94091d1dc98ee5ca06f6400e320be3361f66277a5d3da0",
+        "role": "Device",
+        "resolution": "NoSuchEntry"
+      },
+      {
+        "name": "another account",
+        "accountId": "dfb0e0ac9b53e5efe8bda7cd0662682bc098691600ee322766948608c71eac20",
+        "seq": 0,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "30470420dfb0e0ac9b53e5efe8bda7cd0662682bc098691600ee322766948608c71eac2002010004206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "role": "Device",
+        "resolution": "WrongAccount"
+      }
+    ],
+    "malformed": [
+      {
+        "name": "a byte after the sequence",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa00"
+      },
+      {
+        "name": "a seq with a needless leading zero",
+        "derHex": "30480420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a8370202000104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa"
+      },
+      {
+        "name": "a negative seq",
+        "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a8370201ff04205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa"
+      },
+      {
+        "name": "a seq past 2^53 - 1",
+        "derHex": "304d0420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702072000000000000004205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa"
+      },
+      {
+        "name": "a 31-byte account id",
+        "derHex": "3046041fdf49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a802010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa"
+      },
+      {
+        "name": "a long-form length where the short form fits",
+        "derHex": "3081470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa"
+      },
+      {
+        "name": "a fourth field",
+        "derHex": "304a0420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa020100"
+      },
+      {
+        "name": "a set instead of a sequence",
+        "derHex": "31470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010104205065b7fc8c6badb490862e737aae5ded46f46e009704a7b1f44dc2e95084a1fa"
+      }
+    ]
+  },
   "webAuthnEnvelope": {
     "note": "The layout of a passkey-signed envelope. Only its encoding is pinned here; its rules arrive with bam.protocol#103 part C.",
     "payloadText": "BAM-ACCOUNT-KEY-1\naccount:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837\nseq:0\nprev:\nop:genesis\ndevice:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE_Hr_u0pZNRBfUlWQbKL1F4CpMLcF7KLNFniygekAOahU9hVdWhViQW62DxuNFWdTINiQrQ050ILTlQVZzueMaQ\nrequest:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESD5PeGy6s08aLaEa8xl65EktWdFnTm_q50zIHJxXdiI77GISxoCoC9_L8grhRV5KrQqvGX_KKifRQnK8WDTTIA\nname:Laptop\nprotection:hardware\nsigner:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",

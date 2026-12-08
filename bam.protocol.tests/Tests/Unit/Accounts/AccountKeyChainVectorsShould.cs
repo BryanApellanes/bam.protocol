@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Bam.Protocol.Accounts;
@@ -192,6 +194,105 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void EncodeDecodeAndResolveEachChainRefVector()
+    {
+        When.A<AccountKeyChainVectorsShould>("encodes, decodes and resolves each chainRef vector against the vector chain, and decodes each malformed one",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement root = document.RootElement;
+                List<byte[]> envelopes = root.GetProperty("chain").EnumerateArray().Select(item => Convert.FromBase64String(item.GetProperty("envelopeBase64").GetString()!)).ToList();
+                AccountKeyState state = ((AccountKeyVerification.Verified)AccountChainBuilder.Verifier().Verify(new AccountKeyChain(envelopes))).State;
+                JsonElement section = root.GetProperty("chainRef");
+                List<string> wrong = new List<string>();
+                int references = 0;
+                foreach (JsonElement item in section.GetProperty("references").EnumerateArray())
+                {
+                    references++;
+                    string name = item.GetProperty("name").GetString()!;
+                    AccountChainRef reference = new AccountChainRef(item.GetProperty("accountId").GetString()!, item.GetProperty("seq").GetInt64(), item.GetProperty("envelopeHash").GetString()!);
+                    byte[] der = Convert.FromHexString(item.GetProperty("derHex").GetString()!);
+                    AccountKeyCodecResult<byte[]> encoded = AccountChainRefCodec.Encode(reference);
+                    AccountKeyCodecResult<AccountChainRef> decoded = AccountChainRefCodec.Decode(der);
+                    AccountKeyRole role = Enum.Parse<AccountKeyRole>(item.GetProperty("role").GetString()!);
+                    string resolution = state.ResolveChainRef(reference, item.GetProperty("keyFingerprint").GetString()!, role).ToString();
+                    if (!encoded.Succeeded || !encoded.Value!.AsSpan().SequenceEqual(der))
+                    {
+                        wrong.Add($"{name}: encodes differently");
+                    }
+                    if (!decoded.Succeeded || decoded.Value != reference)
+                    {
+                        wrong.Add($"{name}: decodes differently ({decoded.Error})");
+                    }
+                    if (resolution != item.GetProperty("resolution").GetString())
+                    {
+                        wrong.Add($"{name}: resolves {resolution}");
+                    }
+                }
+
+                int malformed = 0;
+                foreach (JsonElement item in section.GetProperty("malformed").EnumerateArray())
+                {
+                    malformed++;
+                    if (AccountChainRefCodec.Decode(Convert.FromHexString(item.GetProperty("derHex").GetString()!)).Succeeded)
+                    {
+                        wrong.Add($"{item.GetProperty("name").GetString()}: decoded");
+                    }
+                }
+                return new ChainRefOutcome(section.GetProperty("oid").GetString()!, references, malformed, string.Join("; ", wrong));
+            })
+            .TheTest
+            .ShouldPass<ChainRefOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the OID is the codec's ({outcome.Oid})", outcome.Oid == AccountChainRefCodec.Oid);
+                because.ItsTrue($"the file held its references and malformed values ({outcome.References}, {outcome.Malformed})", outcome.References == 9 && outcome.Malformed == 8);
+                because.ItsTrue($"each reference encodes, decodes and resolves as the file says, and no malformed value decodes ({outcome.Wrong})", outcome.Wrong.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReadTheChainRefOnlyFromOneCriticalExtension()
+    {
+        When.A<AccountKeyChainVectorsShould>("reads chainRef from certificates with one critical extension, a non-critical one, two, and none",
+            () => this,
+            _ =>
+            {
+                AccountChainRef reference = new AccountChainRef(new string('a', 64), 1, new string('b', 64));
+                byte[] value = AccountChainRefCodec.Encode(reference).Value!;
+                AccountKeyCodecResult<AccountChainRef> Read(params X509Extension[] extensions)
+                {
+                    using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                    CertificateRequest request = new CertificateRequest("CN=device", key, HashAlgorithmName.SHA256);
+                    foreach (X509Extension extension in extensions)
+                    {
+                        request.CertificateExtensions.Add(extension);
+                    }
+                    using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+                    return AccountChainRefCodec.FromCertificate(certificate);
+                }
+                AccountKeyCodecResult<AccountChainRef> critical = Read(AccountChainRefCodec.ToExtension(reference));
+                return new ChainRefCertificateOutcome(
+                    critical.Succeeded && critical.Value == reference,
+                    Read(new X509Extension(AccountChainRefCodec.Oid, value, false)).Error,
+                    Read(new X509Extension(AccountChainRefCodec.Oid, value, true), new X509Extension(AccountChainRefCodec.Oid, value, true)).Error,
+                    Read().Error);
+            })
+            .TheTest
+            .ShouldPass<ChainRefCertificateOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("one critical extension gives the reference back", outcome.CriticalRead);
+                because.ItsTrue($"a non-critical one is refused ({outcome.NonCritical})", outcome.NonCritical is not null && outcome.NonCritical.Contains("critical", StringComparison.Ordinal));
+                because.ItsTrue($"two are refused ({outcome.Two})", outcome.Two is not null && outcome.Two.Contains("more than one", StringComparison.Ordinal));
+                because.ItsTrue($"none is refused ({outcome.None})", outcome.None is not null && outcome.None.Contains("no chainRef", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "account-key-chain.json")));
 
     private static string? NullableString(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetString();
@@ -204,4 +305,8 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
     private sealed record ListOutcome(int Count, string Wrong);
 
     private sealed record WebAuthnOutcome(bool IsWebAuthn, string? RpId, bool SameBytes);
+
+    private sealed record ChainRefOutcome(string Oid, int References, int Malformed, string Wrong);
+
+    private sealed record ChainRefCertificateOutcome(bool CriticalRead, string? NonCritical, string? Two, string? None);
 }

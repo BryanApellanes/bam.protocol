@@ -191,6 +191,43 @@ A verified chain gives:
   - `Removed(reason, compromised since, removedSeq)`, where the latest removal state decides, so
     `mark-compromised` overrides an earlier `retired`;
   - `Unknown`.
+- `ResolveChainRef(chainRef, fingerprint, role)`, below.
+
+### chainRef
+
+A certificate that speaks for a key in the chain says which entry listed that key with `chainRef`, a
+critical X.509 extension (threeheadz-tracker#45, "SKIP certificates"; socialkeyinfrastructure.io#75,
+rules 2 and 3):
+
+- **OID:** `2.25.320290451382072283964116274086000803232` (a UUID arc).
+- **Critical:** always. A certificate without exactly one `chainRef` extension, or with one not marked
+  critical, has no chain reference.
+- **Value:** the DER of
+
+  ```
+  ChainRef ::= SEQUENCE {
+    accountId     OCTET STRING (SIZE (32)),  -- the account id's 32 bytes
+    seq           INTEGER (0..9007199254740991),
+    envelopeHash  OCTET STRING (SIZE (32))   -- SHA-256 of that entry's envelope
+  }
+  ```
+
+  Strict DER: minimal lengths, a minimal integer, nothing after the sequence. Anything else is refused.
+
+A device certificate's `chainRef` names the `genesis` or `add-device` entry that added its device key.
+A process certificate, issued by a request key, names the same entry: a request key has no entry of its
+own, but is listed beside its device key.
+
+**Resolving.** `ResolveChainRef(chainRef, fingerprint, role)` answers, checking in this order:
+1. `WrongAccount`: the account id isn't this chain's;
+2. `NoSuchEntry`: the chain has no entry at that seq;
+3. `HashMismatch`: that entry's envelope hash differs;
+4. `KeyNotListedThere`: the chain never listed the key, listed it at another seq, or listed it in the
+   other role (a request key named as a device key, or the reverse);
+5. otherwise `Resolved`.
+
+Resolving says where the key was listed, not whether it's still current: that is `KeyStatusAt`'s
+answer, and #75's rule 5 applies it.
 
 ### Refusal codes
 

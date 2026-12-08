@@ -764,6 +764,40 @@ def account_key_chain():
         return {'fingerprint': fingerprint, 'kind': kind, 'role': role, 'addedSeq': added, 'reason': reason,
                 'compromisedSince': since, 'removedSeq': removed}
 
+    def chain_ref_der(account_hex, seq, hash_hex):
+        body = b'\x04\x20' + bytes.fromhex(account_hex) + der_integer(seq) + b'\x04\x20' + bytes.fromhex(hash_hex)
+        assert len(body) < 128
+        return b'\x30' + bytes([len(body)]) + body
+
+    def chain_ref(name, account_hex, seq, hash_hex, key, role, resolution):
+        return {'name': name, 'accountId': account_hex, 'seq': seq, 'envelopeHash': hash_hex,
+                'derHex': chain_ref_der(account_hex, seq, hash_hex).hex(), 'keyFingerprint': key.fingerprint(),
+                'role': role, 'resolution': resolution}
+
+    other_account = device_x.fingerprint()
+    chain_refs = [
+        chain_ref('the genesis device key', account, 0, chain[0]['hash'], device_a, 'Device', 'Resolved'),
+        chain_ref('the genesis request key, listed by the same entry', account, 0, chain[0]['hash'], request_a, 'Request', 'Resolved'),
+        chain_ref('a device added at seq 1', account, 1, chain[1]['hash'], device_b, 'Device', 'Resolved'),
+        chain_ref('a request key named as a device key', account, 1, chain[1]['hash'], request_b, 'Device', 'KeyNotListedThere'),
+        chain_ref('a key named at an entry that did not list it', account, 0, chain[0]['hash'], device_b, 'Device', 'KeyNotListedThere'),
+        chain_ref('a key the chain never listed', account, 0, chain[0]['hash'], device_x, 'Device', 'KeyNotListedThere'),
+        chain_ref('the wrong envelope hash', account, 1, chain[0]['hash'], device_b, 'Device', 'HashMismatch'),
+        chain_ref('a seq past the head', account, len(chain), chain[0]['hash'], device_b, 'Device', 'NoSuchEntry'),
+        chain_ref('another account', other_account, 0, chain[0]['hash'], device_a, 'Device', 'WrongAccount'),
+    ]
+    good_ref = chain_ref_der(account, 1, chain[1]['hash'])
+    malformed_chain_refs = [
+        ('a byte after the sequence', good_ref + b'\x00'),
+        ('a seq with a needless leading zero', b'\x30' + bytes([good_ref[1] + 1]) + good_ref[2:36] + b'\x02\x02\x00\x01' + good_ref[39:]),
+        ('a negative seq', b'\x30' + bytes([good_ref[1]]) + good_ref[2:36] + b'\x02\x01\xff' + good_ref[39:]),
+        ('a seq past 2^53 - 1', chain_ref_der(account, 1 << 53, chain[1]['hash'])),
+        ('a 31-byte account id', b'\x30' + bytes([good_ref[1] - 1]) + b'\x04\x1f' + good_ref[4:35] + good_ref[36:]),
+        ('a long-form length where the short form fits', b'\x30\x81' + bytes([good_ref[1]]) + good_ref[2:]),
+        ('a fourth field', b'\x30' + bytes([good_ref[1] + 3]) + good_ref[2:] + b'\x02\x01\x00'),
+        ('a set instead of a sequence', b'\x31' + good_ref[1:]),
+    ]
+
     write('account-key-chain.json', {
         'description': 'Account key chain vectors (bam.protocol#103; spec/account-key-chain.md). The chain verifies from '
                        'genesis; each entry gives its payload, envelope and hash, and the next entry carries that hash as '
@@ -798,6 +832,15 @@ def account_key_chain():
                           for name, envelopes, code, seq in refused],
         'malformedPayloads': [{'name': name, 'payloadText': text} for name, text in malformed_payloads],
         'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data)} for name, data in malformed_envelopes],
+        'chainRef': {
+            'note': 'The chainRef X.509 extension (spec/account-key-chain.md, "chainRef"): critical, under the OID below, '
+                    'its value the DER of SEQUENCE { accountId OCTET STRING (32), seq INTEGER, envelopeHash OCTET STRING '
+                    '(32) }. Each reference resolves against the chain above to the resolution given, for the key and '
+                    'role named. Each malformed value is refused.',
+            'oid': '2.25.320290451382072283964116274086000803232',
+            'references': chain_refs,
+            'malformed': [{'name': name, 'derHex': data.hex()} for name, data in malformed_chain_refs],
+        },
         'webAuthnEnvelope': {
             'note': 'The layout of a passkey-signed envelope. Only its encoding is pinned here; its rules arrive with '
                     'bam.protocol#103 part C.',
