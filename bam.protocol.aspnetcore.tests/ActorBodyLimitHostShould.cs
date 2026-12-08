@@ -156,7 +156,7 @@ public partial class ActorBodyLimitShould
         EccKeyPair alice = TestKeys.NewEcc();
         FakeKeySetResolver resolver = new FakeKeySetResolver().Add(TestKeys.KeySet("alice", alice));
 
-        When.A<ActorAuthenticationOptions>("hosts a proof-gated route on Kestrel and gets signed bodies over the limit chunked, over it declared, and at the limit chunked",
+        When.A<ActorAuthenticationOptions>("hosts a proof-gated route on Kestrel and gets signed bodies over the limit chunked and declared, at the limit declared, and well under it chunked",
             () => new ActorAuthenticationOptions
             {
                 Enabled = true,
@@ -173,16 +173,20 @@ public partial class ActorBodyLimitShould
                 string token = TestKeys.ClientToken(alice, "alice");
                 HostAnswer chunked = await SignedPostAsync(client, alice, token, over, chunked: true);
                 HostAnswer declared = await SignedPostAsync(client, alice, token, over, chunked: false);
-                HostAnswer fits = await SignedPostAsync(client, alice, token, atLimit, chunked: true);
+                HostAnswer fits = await SignedPostAsync(client, alice, token, atLimit, chunked: false);
+                // Under half the limit: Kestrel, with its own limit lowered to this one, refuses chunked bodies nearer
+                // the limit on its own (bam.protocol#188).
+                HostAnswer chunkedFits = await SignedPostAsync(client, alice, token, atLimit[..4096], chunked: true);
                 RequestProofResult tooLarge = RequestProofResult.Failed("too large", RequestProofFailure.BodyTooLarge);
-                return new ProofRouteOutcome(chunked, declared, fits, RequestProofRefusal.StatusCodeOf(tooLarge), tooLarge.IsRetryable);
+                return new ProofRouteOutcome(chunked, declared, fits, chunkedFits, RequestProofRefusal.StatusCodeOf(tooLarge), tooLarge.IsRetryable);
             }).GetAwaiter().GetResult())
             .TheTest
             .ShouldPass<ProofRouteOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"a signed chunked body over the limit gets 413 with the middleware's body ({outcome.Chunked})", outcome.Chunked.Status == StatusCodes.Status413PayloadTooLarge && outcome.Chunked.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
                 because.ItsTrue($"so does a declared one ({outcome.Declared})", outcome.Declared.Status == StatusCodes.Status413PayloadTooLarge && outcome.Declared.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
-                because.ItsTrue($"a signed chunked body at the limit reaches the handler ({outcome.Fits})", outcome.Fits.Status == StatusCodes.Status200OK && outcome.Fits.Body == "handled " + Limit);
+                because.ItsTrue($"a signed body exactly at the limit reaches the handler ({outcome.Fits})", outcome.Fits.Status == StatusCodes.Status200OK && outcome.Fits.Body == "handled " + Limit);
+                because.ItsTrue($"so does a signed chunked body under it ({outcome.ChunkedFits})", outcome.ChunkedFits.Status == StatusCodes.Status200OK && outcome.ChunkedFits.Body == "handled 4096");
                 because.ItsTrue($"BodyTooLarge maps to 413 ({outcome.MappedStatus})", outcome.MappedStatus == StatusCodes.Status413PayloadTooLarge);
                 because.ItsTrue("and is not retryable: the client must send less, not sign again", !outcome.Retryable);
             })
@@ -307,5 +311,5 @@ public partial class ActorBodyLimitShould
 
     private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead, RequestProofFailure[] OverLimitFailures);
 
-    private sealed record ProofRouteOutcome(HostAnswer Chunked, HostAnswer Declared, HostAnswer Fits, int MappedStatus, bool Retryable);
+    private sealed record ProofRouteOutcome(HostAnswer Chunked, HostAnswer Declared, HostAnswer Fits, HostAnswer ChunkedFits, int MappedStatus, bool Retryable);
 }
