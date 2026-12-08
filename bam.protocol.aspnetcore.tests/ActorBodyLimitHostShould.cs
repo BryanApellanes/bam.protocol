@@ -5,6 +5,7 @@ using Bam.Protocol.Profile;
 using Bam.Protocol.Server;
 using Bam.Test;
 using Bam.UserAccounts;
+using Bam.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
