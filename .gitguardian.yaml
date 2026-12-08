@@ -1,0 +1,21 @@
+# GitGuardian scans everything in this repo except the known-answer vectors that
+# spec/vectors/tools/generate.py writes. Those files hold test keys derived from fixed labels
+# (SHA-256("bam-wire test key: <name>")) and the signatures, envelopes and SPKIs made from them:
+# public by design, and flagged as high-entropy secrets on every change (bam.protocol#155, #166).
+#
+# Only generated files are listed, by name. The CI job "vectors" reruns generate.py and fails if
+# any of them differs from what is committed, so nothing hand-written (a real key pasted in) can
+# hide here. generate.py, the README and csharp-produced.json (written by the C# tests, not by
+# generate.py) stay scanned. A new file generate.py writes is added here in the same change.
+version: 2
+secret:
+  ignored_paths:
+    - spec/vectors/account-key-chain.json
+    - spec/vectors/canonical-request.json
+    - spec/vectors/der-raw.json
+    - spec/vectors/keys.json
+    - spec/vectors/messages.json
+    - spec/vectors/request-proof.json
+    - spec/vectors/request-proof-v2.json
+    - spec/vectors/signatures.json
+    - spec/vectors/tokens.json
