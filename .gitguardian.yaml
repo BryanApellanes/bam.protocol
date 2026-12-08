@@ -7,6 +7,8 @@
 # any of them differs from what is committed, so nothing hand-written (a real key pasted in) can
 # hide here. generate.py, the README and csharp-produced.json (written by the C# tests, not by
 # generate.py) stay scanned. A new file generate.py writes is added here in the same change.
+# This must stay the repo's only GitGuardian config: .gitguardian and .gitguardian.yml would take
+# precedence over it, so the CI check fails if either (or any nested copy) is tracked.
 version: 2
 secret:
   ignored_paths:

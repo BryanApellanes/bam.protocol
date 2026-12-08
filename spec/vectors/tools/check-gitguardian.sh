@@ -14,6 +14,20 @@ yaml=$1
 wrote=$2
 name='[a-z0-9-]+\.json'
 
+# GitGuardian prefers .gitguardian and .gitguardian.yml over .gitguardian.yaml, so another config file would
+# replace this checked one unseen. Only the root .gitguardian.yaml may exist. TRACKED_FILES names a file
+# that stands in for `git ls-files`, for the self-test.
+if [ -n "${TRACKED_FILES:-}" ]; then
+  tracked=$(cat "$TRACKED_FILES")
+else
+  tracked=$(git ls-files)
+fi
+others=$(printf '%s\n' "$tracked" | grep -E '(^|/)\.gitguardian(\.ya?ml)?$' | grep -vxF '.gitguardian.yaml' || true)
+if [ -n "$others" ]; then
+  echo "::error::only the root .gitguardian.yaml may configure GitGuardian; also found:" $others
+  exit 1
+fi
+
 # Every line must be a comment, blank, the fixed keys, or a plain vector entry.
 if grep -nvE "^ *(#.*)?$|^version: 2$|^secret:$|^  ignored_paths:$|^    - spec/vectors/${name}$" "$yaml"; then
   echo "::error::$yaml may only list plain spec/vectors/<name>.json entries"

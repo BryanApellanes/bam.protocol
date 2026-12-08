@@ -39,5 +39,20 @@ refuse 'a file the C# tests write' '    - spec/vectors/csharp-produced.json'
 refuse 'a plain name not written'  '    - spec/vectors/hand-written.json'
 refuse 'another section'           'match_policy:'
 
+refuse_config() {
+  local config=$1
+  { git ls-files; printf '%s\n' "$config"; } > "$work/tracked.txt"
+  if TRACKED_FILES="$work/tracked.txt" bash "$check" "$yaml" "$wrote" > /dev/null 2>&1; then
+    echo "::error::accepted another GitGuardian config: $config"
+    failures=$((failures + 1))
+  else
+    echo "refused another config: $config"
+  fi
+}
+
+refuse_config '.gitguardian'
+refuse_config '.gitguardian.yml'
+refuse_config 'spec/.gitguardian.yaml'
+
 [ "$failures" -eq 0 ] || exit 1
 echo "every crafted widening was refused"
