@@ -88,7 +88,9 @@ public static class ContentSignatureInline
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(envelope);
-        if (Read(text).Kind != ContentSignatureInlineKind.None)
+        // The text's own last line (the whole text when it has no line feed) must not start with the prefix.
+        int lastLine = Array.LastIndexOf(text, (byte)'\n') + 1;
+        if (text.AsSpan(lastLine).StartsWith(Encoding.ASCII.GetBytes(Prefix)))
         {
             throw new ArgumentException($"The text's last line starts with {Prefix}; sign it with the detached form.", nameof(text));
         }

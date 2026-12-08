@@ -205,13 +205,14 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
                 byte[] inline = ContentSignatureInline.Append(post, envelope);
                 ContentSignatureResult? carried = Verifier().VerifyInlineAsync(inline).GetAwaiter().GetResult();
                 string? appendRefusal = Refusal(() => ContentSignatureInline.Append(Encoding.UTF8.GetBytes("Hello\nbam-signature: is how I sign"), envelope));
+                string? oneLineRefusal = Refusal(() => ContentSignatureInline.Append(Encoding.UTF8.GetBytes("bam-signature: is how I sign"), envelope));
                 string? payloadRefusal = Refusal(() => ContentSignaturePayloadCodec.Encode(payload with { Type = "Text/Plain" }));
                 using ECDsa otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
                 string? keyRefusal = Refusal(() => ContentSigner.Sign(otherKey, payload, Bytes(signer, "processCertificateBase64"), Bytes(signer, "deviceCertificateBase64")));
                 ContentSignatureResult refusedByRules = new ContentSignatureVerifier(new DetachedSignatureVerifier(), new RefusingRules()).VerifyAsync(post, envelope).GetAwaiter().GetResult();
                 CapturingRules capturing = new CapturingRules();
                 new ContentSignatureVerifier(new DetachedSignatureVerifier(), capturing).VerifyAsync(post, envelope).GetAwaiter().GetResult();
-                return new SignOutcome(detached.ToString(), carried?.ToString(), appendRefusal, payloadRefusal, keyRefusal, refusedByRules.Refusal, refusedByRules.CertificateCode,
+                return new SignOutcome(detached.ToString(), carried?.ToString(), appendRefusal, oneLineRefusal, payloadRefusal, keyRefusal, refusedByRules.Refusal, refusedByRules.CertificateCode,
                     AccountKeyDerSignatureIsCanonical(envelope), capturing.ChainRefAccount == payload.AccountId && capturing.SameProcessCertificate);
             })
             .TheTest
@@ -221,6 +222,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
                 because.ItsTrue($"so does the same envelope carried inline ({outcome.Inline})", outcome.Inline?.StartsWith("Verified ", StringComparison.Ordinal) == true);
                 because.ItsTrue("the signature is written with a low S", outcome.LowS);
                 because.ItsTrue($"a text whose last line starts with the prefix is not carried inline ({outcome.AppendRefusal})", outcome.AppendRefusal?.Contains("detached", StringComparison.Ordinal) == true);
+                because.ItsTrue($"nor is a one-line text that starts with it ({outcome.OneLineRefusal})", outcome.OneLineRefusal?.Contains("detached", StringComparison.Ordinal) == true);
                 because.ItsTrue($"a payload outside its rules is not written ({outcome.PayloadRefusal})", outcome.PayloadRefusal is not null);
                 because.ItsTrue($"a key the process certificate doesn't name is refused at signing ({outcome.KeyRefusal})", outcome.KeyRefusal?.Contains("not the key", StringComparison.Ordinal) == true);
                 because.ItsTrue("the rules get the process certificate the signature verified under, and its chainRef names the payload's account", outcome.RulesSawTheSigner);
@@ -350,7 +352,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
 
     private sealed record VectorOutcome(int Count, string[] Problems);
 
-    private sealed record SignOutcome(string Detached, string? Inline, string? AppendRefusal, string? PayloadRefusal, string? KeyRefusal, ContentSignatureRefusal RulesRefusal, string? RulesCode, bool LowS, bool RulesSawTheSigner);
+    private sealed record SignOutcome(string Detached, string? Inline, string? AppendRefusal, string? OneLineRefusal, string? PayloadRefusal, string? KeyRefusal, ContentSignatureRefusal RulesRefusal, string? RulesCode, bool LowS, bool RulesSawTheSigner);
 
     private sealed record LimitOutcome(ContentSignatureRefusal TooLarge, ContentSignatureRefusal LongPart, int? AtLimitReceipts);
 
