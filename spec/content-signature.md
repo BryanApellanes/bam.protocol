@@ -129,7 +129,10 @@ Given the content's bytes, the envelope, and the signer's account key chain:
    means to trust. Their codes are the certificate verifier's and the chain verifier's.
    - **Which certificate is which** comes from its place in the envelope, never from the certificate:
      part 3 is checked only as a process certificate and part 4 only as a device certificate, under the
-     `chainRef` rule in [account-key-chain.md](account-key-chain.md#chainref).
+     `chainRef` rule in [account-key-chain.md](account-key-chain.md#chainref). A device certificate
+     placed in part 3 is held to the process-certificate profile (issued by the request key, not a
+     certificate authority, valid for at most 24 hours) and is refused; so is each certificate in the
+     vectors' `processCertificatesRefused`.
    - `KeyStatusAt` is asked about the key that resolved: the device certificate's subject key, and for
      the process certificate the request key read from the chain entry its `chainRef` names.
    - A platform build of the device certificate uses no store but that certificate: nothing in
