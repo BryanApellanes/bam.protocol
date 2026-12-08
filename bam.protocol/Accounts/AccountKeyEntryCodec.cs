@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Bam.Encryption;
 using Bam.Encryption.DeviceKeys;
@@ -523,6 +524,11 @@ public static class AccountKeyEntryCodec
             return $"name must be 1 to {MaximumNameLength} code points, with no Unicode White_Space at either end.";
         }
 
+        if (HasLineOrParagraphSeparator(device.Name))
+        {
+            return "name may not contain a line or paragraph separator (U+2028, U+2029): a screen could show one name as two lines.";
+        }
+
         return device.Protection is DeviceKeyProtection.Software or DeviceKeyProtection.Hardware or DeviceKeyProtection.StrongBox
             ? null
             : "protection is not software, hardware or strongbox.";
@@ -534,6 +540,22 @@ public static class AccountKeyEntryCodec
     /// U+205F, U+3000; exactly what <see cref="Rune.IsWhiteSpace"/> reports). On encode, this is where a lone surrogate
     /// is refused; on decode, strict UTF-8 refuses it first.
     /// </summary>
+    // U+2028 and U+2029, the only characters in the categories Zl and Zp. TaggedPayload refuses them in every field
+    // (bam.encryption#41); checking here first gives the name its own reason (bam.protocol#177).
+    private static bool HasLineOrParagraphSeparator(string name)
+    {
+        foreach (char character in name)
+        {
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(character);
+            if (category == UnicodeCategory.LineSeparator || category == UnicodeCategory.ParagraphSeparator)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsName(string name)
     {
         List<Rune> runes = new List<Rune>();

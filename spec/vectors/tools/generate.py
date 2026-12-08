@@ -741,6 +741,8 @@ def account_key_chain():
         ('a retired removal with a since time', chain[7]['payload'].decode().replace('\nsince:\n', '\nsince:1764460800\n')),
         ('the wrong tag', genesis_payload.replace(ACCOUNT_TAG, 'BAM-PROFILE-1', 1)),
         ('a name ending in a no-break space', genesis_payload.replace('\nname:Laptop\n', '\nname:Laptop' + chr(0xa0) + '\n')),
+        ('a name with a line separator inside it', genesis_payload.replace('\nname:Laptop\n', '\nname:Lap' + chr(0x2028) + 'top\n')),
+        ('a name with a paragraph separator inside it', genesis_payload.replace('\nname:Laptop\n', '\nname:Lap' + chr(0x2029) + 'top\n')),
         ('a name of 65 code points', genesis_payload.replace('\nname:Laptop\n', '\nname:' + '\U0001F511' * 65 + '\n')),
     ]
 

@@ -152,7 +152,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 17);
+                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 19);
                 because.ItsTrue($"none of them decodes ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()

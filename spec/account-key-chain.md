@@ -20,9 +20,13 @@ signature normalized to low S, and the rest of the assertion pinned so that no p
 
 An entry is a [`TaggedPayload`](../../bam.encryption/bam.encryption/DeviceKeys/TaggedPayload.cs)
 with the tag `BAM-ACCOUNT-KEY-1`. That means UTF-8 text: the tag, then one field per line, joined by
-a line feed (`0x0A`), with no line feed at the end and no control character inside a field (general
-category Cc: U+0000 to U+001F and U+007F to U+009F). Only U+000A separates lines: U+2028, U+2029 and
-U+0085 are not line breaks here, so a reader splits on U+000A alone, never with a library's
+a line feed (`0x0A`), with no line feed at the end. A field holds no control character (general
+category Cc: U+0000 to U+001F and U+007F to U+009F) and no line or paragraph separator (general
+categories Zl and Zp: U+2028 and U+2029). They can't break the framing, but a screen that shows the
+fields before someone approves a signature could render one as a line break and make one field look
+like two. An entry holding one is invalid, and a verifier refuses it. Only U+000A separates lines:
+U+0085 is a control character and refused, and U+2028 and U+2029 are refused rather than treated as
+line breaks, so a reader splits on U+000A alone, never with a library's
 "split lines". Each field is `key:value`. The fields come in this order, and no others:
 
 ```
@@ -75,7 +79,7 @@ that doesn't come back byte for byte is refused.
 |---|---|
 | `device` | The device key: base64url of its canonical SubjectPublicKeyInfo. It signs entries and profiles. |
 | `request` | The request key, in the same form and different from `device`. It signs request proofs and issues process certificates, and never signs an entry (D7). |
-| `name` | A name for people: 1 to 64 Unicode scalar values (code points, not UTF-16 units or bytes), whose first and last are not Unicode White_Space: U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. |
+| `name` | A name for people: 1 to 64 Unicode scalar values (code points, not UTF-16 units or bytes), whose first and last are not Unicode White_Space: U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. It holds no U+2028 or U+2029 anywhere, as for every field (see Entries), so it can't be shown as two lines. |
 | `protection` | `software`, `hardware` or `strongbox`, as the device's store reported it. |
 | `fingerprint` | A device key's fingerprint. |
 | `reason` | `retired`, or `compromised` (D11). |
