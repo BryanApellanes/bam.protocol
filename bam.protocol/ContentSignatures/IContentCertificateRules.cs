@@ -22,8 +22,9 @@ namespace Bam.Protocol.ContentSignatures;
 /// certificate in the process certificate's place is held to the process-certificate profile and refused.
 /// </para>
 /// <para>
-/// A receipt counts toward <see cref="ContentCertificateVerdict.TimeFromReceipt"/> only when it is for this payload
-/// (its hash); a receipt for other content never sets the reference time.
+/// A receipt counts toward <see cref="ContentCertificateVerdict.TimeFromReceipt"/> only when it is bound to the
+/// SHA-256 of <see cref="ContentSignatureEnvelope.Payload"/>'s bytes (part 1), not the content's hash; a receipt for
+/// another payload never sets the reference time.
 /// </para>
 /// </remarks>
 public interface IContentCertificateRules
@@ -43,8 +44,9 @@ public interface IContentCertificateRules
 /// <param name="Envelope">The decoded envelope, receipts included.</param>
 /// <param name="Payload">The decoded payload; its <see cref="ContentSignaturePayload.Signed"/> is only the signer's
 /// claim.</param>
-/// <param name="ProcessCertificate">Part 3, exactly one DER certificate, whose key the signature verified under.</param>
-/// <param name="DeviceCertificate">Part 4, exactly one DER certificate.</param>
+/// <param name="ProcessCertificate">Part 3, whose key the signature verified under: DER at its outer level and
+/// exactly the part's bytes (<see cref="ContentSignatureCertificates"/>); DER inside it is the rules' to check.</param>
+/// <param name="DeviceCertificate">Part 4, held to the same.</param>
 /// <param name="ProcessChainRef">The process certificate's <c>chainRef</c>; its account is the payload's.</param>
 public sealed record ContentCertificateCheck(ContentSignatureEnvelope Envelope, ContentSignaturePayload Payload, X509Certificate2 ProcessCertificate, X509Certificate2 DeviceCertificate, AccountChainRef ProcessChainRef);
 

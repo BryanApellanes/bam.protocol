@@ -1053,6 +1053,26 @@ def content_signature(context):
     def process_certificate_keyed(label, spki):
         return certificate(label, request_name, process_name, issued, issued + 12 * 3600, SpkiOnly(spki), [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], request)
 
+    def long_form(element):
+        # The same element with its length written one byte longer than DER allows (a leading zero length byte).
+        assert element[1] & 0x80, 'expects a long-form length already'
+        count = element[1] & 0x7F
+        return bytes([element[0], 0x80 | (count + 1), 0]) + element[2:]
+
+    def outer_content(certificate_der):
+        count = certificate_der[1] & 0x7F
+        return certificate_der[2 + count:]
+
+    def tbs_long_form(certificate_der):
+        content = outer_content(certificate_der)
+        tbs_count = content[1] & 0x7F
+        tbs_length = int.from_bytes(content[2:2 + tbs_count], 'big')
+        tbs = content[:2 + tbs_count + tbs_length]
+        return der_tlv(0x30, long_form(tbs) + content[len(tbs):])
+
+    def indefinite(certificate_der):
+        return b'\x30\x80' + outer_content(certificate_der) + b'\x00\x00'
+
     other_account = hashlib.sha256(b'content other account').hexdigest()
     other_chain_ref = der_extension(three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC), True,
                                     context['chain_ref_der'](other_account, entry['seq'], entry['hash']))
@@ -1068,6 +1088,11 @@ def content_signature(context):
          with_parts(process_certificate_with('content process other account', [END_ENTITY, DIGITAL_SIGNATURE, other_chain_ref])), 'AccountMismatch'),
         ('a process certificate with no chainRef', text,
          with_parts(process_certificate_with('content process no chainRef', [END_ENTITY, DIGITAL_SIGNATURE])), 'AccountMismatch'),
+        ('the process certificate with a non-minimal outer length', text, with_parts(long_form(process_certificate)), 'BadSignature'),
+        ('the process certificate with a non-minimal tbsCertificate length', text, with_parts(tbs_long_form(process_certificate)), 'BadSignature'),
+        ('the process certificate with an indefinite outer length', text, with_parts(indefinite(process_certificate)), 'BadSignature'),
+        ('the device certificate with a non-minimal outer length', text, with_parts(process_certificate, long_form(device_certificate)), 'CertificateRefused'),
+        ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused'),
         ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused'),
         ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused'),
     ]

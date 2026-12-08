@@ -75,11 +75,21 @@ Kind 1 has four parts, then any number of receipts:
 4. the device certificate: exactly one DER X.509 certificate, byte for byte;
 5. zero or more `BAM-RECEIPT-1` receipts (bam.protocol#103), each the bytes of one receipt envelope.
 
-Parts 3 and 4 are never PEM, BER, a bundle, or a certificate followed by other bytes: a verifier
-loads each and requires the certificate it loaded to re-encode to exactly the part's bytes, so every
-verifier, and every step of one, reads the same certificate. A part comes from anyone, so it goes to a
-loader that refuses deep nesting, never to a recursive ASN.1 parser (a part nested to its 65 536-byte
-limit exhausts the stack of one).
+Parts 3 and 4 are never PEM, BER, a bundle, or a certificate followed by other bytes. Which
+strictness is whose:
+- **The verifier's:** the certificate's outer structure is DER: the `Certificate` `SEQUENCE`, the
+  `tbsCertificate` header, `signatureAlgorithm` and `signatureValue`, each with a minimal definite
+  length, and nothing after the certificate. The verifier reads those elements one level deep, without
+  recursing, then loads the certificate and requires what it loaded to be exactly the part's bytes. So
+  every verifier, and every step of one, reads the same certificate.
+- **The certificate rules':** DER inside `tbsCertificate` (names, validity, the key, the extensions),
+  checked as the certificate verifier checks any certificate.
+
+A part comes from anyone, so it never goes to a recursive ASN.1 parser: a part nested to its
+65 536-byte limit exhausts the stack of one.
+
+A content signature is identified by its payload, never by its envelope's bytes: ECDSA signatures,
+the certificates' included, are malleable, so two envelopes can carry the same signed payload.
 
 The signature covers the payload alone. Receipts are added after signing, by a domain that received
 the content, so attaching one doesn't change what the signer signed.
@@ -114,8 +124,8 @@ the content, so attaching one doesn't change what the signer signed.
 ## Time
 
 `signed` is chosen by whoever holds the key. So the **reference time** a verifier uses is the receipt
-time of a trusted domain's `BAM-RECEIPT-1` for this content, when the envelope carries one that
-verifies; otherwise it is `signed`, and the result says the time is only asserted by the signer
+time of a trusted domain's `BAM-RECEIPT-1` for this payload, when the envelope carries one that
+verifies and is bound to the SHA-256 of the payload's bytes (part 1); otherwise it is `signed`, and the result says the time is only asserted by the signer
 (socialkeyinfrastructure.io#75, "Signing time").
 
 ## Verifying
@@ -141,8 +151,10 @@ Given the content's bytes, the envelope, and the signer's account key chain:
    - **The chain is the payload's account's.** The chain checked is the one for the account the payload
      names, which the process certificate's `chainRef` already named. A device certificate whose
      `chainRef` names another account is `WrongAccount`.
-   - **A receipt is for this payload.** A receipt counts toward the reference time only when it is for
-     this payload's hash. A receipt for other content never sets the time.
+   - **A receipt is for this payload.** A receipt counts toward the reference time only when it is
+     bound to the SHA-256 of this envelope's payload bytes (part 1), not the content's hash: the payload
+     fixes the account, the type and the length as well as the content. A receipt for another payload
+     never sets the time.
    - **Which certificate is which** comes from its place in the envelope, never from the certificate:
      part 3 is checked only as a process certificate and part 4 only as a device certificate, under the
      `chainRef` rule in [account-key-chain.md](account-key-chain.md#chainref). A device certificate
