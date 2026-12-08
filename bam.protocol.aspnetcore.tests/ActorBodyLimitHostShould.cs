@@ -84,7 +84,7 @@ public partial class ActorBodyLimitShould
     {
         EccKeyPair pair = TestKeys.NewEcc();
 
-        When.A<RequestProofEvaluator>("evaluates signed requests with no middleware in front: at the limit, over it unsized, over it declared, and over it already buffered",
+        When.A<RequestProofEvaluator>("evaluates signed requests with no middleware in front: at the limit, over it unsized, over it declared, over it already buffered, and over it buffered upstream with no limit",
             () => Evaluators.Create(new FixedClock(ProofTime), Bounded),
             evaluator =>
             {
@@ -113,7 +113,16 @@ public partial class ActorBodyLimitShould
                 buffered.Request.ContentLength = null;
                 RequestProofResult bufferedResult = evaluator.EvaluateAsync(buffered.Request, pair.PublicPem).GetAwaiter().GetResult();
 
-                return new EvaluatorOutcome(fitsResult.Success, rereads, unsizedResult.Success, unsizedResult.Reason, unsizedSource.BytesRead, declaredResult.Success, declaredSource.BytesRead, bufferedResult.Success);
+                // Buffered upstream with a plain EnableBuffering() and nothing read yet: its Length is 0, so only the
+                // bounded read can stop it.
+                DefaultHttpContext upstream = Signed(pair, over);
+                CountingStream upstreamSource = new CountingStream(over);
+                upstream.Request.Body = upstreamSource;
+                upstream.Request.ContentLength = null;
+                upstream.Request.EnableBuffering();
+                RequestProofResult upstreamResult = evaluator.EvaluateAsync(upstream.Request, pair.PublicPem).GetAwaiter().GetResult();
+
+                return new EvaluatorOutcome(fitsResult.Success, rereads, unsizedResult.Success, unsizedResult.Reason, unsizedSource.BytesRead, declaredResult.Success, declaredSource.BytesRead, bufferedResult.Success, upstreamResult.Success, upstreamResult.Reason, upstreamSource.BytesRead);
             })
             .TheTest
             .ShouldPass<EvaluatorOutcome>((because, outcome) =>
@@ -125,6 +134,8 @@ public partial class ActorBodyLimitShould
                 because.ItsTrue("a declared length over the limit fails the proof", !outcome.DeclaredVerifies);
                 because.ItsTrue($"without reading the body ({outcome.DeclaredBytesRead})", outcome.DeclaredBytesRead == 0);
                 because.ItsTrue("an already-buffered body over the limit fails the proof", !outcome.BufferedVerifies);
+                because.ItsTrue($"a body buffered upstream with no limit, nothing read yet, fails the proof ({outcome.UpstreamReason})", !outcome.UpstreamVerifies && (outcome.UpstreamReason ?? string.Empty).Contains("larger than", StringComparison.Ordinal));
+                because.ItsTrue($"after at most one byte past the limit ({outcome.UpstreamBytesRead} of {Limit})", outcome.UpstreamBytesRead <= Limit + 1);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -191,5 +202,5 @@ public partial class ActorBodyLimitShould
 
     private sealed record HostOutcome(HostAnswer Declared, HostAnswer Chunked, HostAnswer Small);
 
-    private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies);
+    private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead);
 }

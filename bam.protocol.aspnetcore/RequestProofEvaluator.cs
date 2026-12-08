@@ -439,6 +439,8 @@ public sealed class RequestProofEvaluator
     /// host that calls the evaluator without <see cref="ActorAuthenticationMiddleware"/> in front is bounded too
     /// (bam.protocol#126). A declared length over the limit is refused without reading; an unbuffered body is wrapped
     /// in a <see cref="BoundedRequestBodyStream"/> and buffered with the same limit, so another reader can still re-read it.
+    /// The digest itself always reads through a bounded wrapper as well: a body someone else buffered (with no limit)
+    /// reports only what it has buffered so far as its length, so its length can't be trusted.
     /// </summary>
     /// <returns>The digest, or null when the body is over the limit.</returns>
     private async Task<string?> DigestBodyAsync(HttpRequest request)
@@ -454,16 +456,14 @@ public sealed class RequestProofEvaluator
             request.Body = new BoundedRequestBodyStream(request.Body, limit);
             request.EnableBuffering(bufferThreshold: 30 * 1024, bufferLimit: limit);
         }
-        else if (request.Body.Length > limit)
-        {
-            return null;
-        }
 
         request.Body.Position = 0;
         string digest;
         try
         {
-            digest = await CanonicalRequest.BodyDigestAsync(request.Body).ConfigureAwait(false);
+            // Not disposed: it doesn't own the body, and disposing it leaves the body alone anyway.
+            BoundedRequestBodyStream bounded = new BoundedRequestBodyStream(request.Body, limit);
+            digest = await CanonicalRequest.BodyDigestAsync(bounded).ConfigureAwait(false);
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
