@@ -195,8 +195,9 @@ check does not run for them (bam.protocol#70); their own attributes are the only
 access comes from `IActorAccessPolicy`; the request proof is demanded by the same threshold rule as
 `RequireActorAccess`. Methods marked `[AnonymousAccess]` are refused with `403`: `/invoke` is not an
 anonymous surface. `MapBamInvocation` refuses to map when `ActorAuth:Enabled` is false, because without the
-middleware no request to it can succeed, and the handler answers `401` before reading any of the body when no
-verified actor is present.
+middleware no request to it can succeed. It also refuses when `ActorAuth:MaxRequestBodyBytes` is below
+`BamInvocationOptions.MaxBodyBytes`, because the middleware would answer `413` to bodies the endpoint accepts
+(bam.protocol#184). The handler answers `401` before reading any of the body when no verified actor is present.
 
 | Status | Meaning |
 | --- | --- |
