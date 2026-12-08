@@ -86,7 +86,8 @@ strictness is whose:
   recursing, then loads the certificate and requires what it loaded to be exactly the part's bytes. So
   every verifier, and every step of one, reads the same certificate.
 - **The certificate rules':** DER inside `tbsCertificate` (names, validity, the key, the extensions),
-  checked as the certificate verifier checks any certificate.
+  and the issuer's signature in `signatureValue`, a DER ECDSA-Sig-Value, checked as the certificate
+  verifier checks any certificate.
 
 A part comes from anyone, so it never goes to a recursive ASN.1 parser: a part nested to its
 65 536-byte limit exhausts the stack of one.

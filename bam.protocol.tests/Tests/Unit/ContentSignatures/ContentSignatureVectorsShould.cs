@@ -89,9 +89,10 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
                 {
                     count++;
                     ContentSignatureResult result = Verifier().VerifyAsync(Bytes(vector, "contentBase64"), Bytes(vector, "envelopeBase64")).GetAwaiter().GetResult();
-                    if (result.Refusal.ToString() != vector.GetProperty("refusal").GetString())
+                    string? certificateCode = vector.TryGetProperty("certificateCode", out JsonElement code) ? code.GetString() : null;
+                    if (result.Refusal.ToString() != vector.GetProperty("refusal").GetString() || (certificateCode != null && result.CertificateCode != certificateCode))
                     {
-                        problems.Add($"{vector.GetProperty("name").GetString()}: {result}");
+                        problems.Add($"{vector.GetProperty("name").GetString()}: {result} ({result.CertificateCode})");
                     }
                 }
 
@@ -126,7 +127,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<VectorOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 63);
+                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 65);
                 because.ItsTrue($"each is refused with its code, and eight receipts decode ({string.Join("; ", outcome.Problems)})", outcome.Problems.Length == 0);
             })
             .SoBeHappy()

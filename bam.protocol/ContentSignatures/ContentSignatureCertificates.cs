@@ -14,9 +14,9 @@ namespace Bam.Protocol.ContentSignatures;
 /// Strictness inside <c>tbsCertificate</c> is the certificate rules' (socialkeyinfrastructure.io#77).
 /// </summary>
 /// <remarks>
-/// The bytes come from anyone. The DER check reads only the outer elements, without recursing, and the platform's
-/// loader refuses deep nesting with an exception. Neither is a recursive ASN.1 parser that a part nested to its
-/// 65 536-byte limit would run out of stack in (bam.protocol#190 review).
+/// The bytes come from anyone. The DER check reads only the outer elements, without recursing, so a part nested to its
+/// 65 536-byte limit is refused before anything else parses it. The nested-to-the-limit refused vectors in
+/// <c>spec/vectors/content-signature.json</c> guard that (bam.protocol#190 review).
 /// </remarks>
 public static class ContentSignatureCertificates
 {

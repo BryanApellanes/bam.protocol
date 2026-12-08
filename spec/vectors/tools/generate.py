@@ -934,13 +934,14 @@ CERTIFICATE_AUTHORITY = der_extension(BASIC_CONSTRAINTS_OID, True, b'\x30\x03\x0
 DIGITAL_SIGNATURE = der_extension(KEY_USAGE_OID, True, b'\x03\x02\x07\x80')
 
 
-def certificate(label, issuer, subject, not_before, not_after, subject_key, extensions, signer):
-    """A DER X.509 v3 certificate, ECDSA with SHA-256, signed with a low S as every signature here is."""
+def certificate(label, issuer, subject, not_before, not_after, subject_key, extensions, signer, tbs_algorithm=ECDSA_WITH_SHA256):
+    """A DER X.509 v3 certificate, ECDSA with SHA-256, signed with a low S as every signature here is. tbs_algorithm
+    replaces tbsCertificate.signature only (the outer signatureAlgorithm stays the pin), for refused vectors."""
     serial = int.from_bytes(hashlib.sha256(('bam-wire test serial: ' + label).encode()).digest()[:16], 'big') >> 1
     tbs = der_tlv(0x30,
                   der_tlv(0xA0, der_integer(2))
                   + der_integer(serial)
-                  + ECDSA_WITH_SHA256
+                  + tbs_algorithm
                   + der_name(issuer)
                   + der_tlv(0x30, der_time(not_before) + der_time(not_after))
                   + der_name(subject)
@@ -973,8 +974,9 @@ def content_signature(context):
     process_name = 'SKIP process ' + process.fingerprint()[:16]
     device_certificate = certificate('content device', device_name, device_name, device_from, device_to, device, [chain_ref], device)
 
-    def process_certificate_with(label, extensions, signer=request, not_after=issued + 12 * 3600, issuer=request_name):
-        return certificate(label, issuer, process_name, issued, not_after, process, extensions, signer)
+    def process_certificate_with(label, extensions, signer=request, not_after=issued + 12 * 3600, issuer=request_name,
+                                 tbs_algorithm=ECDSA_WITH_SHA256):
+        return certificate(label, issuer, process_name, issued, not_after, process, extensions, signer, tbs_algorithm)
 
     process_certificate = process_certificate_with('content process', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref])
 
@@ -1107,6 +1109,11 @@ def content_signature(context):
         ('the process certificate with NULL signature algorithm parameters', text, with_parts(with_outer_algorithm(process_certificate, null_parameters)), 'BadSignature'),
         ('the process certificate with BER inside the signature algorithm parameters', text, with_parts(with_outer_algorithm(process_certificate, ber_parameters)), 'BadSignature'),
         ('the process certificate with an outer algorithm that is not its tbsCertificate algorithm', text, with_parts(with_outer_algorithm(process_certificate, sha384_algorithm)), 'BadSignature'),
+        ('the process certificate signed over a tbsCertificate whose algorithm has NULL parameters', text,
+         with_parts(process_certificate_with('content process', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], tbs_algorithm=null_parameters)), 'BadSignature'),
+        ('the device certificate signed over a tbsCertificate whose algorithm has NULL parameters', text,
+         with_parts(process_certificate, certificate('content device', device_name, device_name, device_from, device_to, device, [chain_ref], device,
+                                                     null_parameters)), 'CertificateRefused'),
         ('the device certificate with NULL signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, null_parameters)), 'CertificateRefused'),
         ('the device certificate with BER inside the signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, ber_parameters)), 'CertificateRefused'),
         ('the device certificate with a non-minimal outer length', text, with_parts(process_certificate, long_form(device_certificate)), 'CertificateRefused'),
@@ -1253,7 +1260,10 @@ def content_signature(context):
         'eightReceipts': {'note': 'Eight receipt parts, the most an envelope carries; they are not real receipts, so only the '
                                   'envelope decodes. The signature and content are those of the first valid vector.',
                           'envelopeBase64': b64(eight_receipts), 'receiptCount': 8},
-        'refused': [{'name': name, 'contentBase64': b64(content), 'envelopeBase64': b64(envelope), 'refusal': code}
+        # The verifier itself refuses a part-4 certificate that is not one DER certificate, so every CertificateRefused here
+        # carries the verifier's own code, not one from the certificate rules.
+        'refused': [dict({'name': name, 'contentBase64': b64(content), 'envelopeBase64': b64(envelope), 'refusal': code},
+                         **({'certificateCode': 'MalformedCertificate'} if code == 'CertificateRefused' else {}))
                     for name, content, envelope, code in refused],
         'malformedPayloads': [{'name': name, 'payloadBase64': b64(data)} for name, data in malformed_payloads],
         'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data), 'refusal': 'MalformedEnvelope'} for name, data in malformed_envelopes],
