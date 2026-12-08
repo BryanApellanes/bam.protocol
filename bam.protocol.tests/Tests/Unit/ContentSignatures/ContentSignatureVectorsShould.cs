@@ -126,7 +126,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<VectorOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 40);
+                because.ItsTrue($"there are refusal vectors ({outcome.Count})", outcome.Count >= 53);
                 because.ItsTrue($"each is refused with its code, and eight receipts decode ({string.Join("; ", outcome.Problems)})", outcome.Problems.Length == 0);
             })
             .SoBeHappy()
@@ -206,9 +206,13 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
                 ContentSignatureResult? carried = Verifier().VerifyInlineAsync(inline).GetAwaiter().GetResult();
                 string? appendRefusal = Refusal(() => ContentSignatureInline.Append(Encoding.UTF8.GetBytes("Hello\nbam-signature: is how I sign"), envelope));
                 string? payloadRefusal = Refusal(() => ContentSignaturePayloadCodec.Encode(payload with { Type = "Text/Plain" }));
+                using ECDsa otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                string? keyRefusal = Refusal(() => ContentSigner.Sign(otherKey, payload, Bytes(signer, "processCertificateBase64"), Bytes(signer, "deviceCertificateBase64")));
                 ContentSignatureResult refusedByRules = new ContentSignatureVerifier(new DetachedSignatureVerifier(), new RefusingRules()).VerifyAsync(post, envelope).GetAwaiter().GetResult();
-                return new SignOutcome(detached.ToString(), carried?.ToString(), appendRefusal, payloadRefusal, refusedByRules.Refusal, refusedByRules.CertificateCode,
-                    AccountKeyDerSignatureIsCanonical(envelope));
+                CapturingRules capturing = new CapturingRules();
+                new ContentSignatureVerifier(new DetachedSignatureVerifier(), capturing).VerifyAsync(post, envelope).GetAwaiter().GetResult();
+                return new SignOutcome(detached.ToString(), carried?.ToString(), appendRefusal, payloadRefusal, keyRefusal, refusedByRules.Refusal, refusedByRules.CertificateCode,
+                    AccountKeyDerSignatureIsCanonical(envelope), capturing.ChainRefAccount == payload.AccountId && capturing.SameProcessCertificate);
             })
             .TheTest
             .ShouldPass<SignOutcome>((because, outcome) =>
@@ -218,6 +222,8 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
                 because.ItsTrue("the signature is written with a low S", outcome.LowS);
                 because.ItsTrue($"a text whose last line starts with the prefix is not carried inline ({outcome.AppendRefusal})", outcome.AppendRefusal?.Contains("detached", StringComparison.Ordinal) == true);
                 because.ItsTrue($"a payload outside its rules is not written ({outcome.PayloadRefusal})", outcome.PayloadRefusal is not null);
+                because.ItsTrue($"a key the process certificate doesn't name is refused at signing ({outcome.KeyRefusal})", outcome.KeyRefusal?.Contains("not the key", StringComparison.Ordinal) == true);
+                because.ItsTrue("the rules get the process certificate the signature verified under, and its chainRef names the payload's account", outcome.RulesSawTheSigner);
                 because.ItsTrue($"a refusal from the certificate rules carries their code ({outcome.RulesRefusal} {outcome.RulesCode})", outcome.RulesRefusal == ContentSignatureRefusal.CertificateRefused && outcome.RulesCode == RefusingRules.Code);
             })
             .SoBeHappy()
@@ -261,7 +267,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
         // The account-key-chain "chainRef" rule: the device certificate is its own root, nothing else is trusted, no
         // store or network is used, and the only status allowed is the unhandled critical chainRef (Windows:
         // HasNotSupportedCriticalExtension, with or without InvalidExtension; OpenSSL: the same flag .NET maps
-        // X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION to). CI runs this on Linux as well as Windows.
+        // X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION to). CI runs this on Linux; it is run on Windows locally.
         When.A<ContentSignatureVectorsShould>("builds the vector device certificate at the signing time, its own root and nothing else trusted",
             () => this,
             _ =>
@@ -316,21 +322,35 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
     /// <summary>Stands in for socialkeyinfrastructure.io#77's rules: accepts, at the signer's time.</summary>
     private sealed class AcceptingRules : IContentCertificateRules
     {
-        public Task<ContentCertificateVerdict> CheckAsync(ContentSignatureEnvelope envelope, ContentSignaturePayload payload, CancellationToken cancellationToken)
-            => Task.FromResult(ContentCertificateVerdict.Accept(payload.SignedAt, false));
+        public Task<ContentCertificateVerdict> CheckAsync(ContentCertificateCheck check, CancellationToken cancellationToken)
+            => Task.FromResult(ContentCertificateVerdict.Accept(check.Payload.SignedAt, false));
     }
 
     private sealed class RefusingRules : IContentCertificateRules
     {
         public const string Code = "KeyNotCurrent";
 
-        public Task<ContentCertificateVerdict> CheckAsync(ContentSignatureEnvelope envelope, ContentSignaturePayload payload, CancellationToken cancellationToken)
+        public Task<ContentCertificateVerdict> CheckAsync(ContentCertificateCheck check, CancellationToken cancellationToken)
             => Task.FromResult(ContentCertificateVerdict.Refuse(Code, "The device key was removed."));
+    }
+
+    private sealed class CapturingRules : IContentCertificateRules
+    {
+        public string? ChainRefAccount { get; private set; }
+
+        public bool SameProcessCertificate { get; private set; }
+
+        public Task<ContentCertificateVerdict> CheckAsync(ContentCertificateCheck check, CancellationToken cancellationToken)
+        {
+            ChainRefAccount = check.ProcessChainRef.AccountId;
+            SameProcessCertificate = check.ProcessCertificate.RawData.AsSpan().SequenceEqual(check.Envelope.ProcessCertificate);
+            return Task.FromResult(ContentCertificateVerdict.Accept(check.Payload.SignedAt, false));
+        }
     }
 
     private sealed record VectorOutcome(int Count, string[] Problems);
 
-    private sealed record SignOutcome(string Detached, string? Inline, string? AppendRefusal, string? PayloadRefusal, ContentSignatureRefusal RulesRefusal, string? RulesCode, bool LowS);
+    private sealed record SignOutcome(string Detached, string? Inline, string? AppendRefusal, string? PayloadRefusal, string? KeyRefusal, ContentSignatureRefusal RulesRefusal, string? RulesCode, bool LowS, bool RulesSawTheSigner);
 
     private sealed record LimitOutcome(ContentSignatureRefusal TooLarge, ContentSignatureRefusal LongPart, int? AtLimitReceipts);
 

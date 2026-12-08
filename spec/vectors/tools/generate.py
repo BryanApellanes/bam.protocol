@@ -1025,6 +1025,53 @@ def content_signature(context):
          envelope_for(text_payload + b'\n', der(*low_s_sign(process.d, text_payload + b'\n'))), 'MalformedPayload'),
     ]
 
+    # Parts 3 and 4 are each exactly one DER certificate, byte for byte, and the process certificate's chainRef names the
+    # payload's account (bam.protocol#190 review). Each case keeps a valid signature over the text payload by the process
+    # key, so only the part named is wrong.
+    def with_parts(process_part, device_part=device_certificate):
+        return content_envelope([text_payload, text_signature, process_part, device_part])
+
+    def pem(der_bytes):
+        body = base64.b64encode(der_bytes).decode('ascii')
+        lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+        return ('-----BEGIN CERTIFICATE-----\n' + '\n'.join(lines) + '\n-----END CERTIFICATE-----\n').encode('ascii')
+
+    class SpkiOnly:
+        def __init__(self, spki):
+            self.spki = spki
+
+    nested = der_tlv(0x05, b'')
+    while len(der_tlv(0x30, nested)) <= CONTENT_PART_MAX:
+        nested = der_tlv(0x30, nested)
+    pkcs7 = der_tlv(0x30, der_oid('1.2.840.113549.1.7.2') + der_tlv(0xA0, der_tlv(0x30,
+        der_integer(1) + der_tlv(0x31, b'') + der_tlv(0x30, der_oid('1.2.840.113549.1.7.1'))
+        + der_tlv(0xA0, device_certificate + process_certificate) + der_tlv(0x31, b''))))
+    rsa_modulus = int.from_bytes(b''.join(hashlib.sha256(b'content rsa key ' + bytes([i])).digest() for i in range(8)), 'big') | (1 << 2047) | 1
+    rsa_spki = der_tlv(0x30, der_tlv(0x30, der_oid('1.2.840.113549.1.1.1') + b'\x05\x00')
+                       + der_tlv(0x03, b'\x00' + der_tlv(0x30, der_tlv(0x02, b'\x00' + rsa_modulus.to_bytes(256, 'big')) + der_integer(65537))))
+
+    def process_certificate_keyed(label, spki):
+        return certificate(label, request_name, process_name, issued, issued + 12 * 3600, SpkiOnly(spki), [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], request)
+
+    other_account = hashlib.sha256(b'content other account').hexdigest()
+    other_chain_ref = der_extension(three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC), True,
+                                    context['chain_ref_der'](other_account, entry['seq'], entry['hash']))
+    refused += [
+        ('a process certificate nested in SEQUENCEs to the part limit', text, with_parts(nested), 'BadSignature'),
+        ('the process certificate with a byte after it', text, with_parts(process_certificate + b'\x00'), 'BadSignature'),
+        ('the process certificate in PEM', text, with_parts(pem(process_certificate)), 'BadSignature'),
+        ('a certificates-only PKCS#7 bundle of the device and process certificates', text, with_parts(pkcs7), 'BadSignature'),
+        ('a process key with explicit curve parameters', text,
+         with_parts(process_certificate_keyed('content process explicit', SPKI_EXPLICIT + process.point)), 'BadSignature'),
+        ('an RSA process key', text, with_parts(process_certificate_keyed('content process rsa', rsa_spki)), 'BadSignature'),
+        ('a process certificate whose chainRef names another account', text,
+         with_parts(process_certificate_with('content process other account', [END_ENTITY, DIGITAL_SIGNATURE, other_chain_ref])), 'AccountMismatch'),
+        ('a process certificate with no chainRef', text,
+         with_parts(process_certificate_with('content process no chainRef', [END_ENTITY, DIGITAL_SIGNATURE])), 'AccountMismatch'),
+        ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused'),
+        ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused'),
+    ]
+
     sha = hashlib.sha256(text).hexdigest()
 
     def lines_payload(lines):
@@ -1130,6 +1177,7 @@ def content_signature(context):
         ('signed by the device key, not the request key', process_certificate_with('content process device-signed', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], signer=device)),
         ('an unknown critical extension', process_certificate_with('content process unknown', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref, der_extension('2.5.29.17', True, der_tlv(0x30, der_tlv(0x82, b'example.test')))])),
         ('keyUsage repeated', process_certificate_with('content process repeated', [END_ENTITY, DIGITAL_SIGNATURE, DIGITAL_SIGNATURE, chain_ref])),
+        ('the device certificate, offered as a process certificate', device_certificate),
     ]
 
     write('content-signature.json', {
@@ -1170,7 +1218,8 @@ def content_signature(context):
         'processCertificatesRefused': {
             'note': 'Process certificates for the certificate rules (socialkeyinfrastructure.io#77, '
                     'spec/account-key-chain.md "chainRef"): each differs from signer.processCertificateBase64 in the one way '
-                    'named, and a verifier refuses each. Their refusal codes are the certificate verifier\'s.',
+                    'named (the last is the device certificate itself, in the process certificate\'s place), and a verifier refuses each. '
+                    'Their refusal codes are the certificate verifier\'s.',
             'certificates': [{'name': name, 'certificateBase64': b64(data)} for name, data in certificate_cases],
         },
     })

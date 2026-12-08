@@ -1,8 +1,8 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Bam.Encryption;
 using Bam.Protocol.Accounts;
 using Org.BouncyCastle.Security;
-using Org.BouncyCastle.X509;
 
 namespace Bam.Protocol.ContentSignatures;
 
@@ -34,7 +34,8 @@ public sealed class ContentSignatureResult
     /// <summary>The certificate or chain verifier's code, for <see cref="ContentSignatureRefusal.CertificateRefused"/>.</summary>
     public string? CertificateCode { get; }
 
-    /// <summary>The decoded payload, once it decoded (also on a later refusal).</summary>
+    /// <summary>The decoded payload, once it decoded, also on a later refusal. Unauthenticated unless
+    /// <see cref="Verified"/>: on a refusal nothing vouches for it, so never show its account as the signer.</summary>
     public ContentSignaturePayload? Payload { get; }
 
     /// <summary>The account that signed, when verified.</summary>
@@ -67,6 +68,10 @@ public sealed class ContentSignatureVerifier
 {
     /// <summary>The signature algorithm, fixed here and never read from the envelope.</summary>
     public const string Algorithm = "SHA-256withECDSA";
+
+    /// <summary>The <see cref="ContentSignatureResult.CertificateCode"/> when the device certificate part isn't exactly one
+    /// DER X.509 certificate. The verifier refuses it before the certificate rules see it.</summary>
+    public const string MalformedCertificateCode = "MalformedCertificate";
 
     private readonly IDetachedSignatureVerifier _signatures;
     private readonly IContentCertificateRules _rules;
@@ -119,10 +124,11 @@ public sealed class ContentSignatureVerifier
             return ContentSignatureResult.Refused(ContentSignatureRefusal.NonCanonicalSignature, "The signature is not strict DER with a low S.", signed);
         }
 
-        IPublicKey? key = ProcessKey(decoded.Value.ProcessCertificate);
-        if (key is null)
+        using X509Certificate2? process = ContentSignatureCertificates.LoadExactlyOne(decoded.Value.ProcessCertificate);
+        IPublicKey? key = process is null ? null : ProcessKey(process);
+        if (process is null || key is null)
         {
-            return ContentSignatureResult.Refused(ContentSignatureRefusal.BadSignature, "The process certificate is not an X.509 certificate with a P-256 key.", signed);
+            return ContentSignatureResult.Refused(ContentSignatureRefusal.BadSignature, "The process certificate is not exactly one DER X.509 certificate with a P-256 key.", signed);
         }
 
         if (!_signatures.Verify(decoded.Value.Payload, decoded.Value.Signature, key, Algorithm).Success)
@@ -130,8 +136,26 @@ public sealed class ContentSignatureVerifier
             return ContentSignatureResult.Refused(ContentSignatureRefusal.BadSignature, "The signature doesn't verify over the payload under the process certificate's key.", signed);
         }
 
+        // The account the payload names is the one the process certificate's chainRef names.
+        AccountKeyCodecResult<AccountChainRef> chainRef = AccountChainRefCodec.FromCertificate(process);
+        if (!chainRef.Succeeded)
+        {
+            return ContentSignatureResult.Refused(ContentSignatureRefusal.AccountMismatch, $"The process certificate names no account: {chainRef.Error}", signed);
+        }
+
+        if (chainRef.Value!.AccountId != signed.AccountId)
+        {
+            return ContentSignatureResult.Refused(ContentSignatureRefusal.AccountMismatch, "The process certificate's chainRef names another account than the payload.", signed);
+        }
+
         // 4. The certificates and the chain.
-        ContentCertificateVerdict verdict = await _rules.CheckAsync(decoded.Value, signed, cancellationToken).ConfigureAwait(false);
+        using X509Certificate2? device = ContentSignatureCertificates.LoadExactlyOne(decoded.Value.DeviceCertificate);
+        if (device is null)
+        {
+            return ContentSignatureResult.Refused(ContentSignatureRefusal.CertificateRefused, "The device certificate is not exactly one DER X.509 certificate.", signed, MalformedCertificateCode);
+        }
+
+        ContentCertificateVerdict verdict = await _rules.CheckAsync(new ContentCertificateCheck(decoded.Value, signed, process, device, chainRef.Value), cancellationToken).ConfigureAwait(false);
         if (!verdict.Accepted)
         {
             return ContentSignatureResult.Refused(ContentSignatureRefusal.CertificateRefused, verdict.Message ?? "The certificates or the chain were refused.", signed, verdict.Code);
@@ -158,22 +182,11 @@ public sealed class ContentSignatureVerifier
         }
     }
 
-    private static IPublicKey? ProcessKey(byte[] certificate)
+    /// <summary>The certificate's key, only when it is the canonical P-256 SubjectPublicKeyInfo: a fixed 91 bytes, so
+    /// what BouncyCastle reads here is bounded.</summary>
+    private static IPublicKey? ProcessKey(X509Certificate2 certificate)
     {
-        try
-        {
-            X509Certificate parsed = new X509CertificateParser().ReadCertificate(certificate);
-            if (parsed is null)
-            {
-                return null;
-            }
-
-            byte[] spki = parsed.CertificateStructure.SubjectPublicKeyInfo.GetEncoded();
-            return AccountKeyText.IsCanonicalSpki(spki) ? new EccPublicKey(PublicKeyFactory.CreateKey(spki)) : null;
-        }
-        catch (Exception ex) when (ex is Org.BouncyCastle.Security.Certificates.CertificateException or IOException or ArgumentException or InvalidCastException)
-        {
-            return null;
-        }
+        byte[]? spki = ContentSignatureCertificates.SubjectPublicKeyInfo(certificate);
+        return spki is not null && AccountKeyText.IsCanonicalSpki(spki) ? new EccPublicKey(PublicKeyFactory.CreateKey(spki)) : null;
     }
 }

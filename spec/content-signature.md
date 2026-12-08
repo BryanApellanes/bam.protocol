@@ -71,9 +71,15 @@ Kind 1 has four parts, then any number of receipts:
 1. the payload;
 2. the process key's DER ECDSA signature over the payload (P-256, SHA-256), strict DER with a low S, as
    the account key chain's DER envelope requires (`NonCanonicalSignature` otherwise);
-3. the process certificate, DER;
-4. the device certificate, DER;
+3. the process certificate: exactly one DER X.509 certificate, byte for byte;
+4. the device certificate: exactly one DER X.509 certificate, byte for byte;
 5. zero or more `BAM-RECEIPT-1` receipts (bam.protocol#103), each the bytes of one receipt envelope.
+
+Parts 3 and 4 are never PEM, BER, a bundle, or a certificate followed by other bytes: a verifier
+loads each and requires the certificate it loaded to re-encode to exactly the part's bytes, so every
+verifier, and every step of one, reads the same certificate. A part comes from anyone, so it goes to a
+loader that refuses deep nesting, never to a recursive ASN.1 parser (a part nested to its 65 536-byte
+limit exhausts the stack of one).
 
 The signature covers the payload alone. Receipts are added after signing, by a domain that received
 the content, so attaching one doesn't change what the signer signed.
@@ -121,12 +127,22 @@ Given the content's bytes, the envelope, and the signer's account key chain:
    The content type is reported, not checked against the bytes.
 3. **The signature verifies** against the public key in the process certificate
    (`NonCanonicalSignature`, `BadSignature`). This is #75's rule 1. A process certificate that isn't
-   an X.509 certificate with a P-256 key fails here as `BadSignature`: there is no key the signature
-   could verify under.
+   exactly one DER X.509 certificate with the canonical P-256 key fails here as `BadSignature`: there
+   is no key the signature could verify under.
+   - **The account is the certificate's.** The process certificate's critical `chainRef` must name the
+     payload's `account`. A `chainRef` naming another account, or none, is `AccountMismatch`. A key
+     valid for one account can't sign as another, whatever the certificate rules do next.
+   - The device certificate part that isn't exactly one DER certificate is refused before step 4 as
+     `CertificateRefused` with the code `MalformedCertificate`.
 4. **The certificates and the chain** check under #75's rules 2 to 6, at the reference time, with the
    receipts this envelope carries: the process certificate's issuer, validity and `chainRef`; the
    device certificate; the chain from genesis; the keys' status at the head; the account the verifier
    means to trust. Their codes are the certificate verifier's and the chain verifier's.
+   - **The chain is the payload's account's.** The chain checked is the one for the account the payload
+     names, which the process certificate's `chainRef` already named. A device certificate whose
+     `chainRef` names another account is `WrongAccount`.
+   - **A receipt is for this payload.** A receipt counts toward the reference time only when it is for
+     this payload's hash. A receipt for other content never sets the time.
    - **Which certificate is which** comes from its place in the envelope, never from the certificate:
      part 3 is checked only as a process certificate and part 4 only as a device certificate, under the
      `chainRef` rule in [account-key-chain.md](account-key-chain.md#chainref). A device certificate
@@ -152,4 +168,6 @@ the content type, the reference time and whether that time came from a receipt o
 - `MalformedEnvelope`, `EnvelopeTooLarge`, `MalformedPayload`;
 - `ContentMismatch`;
 - `NonCanonicalSignature`, `BadSignature`;
-- then the certificate and chain verifiers' own codes.
+- `AccountMismatch`;
+- then `CertificateRefused`, carrying the certificate and chain verifiers' own codes, or
+  `MalformedCertificate` for a device certificate part that isn't exactly one DER certificate.

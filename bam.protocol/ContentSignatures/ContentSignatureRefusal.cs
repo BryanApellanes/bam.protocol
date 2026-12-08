@@ -28,10 +28,15 @@ public enum ContentSignatureRefusal
     NonCanonicalSignature = 5,
 
     /// <summary>The signature doesn't verify over the payload under the process certificate's key, or the process
-    /// certificate has no P-256 key to verify it under.</summary>
+    /// certificate isn't exactly one DER X.509 certificate with a P-256 key to verify it under.</summary>
     BadSignature = 6,
 
     /// <summary>The certificate and chain rules (step 4) refused. <see cref="ContentSignatureResult.CertificateCode"/>
     /// carries their own code.</summary>
     CertificateRefused = 7,
+
+    /// <summary>The process certificate's <c>chainRef</c> doesn't name the payload's account, or the certificate carries
+    /// no <c>chainRef</c> to read one from. Checked after the signature and before the certificate rules, so a key that
+    /// is valid for one account can't sign as another.</summary>
+    AccountMismatch = 8,
 }
