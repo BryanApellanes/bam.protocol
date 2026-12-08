@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 
 P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 A = P - 3
@@ -34,6 +35,25 @@ SPKI_EXPLICIT = base64.b64decode(
     '//////////+85vqtpxeehPO5ysL8YyVRAgEBA0IA')
 
 OUT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+PROFILE = os.path.normpath(os.path.join(OUT, '..', '..', 'bam.protocol', 'Profile'))
+
+
+def csharp_string(file_name, pattern):
+    """Reads one string literal from bam.protocol/Profile, so an OID's prefix and PEN have one source."""
+    with open(os.path.join(PROFILE, file_name), encoding='utf-8-sig') as source:
+        found = re.findall(pattern + r'\s*=\s*"([0-9.]+)"', source.read())
+    assert len(found) == 1, (file_name, pattern, found)
+    return found[0]
+
+
+def three_headz_oid(*arcs):
+    """An OID under the Three Headz PEN, built as OidProvider.GetIdentifier builds it (spec/oids.md)."""
+    prefix = csharp_string('OIDProvider.cs', r'IANA_ASSIGNED_PATH')
+    pen = csharp_string('ThreeHeadzPen.cs', r'Decimal')
+    return '.'.join([prefix, pen] + [str(arc) for arc in arcs])
+
+
+CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC = 1, 1
 
 
 def add(p1, p2):
@@ -837,7 +857,7 @@ def account_key_chain():
                     'its value the DER of SEQUENCE { accountId OCTET STRING (32), seq INTEGER, envelopeHash OCTET STRING '
                     '(32) }. Each reference resolves against the chain above to the resolution given, for the key and '
                     'role named. Each malformed value is refused.',
-            'oid': '2.25.320290451382072283964116274086000803232',
+            'oid': three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC),
             'references': chain_refs,
             'malformed': [{'name': name, 'derHex': data.hex()} for name, data in malformed_chain_refs],
         },

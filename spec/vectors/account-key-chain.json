@@ -571,7 +571,7 @@
   ],
   "chainRef": {
     "note": "The chainRef X.509 extension (spec/account-key-chain.md, \"chainRef\"): critical, under the OID below, its value the DER of SEQUENCE { accountId OCTET STRING (32), seq INTEGER, envelopeHash OCTET STRING (32) }. Each reference resolves against the chain above to the resolution given, for the key and role named. Each malformed value is refused.",
-    "oid": "2.25.320290451382072283964116274086000803232",
+    "oid": "1.3.6.1.4.1.64015.1.1",
     "references": [
       {
         "name": "the genesis device key",

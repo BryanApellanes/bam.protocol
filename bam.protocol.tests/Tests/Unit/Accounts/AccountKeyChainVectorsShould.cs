@@ -1,8 +1,10 @@
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Bam.Protocol.Accounts;
+using Bam.Protocol.Profile;
 using Bam.Test;
 
 namespace Bam.Protocol.Tests.Unit.Accounts;
@@ -263,7 +265,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             {
                 AccountChainRef reference = new AccountChainRef(new string('a', 64), 1, new string('b', 64));
                 byte[] value = AccountChainRefCodec.Encode(reference).Value!;
-                AccountKeyCodecResult<AccountChainRef> Read(params X509Extension[] extensions)
+                byte[] Build(params X509Extension[] extensions)
                 {
                     using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
                     CertificateRequest request = new CertificateRequest("CN=device", key, HashAlgorithmName.SHA256);
@@ -271,26 +273,55 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                     {
                         request.CertificateExtensions.Add(extension);
                     }
-                    using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+                    using X509Certificate2 built = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+                    return built.RawData;
+                }
+                AccountKeyCodecResult<AccountChainRef> Read(byte[] raw)
+                {
+                    using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(raw);
                     return AccountChainRefCodec.FromCertificate(certificate);
                 }
-                AccountKeyCodecResult<AccountChainRef> critical = Read(AccountChainRefCodec.ToExtension(reference));
+
+                // .NET won't build a certificate with one extension twice, but a certificate made elsewhere can carry
+                // two. Build one with chainRef and a decoy whose OID encodes to the same length, then rewrite the decoy's
+                // OID bytes into chainRef's. Loading doesn't check the signature, so the rewritten bytes still load.
+                string decoyOid = new ThreeHeadzPenOidProvider().GetIdentifier(AccountChainRefCodec.CertificateExtensionsArc, AccountChainRefCodec.ChainRefArc + 1);
+                byte[] twice = Build(AccountChainRefCodec.ToExtension(reference), new X509Extension(decoyOid, value, true));
+                byte[] chainRefOid = EncodedOid(AccountChainRefCodec.Oid);
+                byte[] decoy = EncodedOid(decoyOid);
+                int at = twice.AsSpan().IndexOf(decoy);
+                bool rewritten = chainRefOid.Length == decoy.Length && at >= 0 && twice.AsSpan(at + 1).IndexOf(decoy) < 0;
+                if (rewritten)
+                {
+                    chainRefOid.CopyTo(twice, at);
+                }
+
+                AccountKeyCodecResult<AccountChainRef> critical = Read(Build(AccountChainRefCodec.ToExtension(reference)));
                 return new ChainRefCertificateOutcome(
                     critical.Succeeded && critical.Value == reference,
-                    Read(new X509Extension(AccountChainRefCodec.Oid, value, false)).Error,
-                    Read(new X509Extension(AccountChainRefCodec.Oid, value, true), new X509Extension(AccountChainRefCodec.Oid, value, true)).Error,
-                    Read().Error);
+                    Read(Build(new X509Extension(AccountChainRefCodec.Oid, value, false))).Error,
+                    rewritten,
+                    Read(twice).Error,
+                    Read(Build()).Error);
             })
             .TheTest
             .ShouldPass<ChainRefCertificateOutcome>((because, outcome) =>
             {
                 because.ItsTrue("one critical extension gives the reference back", outcome.CriticalRead);
                 because.ItsTrue($"a non-critical one is refused ({outcome.NonCritical})", outcome.NonCritical is not null && outcome.NonCritical.Contains("critical", StringComparison.Ordinal));
+                because.ItsTrue("the test certificate carries chainRef twice", outcome.TwiceBuilt);
                 because.ItsTrue($"two are refused ({outcome.Two})", outcome.Two is not null && outcome.Two.Contains("more than one", StringComparison.Ordinal));
                 because.ItsTrue($"none is refused ({outcome.None})", outcome.None is not null && outcome.None.Contains("no chainRef", StringComparison.Ordinal));
             })
             .SoBeHappy()
             .UnlessItFailed();
+    }
+
+    private static byte[] EncodedOid(string oid)
+    {
+        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
+        writer.WriteObjectIdentifier(oid);
+        return writer.Encode();
     }
 
     private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "account-key-chain.json")));
@@ -308,5 +339,5 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
 
     private sealed record ChainRefOutcome(string Oid, int References, int Malformed, string Wrong);
 
-    private sealed record ChainRefCertificateOutcome(bool CriticalRead, string? NonCritical, string? Two, string? None);
+    private sealed record ChainRefCertificateOutcome(bool CriticalRead, string? NonCritical, bool TwiceBuilt, string? Two, string? None);
 }

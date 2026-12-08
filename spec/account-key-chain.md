@@ -199,7 +199,9 @@ A certificate that speaks for a key in the chain says which entry listed that ke
 critical X.509 extension (threeheadz-tracker#45, "SKIP certificates"; socialkeyinfrastructure.io#75,
 rules 2 and 3):
 
-- **OID:** `2.25.320290451382072283964116274086000803232` (a UUID arc).
+- **OID:** `1.3.6.1.4.1.64015.1.1`, under the Three Headz IANA private enterprise number 64015 (see
+  [`oids.md`](oids.md)). A 2.25 UUID arc was tried first and refused: Windows' certificate API can't
+  carry an arc above 2^64 − 1.
 - **Critical:** always. A certificate without exactly one `chainRef` extension, or with one not marked
   critical, has no chain reference.
 - **Value:** the DER of

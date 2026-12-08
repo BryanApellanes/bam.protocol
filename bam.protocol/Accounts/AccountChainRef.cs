@@ -1,6 +1,7 @@
 using System.Formats.Asn1;
 using System.Numerics;
 using System.Security.Cryptography.X509Certificates;
+using Bam.Protocol.Profile;
 
 namespace Bam.Protocol.Accounts;
 
@@ -40,8 +41,18 @@ public enum AccountChainRefResolution
 /// </summary>
 public static class AccountChainRefCodec
 {
-    /// <summary>The extension's OID, a 2.25 (UUID) arc fixed by bam.protocol#103.</summary>
-    public const string Oid = "2.25.320290451382072283964116274086000803232";
+    /// <summary>The arc under the Three Headz PEN that holds bam certificate extensions (spec/oids.md).</summary>
+    public const ulong CertificateExtensionsArc = 1;
+
+    /// <summary>chainRef's arc under <see cref="CertificateExtensionsArc"/>.</summary>
+    public const ulong ChainRefArc = 1;
+
+    /// <summary>
+    /// The extension's OID: arcs <see cref="CertificateExtensionsArc"/>.<see cref="ChainRefArc"/> under the Three Headz private enterprise number, from
+    /// <see cref="ThreeHeadzPenOidProvider"/>. Every arc fits in 64 bits, so Windows' certificate API can carry it
+    /// (a 2.25 UUID arc can't: bam.protocol#103).
+    /// </summary>
+    public static readonly string Oid = new ThreeHeadzPenOidProvider().GetIdentifier(CertificateExtensionsArc, ChainRefArc);
 
     /// <summary>The largest seq a reference may carry: 2^53 - 1, as for every decimal in the chain.</summary>
     public const long MaximumSeq = (1L << 53) - 1;
