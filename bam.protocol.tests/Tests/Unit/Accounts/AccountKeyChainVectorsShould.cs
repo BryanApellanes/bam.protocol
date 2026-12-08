@@ -257,6 +257,65 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseToEncodeAChainRefThatIsNotCanonical()
+    {
+        When.A<AccountKeyChainVectorsShould>("encodes chainRefs with uppercase, non-hex, short, long or null fields, and seqs outside 0 to 2^53 - 1",
+            () => this,
+            _ =>
+            {
+                string account = new string('a', 64);
+                string hash = new string('b', 64);
+                List<string> accepted = new List<string>();
+                List<string> wrongMessage = new List<string>();
+                void Refuses(string label, AccountChainRef reference, string expected)
+                {
+                    AccountKeyCodecResult<byte[]> encoded = AccountChainRefCodec.Encode(reference);
+                    if (encoded.Succeeded)
+                    {
+                        accepted.Add(label);
+                    }
+                    else if (!encoded.Error!.Contains(expected, StringComparison.Ordinal))
+                    {
+                        wrongMessage.Add($"{label}: {encoded.Error}");
+                    }
+                }
+
+                Refuses("an uppercase account id", new AccountChainRef(new string('A', 64), 1, hash), "account id");
+                Refuses("an uppercase envelope hash", new AccountChainRef(account, 1, "B" + new string('b', 63)), "envelope hash");
+                Refuses("a non-hex account id", new AccountChainRef(new string('g', 64), 1, hash), "account id");
+                Refuses("a 62-digit account id", new AccountChainRef(new string('a', 62), 1, hash), "account id");
+                Refuses("a 66-digit envelope hash", new AccountChainRef(account, 1, new string('b', 66)), "envelope hash");
+                Refuses("a null account id", new AccountChainRef(null!, 1, hash), "account id");
+                Refuses("a null envelope hash", new AccountChainRef(account, 1, null!), "envelope hash");
+                Refuses("seq -1", new AccountChainRef(account, -1, hash), "seq");
+                Refuses("seq 2^53", new AccountChainRef(account, AccountChainRefCodec.MaximumSeq + 1, hash), "seq");
+
+                bool largestEncodes = AccountChainRefCodec.Encode(new AccountChainRef(account, AccountChainRefCodec.MaximumSeq, hash)).Succeeded
+                    && AccountChainRefCodec.Encode(new AccountChainRef(account, 0, hash)).Succeeded;
+                string? thrown = null;
+                try
+                {
+                    AccountChainRefCodec.ToExtension(new AccountChainRef(new string('A', 64), 1, hash));
+                }
+                catch (ArgumentException ex)
+                {
+                    thrown = ex.Message;
+                }
+                return new EncodeRefusalOutcome(string.Join(", ", accepted), string.Join("; ", wrongMessage), largestEncodes, thrown);
+            })
+            .TheTest
+            .ShouldPass<EncodeRefusalOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"every non-canonical reference is refused (accepted: {outcome.Accepted})", outcome.Accepted.Length == 0);
+                because.ItsTrue($"each refusal names the field at fault ({outcome.WrongMessage})", outcome.WrongMessage.Length == 0);
+                because.ItsTrue("seqs 0 and 2^53 - 1 still encode", outcome.BoundsEncode);
+                because.ItsTrue($"ToExtension throws ArgumentException on a reference Encode refuses ({outcome.ToExtensionThrew})", outcome.ToExtensionThrew is not null && outcome.ToExtensionThrew.Contains("account id", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void ReadTheChainRefOnlyFromOneCriticalExtension()
     {
         When.A<AccountKeyChainVectorsShould>("reads chainRef from certificates with one critical extension, a non-critical one, two, and none",
@@ -338,6 +397,8 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
     private sealed record WebAuthnOutcome(bool IsWebAuthn, string? RpId, bool SameBytes);
 
     private sealed record ChainRefOutcome(string Oid, int References, int Malformed, string Wrong);
+
+    private sealed record EncodeRefusalOutcome(string Accepted, string WrongMessage, bool BoundsEncode, string? ToExtensionThrew);
 
     private sealed record ChainRefCertificateOutcome(bool CriticalRead, string? NonCritical, bool TwiceBuilt, string? Two, string? None);
 }

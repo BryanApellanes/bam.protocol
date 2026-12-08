@@ -46,6 +46,9 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 | `BamClientProtocols` | Enum: `Http`, `Tcp`, `Udp`. |
 | `SecretExchange` | Legacy secret exchange via AES-encrypted cipher (deprecated). |
 | `ISecretExchange` | Deprecated interface for AES-based secret sharing between server and client. |
+| `AccountChainRef` / `AccountChainRefCodec` | The `chainRef` X.509 extension: which account key chain entry listed a certificate's key (`spec/account-key-chain.md`, "chainRef"). `AccountKeyState.ResolveChainRef` checks one against a verified chain. |
+| `IOidProvider` / `OidProvider` / `PenOidProvider` | OIDs under an IANA private enterprise number: `GetIdentifier(arcs)` gives `1.3.6.1.4.1.<PEN>.<arcs>`. Namespace `Bam.Protocol.Profile`. |
+| `ThreeHeadzPen` / `ThreeHeadzPenOidProvider` | The Three Headz PEN (64015) and its provider. Every bam OID is registered in `spec/oids.md`. |
 
 ## Dependencies
 
@@ -58,7 +61,7 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 - `bam.storage.encryption` -- Encrypted storage abstractions
 
 ### Package References
-None (relies entirely on project references and .NET 10 SDK).
+- `BouncyCastle.Cryptography` -- `OidProvider.GetObjectIdentifier` returns its `DerObjectIdentifier`. Pinned to the version `bam.encryption` uses.
 
 ## Usage Examples
 

@@ -231,6 +231,21 @@ own, but is listed beside its device key.
 Resolving says where the key was listed, not whether it's still current: that is `KeyStatusAt`'s
 answer, and #75's rule 5 applies it.
 
+**Verifying.** Because `chainRef` is critical, a stock X.509 path builder refuses every certificate
+that carries it. .NET's `X509Chain.Build` reports `HasNotSupportedCriticalExtension`, and OpenSSL
+reports `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`, on Windows, Linux and Android alike. That is
+intended: a reader that doesn't understand `chainRef` must not trust the certificate. A verifier
+that does understand it:
+1. builds the path with the platform API and checks every certificate's signature as usual;
+2. accepts `HasNotSupportedCriticalExtension` only when `chainRef` is the certificate's sole critical
+   extension the platform doesn't recognise, and only after `FromCertificate` and `ResolveChainRef`
+   have both succeeded for it. Any other unrecognised critical extension, or any other chain status,
+   is still a refusal. The status is never ignored in general;
+3. takes the fingerprint it resolves from the certificate itself: the subject key for a device
+   certificate, the issuing request key for a process certificate, never from the claim being
+   checked;
+4. applies `KeyStatusAt` after `Resolved`.
+
 ### Refusal codes
 
 The codes are:
