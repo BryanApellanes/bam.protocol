@@ -1093,11 +1093,14 @@ def content_signature(context):
     nonzero_final = encoded[:-1] + alphabet[alphabet.index(last) | 1]
     assert alphabet.index(last) & ((1 << unused_bits) - 1) == 0
     post = inline_content.decode('utf-8') + '\n' + INLINE_PREFIX
+    # Signed over a post whose first line also starts with the prefix: only the last line is the signature.
+    earlier_content = b'bam-signature: is how I sign.\n' + inline_content
+    earlier_envelope = signed_envelope(earlier_content, 'text/plain')[2]
     inline = [
         ('a signed post', post + encoded, 'Signed'),
         ('a carriage return after the signature', post + encoded + '\r', 'Signed'),
         ('spaces and a tab after the signature', post + encoded + ' \t ', 'Signed'),
-        ('an earlier line that starts with the prefix is part of the post', 'bam-signature: is how I sign.\n' + post + encoded, 'Signed'),
+        ('an earlier line that starts with the prefix is part of the post', earlier_content.decode('utf-8') + '\n' + INLINE_PREFIX + b64url(earlier_envelope), 'Signed'),
         ('a last line in another case', inline_content.decode('utf-8') + '\nBam-signature:' + encoded, 'None'),
         ('a space before the prefix', inline_content.decode('utf-8') + '\n bam-signature:' + encoded, 'None'),
         ('a space before the colon', inline_content.decode('utf-8') + '\nbam-signature :' + encoded, 'None'),
@@ -1115,7 +1118,7 @@ def content_signature(context):
         vector = {'name': name, 'postText': text_value, 'result': result}
         if result == 'Signed':
             vector['contentBase64'] = b64(text_value[:text_value.rindex('\n')].encode('utf-8'))
-            vector['envelopeBase64'] = b64(inline_envelope)
+            vector['envelopeBase64'] = b64(earlier_envelope if text_value.startswith('bam-signature:') else inline_envelope)
         return vector
 
     certificate_cases = [
