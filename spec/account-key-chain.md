@@ -235,26 +235,45 @@ answer, and #75's rule 5 applies it.
 that carries it. OpenSSL reports `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`. .NET's `X509Chain.Build`
 reports `HasNotSupportedCriticalExtension`, and on Windows also `InvalidExtension`, for that element.
 This holds on Windows, Linux and Android alike. It is intended: a reader that doesn't understand
-`chainRef` must not trust the certificate. A verifier that does understand it:
-1. **checks every certificate's critical extensions against an allow-list**, by reading the
-   extensions themselves, never by inferring them from a chain status. The allow-list is
-   `basicConstraints` (2.5.29.19), `keyUsage` (2.5.29.15), `extKeyUsage` (2.5.29.37) and `chainRef`.
-   A certificate with any other critical extension is refused, whatever the chain status;
-2. builds the path with the platform API, which checks every signature as usual, and accepts its
-   result only if:
-   - each element that carries `chainRef` has a reference that `FromCertificate` read and
-     `ResolveChainRef` answered `Resolved`. That element's statuses must be exactly
-     `HasNotSupportedCriticalExtension`, with or without `InvalidExtension`, or OpenSSL's
-     `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`;
-   - every other element, and the chain as a whole apart from those same statuses, reports no
-     status at all.
+`chainRef` must not trust the certificate.
 
-   Anything else is a refusal. These statuses are never ignored in general, and never on an
-   element whose `chainRef` didn't resolve;
-3. takes the fingerprint it resolves from the certificate itself: the subject key for a device
-   certificate, the issuing request key for a process certificate, never from the claim being
-   checked;
-4. applies `KeyStatusAt` after `Resolved`.
+The account chain is the root (threeheadz-tracker#45): there is no root certificate. A device
+certificate is self-issued by its device key. A process certificate is signed by the request key,
+which has no certificate at all, so no X.509 path exists for it, and a path builder reports
+`PartialChain` without ever checking its signature. A verifier therefore anchors each certificate in
+the chain, not in a platform trust store.
+
+**For every certificate,** first:
+1. **Check its critical extensions against an allow-list**, by reading the extensions themselves,
+   never by inferring them from a chain status. The allow-list is `basicConstraints` (2.5.29.19),
+   `keyUsage` (2.5.29.15), `extKeyUsage` (2.5.29.37) and `chainRef`. Each allow-listed extension must
+   parse as its type. A certificate with any other critical extension, or one that doesn't parse, is
+   refused.
+2. **Read `chainRef`** with `FromCertificate`. A certificate without exactly one critical `chainRef`
+   is refused.
+
+**A device certificate** is then accepted only if:
+3. `ResolveChainRef(chainRef, fingerprint of the certificate's own subject key, Device)` answers
+   `Resolved`;
+4. its self-signature verifies under its own subject key, and it is valid at the time the signature
+   is judged at (#75's reference time). With .NET, build it with `CustomRootTrust` holding exactly
+   that certificate, no other trust, and `VerificationTime` set to that time. The result may carry only
+   `HasNotSupportedCriticalExtension`, with or without `InvalidExtension`, or OpenSSL's
+   `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`. Any other status (`NotSignatureValid`,
+   `NotTimeValid`, `UntrustedRoot`, `PartialChain`, anything) is a refusal.
+
+**A process certificate** gets no platform path build. It is accepted only if:
+3. the entry `chainRef` names lists a request key, and `ResolveChainRef(chainRef, that request key's
+   fingerprint, Request)` answers `Resolved`. The key comes from the entry, never from the
+   certificate or the claim being checked;
+4. its signature verifies directly under that request key (for example BouncyCastle's
+   `X509Certificate.Verify` with the key's SPKI). This check is what proves the entry's key issued it;
+5. its own fields hold: `basicConstraints` is absent or has CA false, `notAfter` is at most 24 hours
+   after `notBefore`, and the time the signature is judged at lies between them.
+
+**Then, for both kinds:** apply `KeyStatusAt` after `Resolved` (#75 rule 5). The chain statuses
+above are never tolerated in general, and `PartialChain` and `UntrustedRoot` are never tolerated at
+all.
 
 ### Refusal codes
 
