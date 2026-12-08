@@ -191,6 +191,89 @@ A verified chain gives:
   - `Removed(reason, compromised since, removedSeq)`, where the latest removal state decides, so
     `mark-compromised` overrides an earlier `retired`;
   - `Unknown`.
+- `ResolveChainRef(chainRef, fingerprint, role)`, below.
+
+### chainRef
+
+A certificate that speaks for a key in the chain says which entry listed that key with `chainRef`, a
+critical X.509 extension (threeheadz-tracker#45, "SKIP certificates"; socialkeyinfrastructure.io#75,
+rules 2 and 3):
+
+- **OID:** `1.3.6.1.4.1.64015.1.1`, under the Three Headz IANA private enterprise number 64015 (see
+  [`oids.md`](oids.md)). A 2.25 UUID arc was tried first and refused: Windows' certificate API can't
+  carry an arc above 2^64 − 1.
+- **Critical:** always. A certificate without exactly one `chainRef` extension, or with one not marked
+  critical, has no chain reference.
+- **Value:** the DER of
+
+  ```
+  ChainRef ::= SEQUENCE {
+    accountId     OCTET STRING (SIZE (32)),  -- the account id's 32 bytes
+    seq           INTEGER (0..9007199254740991),
+    envelopeHash  OCTET STRING (SIZE (32))   -- SHA-256 of that entry's envelope
+  }
+  ```
+
+  Strict DER: minimal lengths, a minimal integer, nothing after the sequence. Anything else is refused.
+
+A device certificate's `chainRef` names the `genesis` or `add-device` entry that added its device key.
+A process certificate, issued by a request key, names the same entry: a request key has no entry of its
+own, but is listed beside its device key.
+
+**Resolving.** `ResolveChainRef(chainRef, fingerprint, role)` answers, checking in this order:
+1. `WrongAccount`: the account id isn't this chain's;
+2. `NoSuchEntry`: the chain has no entry at that seq;
+3. `HashMismatch`: that entry's envelope hash differs;
+4. `KeyNotListedThere`: the chain never listed the key, listed it at another seq, or listed it in the
+   other role (a request key named as a device key, or the reverse);
+5. otherwise `Resolved`.
+
+Resolving says where the key was listed, not whether it's still current: that is `KeyStatusAt`'s
+answer, and #75's rule 5 applies it.
+
+**Verifying.** Because `chainRef` is critical, a stock X.509 path builder refuses every certificate
+that carries it. OpenSSL reports `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`. .NET's `X509Chain.Build`
+reports `HasNotSupportedCriticalExtension`, and on Windows also `InvalidExtension`, for that element.
+This holds on Windows, Linux and Android alike. It is intended: a reader that doesn't understand
+`chainRef` must not trust the certificate.
+
+The account chain is the root (threeheadz-tracker#45): there is no root certificate. A device
+certificate is self-issued by its device key. A process certificate is signed by the request key,
+which has no certificate at all, so no X.509 path exists for it, and a path builder reports
+`PartialChain` without ever checking its signature. A verifier therefore anchors each certificate in
+the chain, not in a platform trust store.
+
+**For every certificate,** first:
+1. **Check its critical extensions against an allow-list**, by reading the extensions themselves,
+   never by inferring them from a chain status. The allow-list is `basicConstraints` (2.5.29.19),
+   `keyUsage` (2.5.29.15), `extKeyUsage` (2.5.29.37) and `chainRef`. Each allow-listed extension must
+   parse as its type. A certificate with any other critical extension, or one that doesn't parse, is
+   refused.
+2. **Read `chainRef`** with `FromCertificate`. A certificate without exactly one critical `chainRef`
+   is refused.
+
+**A device certificate** is then accepted only if:
+3. `ResolveChainRef(chainRef, fingerprint of the certificate's own subject key, Device)` answers
+   `Resolved`;
+4. its self-signature verifies under its own subject key, and it is valid at the time the signature
+   is judged at (#75's reference time). With .NET, build it with `CustomRootTrust` holding exactly
+   that certificate, no other trust, and `VerificationTime` set to that time. The result may carry only
+   `HasNotSupportedCriticalExtension`, with or without `InvalidExtension`, or OpenSSL's
+   `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`. Any other status (`NotSignatureValid`,
+   `NotTimeValid`, `UntrustedRoot`, `PartialChain`, anything) is a refusal.
+
+**A process certificate** gets no platform path build. It is accepted only if:
+3. the entry `chainRef` names lists a request key, and `ResolveChainRef(chainRef, that request key's
+   fingerprint, Request)` answers `Resolved`. The key comes from the entry, never from the
+   certificate or the claim being checked;
+4. its signature verifies directly under that request key (for example BouncyCastle's
+   `X509Certificate.Verify` with the key's SPKI). This check is what proves the entry's key issued it;
+5. its own fields hold: `basicConstraints` is absent or has CA false, `notAfter` is at most 24 hours
+   after `notBefore`, and the time the signature is judged at lies between them.
+
+**Then, for both kinds:** apply `KeyStatusAt` after `Resolved` (#75 rule 5). The chain statuses
+above are never tolerated in general, and `PartialChain` and `UntrustedRoot` are never tolerated at
+all.
 
 ### Refusal codes
 

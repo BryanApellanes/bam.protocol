@@ -124,6 +124,40 @@ public sealed class AccountKeyState
     /// <returns>Lowercase hex SHA-256 of that entry's envelope.</returns>
     public string? HashAt(long seq) => seq >= 0 && seq < _hashes.Count ? _hashes[(int)seq] : null;
 
+    /// <summary>
+    /// Checks a certificate's <c>chainRef</c> against this chain (socialkeyinfrastructure.io#75, rules 2 and 3): it
+    /// names this account, the chain has an entry at its seq with its envelope hash, and that entry is the one that
+    /// listed <paramref name="keyFingerprint"/> in <paramref name="role"/>. A device certificate's reference names the
+    /// entry that added its device key; a process certificate's names the same entry, which lists the request key
+    /// beside the device key. Whether the key is still current is <see cref="KeyStatusAt"/>'s question, not this one's.
+    /// </summary>
+    /// <param name="reference">The reference, from <see cref="AccountChainRefCodec.FromCertificate"/>.</param>
+    /// <param name="keyFingerprint">The fingerprint of the key the certificate speaks for: the device key for a device
+    /// certificate, the issuing request key for a process certificate.</param>
+    /// <param name="role">Which of the device's keys that is.</param>
+    /// <returns>How the reference resolved.</returns>
+    public AccountChainRefResolution ResolveChainRef(AccountChainRef reference, string keyFingerprint, AccountKeyRole role)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        if (!string.Equals(reference.AccountId, AccountId, StringComparison.Ordinal))
+        {
+            return AccountChainRefResolution.WrongAccount;
+        }
+        string? hash = HashAt(reference.Seq);
+        if (hash is null)
+        {
+            return AccountChainRefResolution.NoSuchEntry;
+        }
+        if (!string.Equals(hash, reference.EnvelopeHash, StringComparison.Ordinal))
+        {
+            return AccountChainRefResolution.HashMismatch;
+        }
+        AccountKeyStatus status = KeyStatusAt(keyFingerprint);
+        return status.Kind != AccountKeyStatusKind.Unknown && status.Role == role && status.AddedSeq == reference.Seq
+            ? AccountChainRefResolution.Resolved
+            : AccountChainRefResolution.KeyNotListedThere;
+    }
+
     internal bool IsKnownKey(string fingerprint) => _keys.ContainsKey(fingerprint);
 
     internal AccountKeyRole RoleOf(string fingerprint) => _keys.TryGetValue(fingerprint, out KeyRecord? record) ? record.Role : AccountKeyRole.None;

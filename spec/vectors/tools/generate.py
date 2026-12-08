@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 
 P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 A = P - 3
@@ -34,6 +35,25 @@ SPKI_EXPLICIT = base64.b64decode(
     '//////////+85vqtpxeehPO5ysL8YyVRAgEBA0IA')
 
 OUT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+PROFILE = os.path.normpath(os.path.join(OUT, '..', '..', 'bam.protocol', 'Profile'))
+
+
+def csharp_string(file_name, pattern):
+    """Reads one string literal from bam.protocol/Profile, so an OID's prefix and PEN have one source."""
+    with open(os.path.join(PROFILE, file_name), encoding='utf-8-sig') as source:
+        found = re.findall(pattern + r'\s*=\s*"([0-9.]+)"', source.read())
+    assert len(found) == 1, (file_name, pattern, found)
+    return found[0]
+
+
+def three_headz_oid(*arcs):
+    """An OID under the Three Headz PEN, built as OidProvider.GetIdentifier builds it (spec/oids.md)."""
+    prefix = csharp_string('OIDProvider.cs', r'IANA_ASSIGNED_PATH')
+    pen = csharp_string('ThreeHeadzPen.cs', r'Decimal')
+    return '.'.join([prefix, pen] + [str(arc) for arc in arcs])
+
+
+CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC = 1, 1
 
 
 def add(p1, p2):
@@ -764,6 +784,41 @@ def account_key_chain():
         return {'fingerprint': fingerprint, 'kind': kind, 'role': role, 'addedSeq': added, 'reason': reason,
                 'compromisedSince': since, 'removedSeq': removed}
 
+    def chain_ref_der(account_hex, seq, hash_hex):
+        body = b'\x04\x20' + bytes.fromhex(account_hex) + der_integer(seq) + b'\x04\x20' + bytes.fromhex(hash_hex)
+        assert len(body) < 128
+        return b'\x30' + bytes([len(body)]) + body
+
+    def chain_ref(name, account_hex, seq, hash_hex, key, role, resolution):
+        return {'name': name, 'accountId': account_hex, 'seq': seq, 'envelopeHash': hash_hex,
+                'derHex': chain_ref_der(account_hex, seq, hash_hex).hex(), 'keyFingerprint': key.fingerprint(),
+                'role': role, 'resolution': resolution}
+
+    other_account = device_x.fingerprint()
+    chain_refs = [
+        chain_ref('the genesis device key, since removed, still resolves', account, 0, chain[0]['hash'], device_a, 'Device', 'Resolved'),
+        chain_ref('the genesis request key, listed by the same entry', account, 0, chain[0]['hash'], request_a, 'Request', 'Resolved'),
+        chain_ref('a device added at seq 1', account, 1, chain[1]['hash'], device_b, 'Device', 'Resolved'),
+        chain_ref('a request key named as a device key', account, 1, chain[1]['hash'], request_b, 'Device', 'KeyNotListedThere'),
+        chain_ref('a key named at an entry that did not list it', account, 0, chain[0]['hash'], device_b, 'Device', 'KeyNotListedThere'),
+        chain_ref('a key the chain never listed', account, 0, chain[0]['hash'], device_x, 'Device', 'KeyNotListedThere'),
+        chain_ref('the wrong envelope hash', account, 1, chain[0]['hash'], device_b, 'Device', 'HashMismatch'),
+        chain_ref('a seq past the head', account, len(chain), chain[0]['hash'], device_b, 'Device', 'NoSuchEntry'),
+        chain_ref('the largest seq, 2^53 - 1, encodes and finds no entry', account, (1 << 53) - 1, chain[0]['hash'], device_b, 'Device', 'NoSuchEntry'),
+        chain_ref('another account', other_account, 0, chain[0]['hash'], device_a, 'Device', 'WrongAccount'),
+    ]
+    good_ref = chain_ref_der(account, 1, chain[1]['hash'])
+    malformed_chain_refs = [
+        ('a byte after the sequence', good_ref + b'\x00'),
+        ('a seq with a needless leading zero', b'\x30' + bytes([good_ref[1] + 1]) + good_ref[2:36] + b'\x02\x02\x00\x01' + good_ref[39:]),
+        ('a negative seq', b'\x30' + bytes([good_ref[1]]) + good_ref[2:36] + b'\x02\x01\xff' + good_ref[39:]),
+        ('a seq past 2^53 - 1', chain_ref_der(account, 1 << 53, chain[1]['hash'])),
+        ('a 31-byte account id', b'\x30' + bytes([good_ref[1] - 1]) + b'\x04\x1f' + good_ref[4:35] + good_ref[36:]),
+        ('a long-form length where the short form fits', b'\x30\x81' + bytes([good_ref[1]]) + good_ref[2:]),
+        ('a fourth field', b'\x30' + bytes([good_ref[1] + 3]) + good_ref[2:] + b'\x02\x01\x00'),
+        ('a set instead of a sequence', b'\x31' + good_ref[1:]),
+    ]
+
     write('account-key-chain.json', {
         'description': 'Account key chain vectors (bam.protocol#103; spec/account-key-chain.md). The chain verifies from '
                        'genesis; each entry gives its payload, envelope and hash, and the next entry carries that hash as '
@@ -798,6 +853,15 @@ def account_key_chain():
                           for name, envelopes, code, seq in refused],
         'malformedPayloads': [{'name': name, 'payloadText': text} for name, text in malformed_payloads],
         'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data)} for name, data in malformed_envelopes],
+        'chainRef': {
+            'note': 'The chainRef X.509 extension (spec/account-key-chain.md, "chainRef"): critical, under the OID below, '
+                    'its value the DER of SEQUENCE { accountId OCTET STRING (32), seq INTEGER, envelopeHash OCTET STRING '
+                    '(32) }. Each reference resolves against the chain above to the resolution given, for the key and '
+                    'role named. Each malformed value is refused.',
+            'oid': three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC),
+            'references': chain_refs,
+            'malformed': [{'name': name, 'derHex': data.hex()} for name, data in malformed_chain_refs],
+        },
         'webAuthnEnvelope': {
             'note': 'The layout of a passkey-signed envelope. Only its encoding is pinned here; its rules arrive with '
                     'bam.protocol#103 part C.',
