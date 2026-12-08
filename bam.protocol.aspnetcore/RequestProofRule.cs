@@ -139,4 +139,12 @@ public enum RequestProofFailure
     /// configuration change.
     /// </summary>
     Version = 5,
+
+    /// <summary>
+    /// The request body is larger than <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/>, or than the server's
+    /// own limit, so it was never digested. Not a judgement on the proof: a host answers 413 with
+    /// <see cref="ActorAuthenticationMiddleware.BodyTooLargeMessage"/>, the same answer the middleware gives when it sees
+    /// the size first, and the client must send less rather than sign again (bam.protocol#176).
+    /// </summary>
+    BodyTooLarge = 6,
 }

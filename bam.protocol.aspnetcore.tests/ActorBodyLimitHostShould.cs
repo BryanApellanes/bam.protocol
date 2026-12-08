@@ -122,7 +122,8 @@ public partial class ActorBodyLimitShould
                 upstream.Request.EnableBuffering();
                 RequestProofResult upstreamResult = evaluator.EvaluateAsync(upstream.Request, pair.PublicPem).GetAwaiter().GetResult();
 
-                return new EvaluatorOutcome(fitsResult.Success, rereads, unsizedResult.Success, unsizedResult.Reason, unsizedSource.BytesRead, declaredResult.Success, declaredSource.BytesRead, bufferedResult.Success, upstreamResult.Success, upstreamResult.Reason, upstreamSource.BytesRead);
+                return new EvaluatorOutcome(fitsResult.Success, rereads, unsizedResult.Success, unsizedResult.Reason, unsizedSource.BytesRead, declaredResult.Success, declaredSource.BytesRead, bufferedResult.Success, upstreamResult.Success, upstreamResult.Reason, upstreamSource.BytesRead,
+                    new[] { unsizedResult.Failure, declaredResult.Failure, bufferedResult.Failure, upstreamResult.Failure });
             })
             .TheTest
             .ShouldPass<EvaluatorOutcome>((because, outcome) =>
@@ -136,9 +137,76 @@ public partial class ActorBodyLimitShould
                 because.ItsTrue("an already-buffered body over the limit fails the proof", !outcome.BufferedVerifies);
                 because.ItsTrue($"a body buffered upstream with no limit, nothing read yet, fails the proof ({outcome.UpstreamReason})", !outcome.UpstreamVerifies && (outcome.UpstreamReason ?? string.Empty).Contains("larger than", StringComparison.Ordinal));
                 because.ItsTrue($"after at most one byte past the limit ({outcome.UpstreamBytesRead} of {Limit})", outcome.UpstreamBytesRead <= Limit + 1);
+                because.ItsTrue($"every over-limit failure is BodyTooLarge, not Invalid ({string.Join(", ", outcome.OverLimitFailures)})", outcome.OverLimitFailures.All(failure => failure == RequestProofFailure.BodyTooLarge));
             })
             .SoBeHappy()
             .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AnswerAnOversizedSignedBodyOnAProofRouteWith413()
+    {
+        // bam.protocol#176 (bam.sites#67, bamgateway#120): with no declared length, the proof filter meets the size first.
+        // It used to answer 401, which started the response, so the middleware could no longer turn it into 413.
+        EccKeyPair pair = TestKeys.NewEcc();
+        FakeKeySetResolver resolver = new FakeKeySetResolver().Add(TestKeys.KeySet("alice", pair));
+        string token = TestKeys.ClientToken(pair, "alice");
+        IActorTokenVerifier verifier = new SignedActorTokenVerifier(resolver, new ActorAuthenticationOptions());
+
+        When.A<RequestProofEndpointFilter>("runs behind the middleware on a proof-gated route, for a signed chunked body over the limit and one at the limit",
+            () => new RequestProofEndpointFilter(Evaluators.Create(new FixedClock(ProofTime), Bounded), Bounded),
+            filter =>
+            {
+                byte[] over = new byte[64 * 1024];
+                byte[] atLimit = Enumerable.Range(0, (int)Limit).Select(i => (byte)(i % 251)).ToArray();
+                PipelineAnswer oversized = ThroughPipelineAsync(filter, verifier, token, pair, over).GetAwaiter().GetResult();
+                PipelineAnswer fits = ThroughPipelineAsync(filter, verifier, token, pair, atLimit).GetAwaiter().GetResult();
+                RequestProofResult tooLarge = RequestProofResult.Failed("too large", RequestProofFailure.BodyTooLarge);
+                return new ProofRouteOutcome(oversized, fits, RequestProofRefusal.StatusCodeOf(tooLarge), tooLarge.IsRetryable);
+            })
+            .TheTest
+            .ShouldPass<ProofRouteOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a signed chunked body over the limit gets 413 ({outcome.Oversized})", outcome.Oversized.Status == StatusCodes.Status413PayloadTooLarge);
+                because.ItsTrue($"with the middleware's fixed body ({outcome.Oversized.Body})", outcome.Oversized.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
+                because.ItsTrue("without reaching the handler", !outcome.Oversized.Handled);
+                because.ItsTrue($"a signed body at the limit still reaches the handler ({outcome.Fits})", outcome.Fits.Handled && outcome.Fits.Status == StatusCodes.Status200OK);
+                because.ItsTrue($"BodyTooLarge maps to 413 ({outcome.MappedStatus})", outcome.MappedStatus == StatusCodes.Status413PayloadTooLarge);
+                because.ItsTrue("and is not retryable: the client must send less, not sign again", !outcome.Retryable);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    /// <summary>
+    /// Runs the middleware with the proof filter behind it, the way <c>RequireActorAccess</c> wires them, and writes the
+    /// filter's refusal the way the endpoint would.
+    /// </summary>
+    private static async Task<PipelineAnswer> ThroughPipelineAsync(RequestProofEndpointFilter filter, IActorTokenVerifier verifier, string token, EccKeyPair pair, byte[] body)
+    {
+        DefaultHttpContext context = Signed(pair, body);
+        context.RequestServices = new ServiceCollection().AddLogging().AddOptions().BuildServiceProvider();
+        context.Request.Headers[Headers.Authorization] = "Bearer " + token;
+        context.Request.Body = new CountingStream(body);
+        context.Request.ContentLength = null;
+        context.Response.Body = new MemoryStream();
+        bool handled = false;
+        ActorAuthenticationMiddleware middleware = new ActorAuthenticationMiddleware(async http =>
+        {
+            object? result = await filter.InvokeAsync(new DefaultEndpointFilterInvocationContext(http), _ =>
+            {
+                handled = true;
+                return ValueTask.FromResult<object?>(Results.Ok());
+            });
+            if (result is IResult answer)
+            {
+                await answer.ExecuteAsync(http);
+            }
+        }, Bounded);
+        await middleware.InvokeAsync(context, verifier, new AnonymousActorProvider(), Everyone);
+        context.Response.Body.Position = 0;
+        string responseBody = await new StreamReader(context.Response.Body).ReadToEndAsync();
+        return new PipelineAnswer(context.Response.StatusCode, responseBody, handled);
     }
 
     private static DefaultHttpContext Signed(EccKeyPair pair, byte[] body)
@@ -202,5 +270,9 @@ public partial class ActorBodyLimitShould
 
     private sealed record HostOutcome(HostAnswer Declared, HostAnswer Chunked, HostAnswer Small);
 
-    private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead);
+    private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead, RequestProofFailure[] OverLimitFailures);
+
+    private sealed record PipelineAnswer(int Status, string Body, bool Handled);
+
+    private sealed record ProofRouteOutcome(PipelineAnswer Oversized, PipelineAnswer Fits, int MappedStatus, bool Retryable);
 }

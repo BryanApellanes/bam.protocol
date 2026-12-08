@@ -55,7 +55,8 @@ public sealed class RequestProofEndpointFilter : IEndpointFilter
         if (!result.Success)
         {
             // 401 for a bad proof; 503 with Retry-After when the nonce store is down or full; 429 with Retry-After
-            // when the key is over its own quota (bam.protocol#58).
+            // when the key is over its own quota (bam.protocol#58); 413 when the body is over the limit, which the
+            // middleware can't answer once this response has started (bam.protocol#176).
             return RequestProofRefusal.ToProblem(http, result, _options);
         }
 
