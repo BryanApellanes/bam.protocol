@@ -7,7 +7,7 @@ by a short-lived **process key**, whose certificate leads back through the perso
 whose section "SKIP certificates" of threeheadz-tracker#45 is normative; this file adds the bytes.
 
 This file is the wire format. Every implementation produces and reads the same bytes: C# in
-`Bam.Protocol.Content` (bam.protocol), and the clients in bam.js and bam.py. The vectors in
+`Bam.Protocol.ContentSignatures` (bam.protocol), and the clients in bam.js and bam.py. The vectors in
 [`vectors/content-signature.json`](vectors/content-signature.json) pin it, and are written by
 `vectors/tools/generate.py`, independently of the C# code. They cover the detached form and the
 inline text form, including inline texts that must not be split (a last line that only resembles the
@@ -17,7 +17,7 @@ non-zero final group).
 **Version:** `BAM-CONTENT-1`, the payload tag, and `BAMCSE1`, the envelope magic. A change to either
 is a new version; a reader refuses a version it doesn't know.
 
-**Status:** draft for review. The envelope, the payload and rule 1 below are defined and tested here.
+**Status:** the envelope, the payload and rule 1 below are defined, implemented and tested here.
 The certificate rules (2, 3 and 6) are socialkeyinfrastructure.io#77's, and the chain rules (4 and 5),
 the `chainRef` codec and the `BAM-RECEIPT-1` receipt are bam.protocol#103's. This file names where each
 is checked but doesn't redefine them.
@@ -49,7 +49,7 @@ feed, with no line feed at the end, under the field rules of the [account key ch
 | Field | Value |
 |---|---|
 | `account` | The account id: 64 lowercase hex digits, the fingerprint of the chain's genesis device key. |
-| `type` | The content's media type: lowercase `type/subtype`, no parameters, 3 to 127 bytes, with exactly one `/`, and otherwise only the characters `a` to `z`, `0` to `9`, and these eight, listed one by one: `!` `#` `$` `&` `-` `^` `_` `.` and `+` (RFC 6838's restricted-name characters, lowercase). `text/*` content is UTF-8. |
+| `type` | The content's media type: lowercase `type/subtype`, no parameters, 3 to 127 bytes, with exactly one `/`, and otherwise only the characters `a` to `z`, `0` to `9`, and these nine, listed one by one: `!` `#` `$` `&` `-` `^` `_` `.` and `+` (RFC 6838's restricted-name characters, lowercase). The type and the subtype each start with a letter or a digit, so neither is empty. `text/*` content is UTF-8. |
 | `length` | The content's length in bytes: a decimal integer, no sign, no leading zero (`0` is itself), at most 2^53 - 1. |
 | `sha256` | SHA-256 of the content's bytes: 64 lowercase hex digits. |
 | `signed` | When the signer says it signed: Unix seconds, a decimal integer as `length`. Only asserted by the signer (see [Time](#time)). |
@@ -79,10 +79,12 @@ The signature covers the payload alone. Receipts are added after signing, by a d
 the content, so attaching one doesn't change what the signer signed.
 
 **Limits.**
-- Parts 1 to 4 are each 1 to 65 536 bytes; a receipt part is 1 to 65 536 bytes; there are at most 8
-  receipts; an envelope is at most 262 144 bytes.
-- An envelope with the wrong magic, an unknown kind, a part cut short, fewer than four parts, more than
-  12, or bytes after the last part is refused as `MalformedEnvelope`, or `EnvelopeTooLarge`.
+- An envelope is at most 262 144 bytes. A longer one is refused as `EnvelopeTooLarge` before anything
+  in it is read.
+- Every part, receipts included, is 1 to 65 536 bytes, and there are at most 8 receipts (12 parts).
+- An envelope with the wrong magic, an unknown kind, a part declared longer than 65 536 bytes, an empty
+  part, a part cut short, fewer than four parts, more than twelve, or bytes after the last part is
+  refused as `MalformedEnvelope`.
 
 **Carrying it.**
 - **Detached:** the envelope's bytes as a file named for the content plus `.bamsig`
@@ -123,10 +125,20 @@ Given the content's bytes, the envelope, and the signer's account key chain:
    receipts this envelope carries: the process certificate's issuer, validity and `chainRef`; the
    device certificate; the chain from genesis; the keys' status at the head; the account the verifier
    means to trust. Their codes are the certificate verifier's and the chain verifier's.
+   - **Which certificate is which** comes from its place in the envelope, never from the certificate:
+     part 3 is checked only as a process certificate and part 4 only as a device certificate, under the
+     `chainRef` rule in [account-key-chain.md](account-key-chain.md#chainref).
+   - `KeyStatusAt` is asked about the key that resolved: the device certificate's subject key, and for
+     the process certificate the request key read from the chain entry its `chainRef` names.
+   - A platform build of the device certificate uses no store but that certificate: nothing in
+     `ExtraStore`, and no network fetch of issuers or revocation.
 
 bam.protocol offers one entry point that runs steps 1 to 3 and then calls the certificate and chain
 rules of step 4 through an interface the caller supplies, so the C# verifier, and the bam.js and bam.py
 ports that mirror it, have one place to start.
+
+bam.protocol's interface for step 4 is `IContentCertificateRules`. Its implementation, with the
+certificate verifier's codes, is socialkeyinfrastructure.io#77's.
 
 The result names the first step that failed, never a bare false. On success it carries the account id,
 the content type, the reference time and whether that time came from a receipt or only from the signer.

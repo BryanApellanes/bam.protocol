@@ -16,6 +16,7 @@ library in its own tests.
 | `messages.json` | JSON request and response bodies, including the time format a real host writes. |
 | `csharp-produced.json` | Signatures, tokens and proofs written by the C# implementation. |
 | `account-key-chain.json` | The [account key chain](../account-key-chain.md) (bam.protocol#103): a ten-entry chain with each payload, envelope and hash, the state it folds to, chains a verifier refuses with their code and seq, and malformed payloads and envelopes. Read by `bam.protocol.tests/Tests/Unit/Accounts/AccountKeyChainVectorsShould.cs`. For this file the generator is a second encoder and signer, not a second verifier: the bytes, hashes and state come from it independently, but each refused chain's code and seq are stated by hand. |
+| `content-signature.json` | [Content signatures](../content-signature.md) (bam.protocol#122): a device certificate and a process certificate for device b of `account-key-chain.json`, signed text, image and empty content, contents and envelopes refused with their code, malformed payloads and envelopes, the inline text form (signed, not signed, refused), and process certificates the certificate rules refuse (socialkeyinfrastructure.io#77). Read by `bam.protocol.tests/Tests/Unit/ContentSignatures/ContentSignatureVectorsShould.cs`. The generator writes its own X.509 DER, so the certificates don't come from .NET either. |
 
 ## Rules for the files
 
