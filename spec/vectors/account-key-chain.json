@@ -574,7 +574,7 @@
     "oid": "1.3.6.1.4.1.64015.1.1",
     "references": [
       {
-        "name": "the genesis device key",
+        "name": "the genesis device key, since removed, still resolves",
         "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
         "seq": 0,
         "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
@@ -649,6 +649,16 @@
         "seq": 10,
         "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
         "derHex": "30470420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702010a04206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "keyFingerprint": "85bd27342f8eb9081a94091d1dc98ee5ca06f6400e320be3361f66277a5d3da0",
+        "role": "Device",
+        "resolution": "NoSuchEntry"
+      },
+      {
+        "name": "the largest seq, 2^53 - 1, encodes and finds no entry",
+        "accountId": "df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837",
+        "seq": 9007199254740991,
+        "envelopeHash": "6a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
+        "derHex": "304d0420df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a83702071fffffffffffff04206a5d86fc75d44060cbc777f407e396c2222a6132249513b3adbe1818d815ea77",
         "keyFingerprint": "85bd27342f8eb9081a94091d1dc98ee5ca06f6400e320be3361f66277a5d3da0",
         "role": "Device",
         "resolution": "NoSuchEntry"

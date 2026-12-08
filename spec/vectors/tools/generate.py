@@ -796,7 +796,7 @@ def account_key_chain():
 
     other_account = device_x.fingerprint()
     chain_refs = [
-        chain_ref('the genesis device key', account, 0, chain[0]['hash'], device_a, 'Device', 'Resolved'),
+        chain_ref('the genesis device key, since removed, still resolves', account, 0, chain[0]['hash'], device_a, 'Device', 'Resolved'),
         chain_ref('the genesis request key, listed by the same entry', account, 0, chain[0]['hash'], request_a, 'Request', 'Resolved'),
         chain_ref('a device added at seq 1', account, 1, chain[1]['hash'], device_b, 'Device', 'Resolved'),
         chain_ref('a request key named as a device key', account, 1, chain[1]['hash'], request_b, 'Device', 'KeyNotListedThere'),
@@ -804,6 +804,7 @@ def account_key_chain():
         chain_ref('a key the chain never listed', account, 0, chain[0]['hash'], device_x, 'Device', 'KeyNotListedThere'),
         chain_ref('the wrong envelope hash', account, 1, chain[0]['hash'], device_b, 'Device', 'HashMismatch'),
         chain_ref('a seq past the head', account, len(chain), chain[0]['hash'], device_b, 'Device', 'NoSuchEntry'),
+        chain_ref('the largest seq, 2^53 - 1, encodes and finds no entry', account, (1 << 53) - 1, chain[0]['hash'], device_b, 'Device', 'NoSuchEntry'),
         chain_ref('another account', other_account, 0, chain[0]['hash'], device_a, 'Device', 'WrongAccount'),
     ]
     good_ref = chain_ref_der(account, 1, chain[1]['hash'])

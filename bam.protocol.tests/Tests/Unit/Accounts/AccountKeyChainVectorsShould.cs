@@ -234,13 +234,31 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                     }
                 }
 
+                // Each malformed value must be refused for its own reason, not an earlier, accidental one.
+                Dictionary<string, string> reasons = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["a byte after the sequence"] = "bytes after the chainRef sequence",
+                    ["a seq with a needless leading zero"] = "not DER",
+                    ["a negative seq"] = "seq is not between",
+                    ["a seq past 2^53 - 1"] = "seq is not between",
+                    ["a 31-byte account id"] = "must each be 32 bytes",
+                    ["a long-form length where the short form fits"] = "not DER",
+                    ["a fourth field"] = "more than three fields",
+                    ["a set instead of a sequence"] = "not DER",
+                };
                 int malformed = 0;
                 foreach (JsonElement item in section.GetProperty("malformed").EnumerateArray())
                 {
                     malformed++;
-                    if (AccountChainRefCodec.Decode(Convert.FromHexString(item.GetProperty("derHex").GetString()!)).Succeeded)
+                    string name = item.GetProperty("name").GetString()!;
+                    AccountKeyCodecResult<AccountChainRef> decoded = AccountChainRefCodec.Decode(Convert.FromHexString(item.GetProperty("derHex").GetString()!));
+                    if (decoded.Succeeded)
                     {
-                        wrong.Add($"{item.GetProperty("name").GetString()}: decoded");
+                        wrong.Add($"{name}: decoded");
+                    }
+                    else if (!reasons.TryGetValue(name, out string? reason) || !decoded.Error!.Contains(reason, StringComparison.Ordinal))
+                    {
+                        wrong.Add($"{name}: refused for another reason ({decoded.Error})");
                     }
                 }
                 return new ChainRefOutcome(section.GetProperty("oid").GetString()!, references, malformed, string.Join("; ", wrong));
@@ -249,8 +267,8 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .ShouldPass<ChainRefOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"the OID is the codec's ({outcome.Oid})", outcome.Oid == AccountChainRefCodec.Oid);
-                because.ItsTrue($"the file held its references and malformed values ({outcome.References}, {outcome.Malformed})", outcome.References == 9 && outcome.Malformed == 8);
-                because.ItsTrue($"each reference encodes, decodes and resolves as the file says, and no malformed value decodes ({outcome.Wrong})", outcome.Wrong.Length == 0);
+                because.ItsTrue($"the file held its references and malformed values ({outcome.References}, {outcome.Malformed})", outcome.References == 10 && outcome.Malformed == 8);
+                because.ItsTrue($"each reference encodes, decodes and resolves as the file says, and each malformed value is refused for its own reason ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()
             .UnlessItFailed();

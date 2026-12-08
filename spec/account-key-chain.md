@@ -232,15 +232,25 @@ Resolving says where the key was listed, not whether it's still current: that is
 answer, and #75's rule 5 applies it.
 
 **Verifying.** Because `chainRef` is critical, a stock X.509 path builder refuses every certificate
-that carries it. .NET's `X509Chain.Build` reports `HasNotSupportedCriticalExtension`, and OpenSSL
-reports `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`, on Windows, Linux and Android alike. That is
-intended: a reader that doesn't understand `chainRef` must not trust the certificate. A verifier
-that does understand it:
-1. builds the path with the platform API and checks every certificate's signature as usual;
-2. accepts `HasNotSupportedCriticalExtension` only when `chainRef` is the certificate's sole critical
-   extension the platform doesn't recognise, and only after `FromCertificate` and `ResolveChainRef`
-   have both succeeded for it. Any other unrecognised critical extension, or any other chain status,
-   is still a refusal. The status is never ignored in general;
+that carries it. OpenSSL reports `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`. .NET's `X509Chain.Build`
+reports `HasNotSupportedCriticalExtension`, and on Windows also `InvalidExtension`, for that element.
+This holds on Windows, Linux and Android alike. It is intended: a reader that doesn't understand
+`chainRef` must not trust the certificate. A verifier that does understand it:
+1. **checks every certificate's critical extensions against an allow-list**, by reading the
+   extensions themselves, never by inferring them from a chain status. The allow-list is
+   `basicConstraints` (2.5.29.19), `keyUsage` (2.5.29.15), `extKeyUsage` (2.5.29.37) and `chainRef`.
+   A certificate with any other critical extension is refused, whatever the chain status;
+2. builds the path with the platform API, which checks every signature as usual, and accepts its
+   result only if:
+   - each element that carries `chainRef` has a reference that `FromCertificate` read and
+     `ResolveChainRef` answered `Resolved`. That element's statuses must be exactly
+     `HasNotSupportedCriticalExtension`, with or without `InvalidExtension`, or OpenSSL's
+     `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`;
+   - every other element, and the chain as a whole apart from those same statuses, reports no
+     status at all.
+
+   Anything else is a refusal. These statuses are never ignored in general, and never on an
+   element whose `chainRef` didn't resolve;
 3. takes the fingerprint it resolves from the certificate itself: the subject key for a device
    certificate, the issuing request key for a process certificate, never from the claim being
    checked;
