@@ -125,17 +125,14 @@ public class CertificateManagerShould : UnitTestMenuContainer
             {
                 X509Certificate created = certManager.CreateRootCACertificate(issuer);
                 X509Certificate loaded = certManager.LoadRootCACertificate(issuer);
-                return new object[] { created, loaded };
+                return new RoundTripOutcome(created, loaded);
             })
         .TheTest
-        .ShouldPass(because =>
+        .ShouldPass<RoundTripOutcome>((because, outcome) =>
         {
-            because.TheResult
-                .As<object[]>("loaded is not null", r => r[1] != null)
-                .As<object[]>("loaded subject matches created subject", r =>
-                    ((X509Certificate)r[1]).SubjectDN.ToString() == ((X509Certificate)r[0]).SubjectDN.ToString())
-                .As<object[]>("loaded serial matches created serial", r =>
-                    ((X509Certificate)r[1]).SerialNumber.Equals(((X509Certificate)r[0]).SerialNumber));
+            because.ItsTrue("loaded is not null", outcome.Loaded is not null);
+            because.ItsTrue("loaded subject matches created subject", outcome.Loaded.SubjectDN.ToString() == outcome.Created.SubjectDN.ToString());
+            because.ItsTrue("loaded serial matches created serial", outcome.Loaded.SerialNumber.Equals(outcome.Created.SerialNumber));
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -306,6 +303,156 @@ public class CertificateManagerShould : UnitTestMenuContainer
         .SoBeHappy()
         .UnlessItFailed();
     }
+
+    [UnitTest]
+    public void RefuseAStoredCertificateThatIsNotOneShallowPemCertificate()
+    {
+        // bam.protocol#191: stored PEM is screened before BouncyCastle's recursive parser sees it.
+        When.A<CertificateManager>("loads stored certificates that are nested 20,000 levels deep, nested 1,000 levels within the size bound, carrying 5,000 BER levels in an extension within the size bound, two certificates, prefixed with text, the wrong label, and over the size bound",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ => new StoredPemOutcome(
+                LoadStored(Pem("CERTIFICATE", NestedSequences(20_000))),
+                LoadStored(Pem("CERTIFICATE", NestedSequences(1_000))),
+                LoadStored(Pem("CERTIFICATE", Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(Bam.Protocol.Tests.Unit.DerNestingShould.IndefiniteSequences(5_000)))),
+                Pem("CERTIFICATE", Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(Bam.Protocol.Tests.Unit.DerNestingShould.IndefiniteSequences(5_000))).Length,
+                LoadStored(Pem("CERTIFICATE", NestedSequences(3)) + Pem("CERTIFICATE", NestedSequences(3))),
+                LoadStored("junk\n" + Pem("CERTIFICATE", NestedSequences(3))),
+                LoadStored(Pem("PRIVATE KEY", NestedSequences(3))),
+                LoadStored(new string(' ', CertificateManager.MaximumPemLength) + Pem("CERTIFICATE", NestedSequences(3))),
+                CertificateManager.CertificateDer(Pem("CERTIFICATE", NestedSequences(3)) + "\n\n") is not null))
+        .TheTest
+        .ShouldPass<StoredPemOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a deeply nested certificate is refused cleanly, and the process lives ({outcome.Nested})", outcome.Nested == nameof(InvalidOperationException));
+            because.ItsTrue($"1,000 levels within the size bound are refused for depth ({outcome.NestedWithinSize})", outcome.NestedWithinSize == nameof(InvalidOperationException));
+            because.ItsTrue($"BER nesting in an extension within the size bound ({outcome.BerPemLength} of {CertificateManager.MaximumPemLength} characters) is refused, and the process lives ({outcome.BerInExtension})",
+                outcome.BerPemLength <= CertificateManager.MaximumPemLength && outcome.BerInExtension == nameof(InvalidOperationException));
+            because.ItsTrue($"two certificates are refused ({outcome.Two})", outcome.Two == nameof(InvalidOperationException));
+            because.ItsTrue($"text before the block is refused ({outcome.Prefixed})", outcome.Prefixed == nameof(InvalidOperationException));
+            because.ItsTrue($"another label is refused ({outcome.WrongLabel})", outcome.WrongLabel == nameof(InvalidOperationException));
+            because.ItsTrue($"PEM over the size bound is refused ({outcome.Oversized})", outcome.Oversized == nameof(InvalidOperationException));
+            because.ItsTrue("trailing whitespace is allowed", outcome.TrailingWhitespaceAccepted);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static string LoadStored(string pem)
+    {
+        IProfileRepository repo = Substitute.For<IProfileRepository>();
+        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = "h", CertificateHashAlgorithm = "SHA256" });
+        repo.FindCertificateByHash("h").Returns(new CertificateData { Pem = pem, Hash = "h", HashAlgorithm = "SHA256" });
+        IActor actor = Substitute.For<IActor>();
+        actor.Handle.Returns("stored");
+        try
+        {
+            new CertificateManager(repo, null!).LoadRootCACertificate(actor);
+            return "loaded";
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name;
+        }
+    }
+
+    private static string Pem(string label, byte[] der)
+    {
+        return new string(System.Security.Cryptography.PemEncoding.Write(label, der)) + "\n";
+    }
+
+    private static byte[] NestedSequences(int depth)
+    {
+        System.Formats.Asn1.AsnWriter writer = new System.Formats.Asn1.AsnWriter(System.Formats.Asn1.AsnEncodingRules.DER);
+        for (int level = 0; level < depth; level++)
+        {
+            writer.PushSequence();
+        }
+        for (int level = 0; level < depth; level++)
+        {
+            writer.PopSequence();
+        }
+        return writer.Encode();
+    }
+
+    private sealed record StoredPemOutcome(string Nested, string NestedWithinSize, string BerInExtension, int BerPemLength, string Two, string Prefixed, string WrongLabel, string Oversized, bool TrailingWhitespaceAccepted);
+
+    [UnitTest]
+    public void SurviveNestingTheScreenMissesWithinTheSizeBound()
+    {
+        // Defence in depth (#204 review): even if the depth screen missed something, the parse runs on a stack sized
+        // for the deepest nesting a PEM within MaximumPemLength can hold, so it fails cleanly instead of crashing.
+        When.A<CertificateManager>("parses, past the screen, a certificate carrying 6,000 indefinite-length levels in BasicConstraints",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                byte[] der = Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(Bam.Protocol.Tests.Unit.DerNestingShould.IndefiniteSequences(6_000));
+                try
+                {
+                    CertificateManager.ReadOnBoundedStack(der);
+                    return new BoundedStackOutcome(der.Length, "returned");
+                }
+                catch (Exception exception)
+                {
+                    return new BoundedStackOutcome(der.Length, exception.GetType().Name);
+                }
+            })
+            .TheTest
+            .ShouldPass<BoundedStackOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the DER ({outcome.DerLength} bytes) is at least what a PEM within the size bound can carry (16,384 characters of Base64 is about 12,000 bytes)", outcome.DerLength >= 12_000);
+                because.ItsTrue($"the parse ended without crashing the process ({outcome.Result})", outcome.Result.Length > 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void WrapWhatBouncyCastleRefusesPastTheScreen()
+    {
+        // #204 round 5: a certificate within the depth limit that BouncyCastle still refuses (BasicConstraints is an
+        // INTEGER, not a SEQUENCE) reaches the parse; the caller must still see the one documented exception.
+        When.A<CertificateManager>("loads a stored certificate whose BasicConstraints value is 02 01 05",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                byte[] der = Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(new byte[] { 0x02, 0x01, 0x05 });
+                Exception? failure = LoadStoredFailure(Pem("CERTIFICATE", der));
+                return new WrapOutcome(DerNesting.IsWithin(der), failure?.GetType().Name ?? "loaded", failure?.InnerException?.GetType().Name ?? "none");
+            })
+            .TheTest
+            .ShouldPass<WrapOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the certificate passes the depth screen, so the parse is reached", outcome.PassesScreen);
+                because.ItsTrue($"the load throws InvalidOperationException ({outcome.Thrown})", outcome.Thrown == nameof(InvalidOperationException));
+                because.ItsTrue($"wrapping BouncyCastle's CertificateParsingException ({outcome.Inner})", outcome.Inner == "CertificateParsingException");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static Exception? LoadStoredFailure(string pem)
+    {
+        IProfileRepository repo = Substitute.For<IProfileRepository>();
+        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = "h", CertificateHashAlgorithm = "SHA256" });
+        repo.FindCertificateByHash("h").Returns(new CertificateData { Pem = pem, Hash = "h", HashAlgorithm = "SHA256" });
+        IActor actor = Substitute.For<IActor>();
+        actor.Handle.Returns("stored");
+        try
+        {
+            new CertificateManager(repo, null!).LoadRootCACertificate(actor);
+            return null;
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
+    }
+
+    private sealed record WrapOutcome(bool PassesScreen, string Thrown, string Inner);
+
+    private sealed record RoundTripOutcome(X509Certificate Created, X509Certificate Loaded);
+
+    private sealed record BoundedStackOutcome(int DerLength, string Result);
 
     private sealed record LeafVsCaOutcome(int RootBasicConstraints, int SignedBasicConstraints);
 }
