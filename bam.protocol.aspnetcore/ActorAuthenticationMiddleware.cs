@@ -125,21 +125,40 @@ public sealed class ActorAuthenticationMiddleware
     }
 
     /// <summary>
-    /// Lowers the server's own body limit to this one when it is higher and can still change, and wraps the body so a
-    /// read past the limit fails with 413 whether or not the server enforces one (a test host, or a limit already
-    /// fixed).
+    /// Lowers the server's own body limit toward this one when it is higher and can still change, and wraps the body so
+    /// a read past the limit fails with 413 whether or not the server enforces one (a test host, or a limit already
+    /// fixed). The wrapper is the exact bound on body bytes; the server's limit is a backstop on wire bytes.
     /// </summary>
     private BoundedRequestBodyStream BoundBody(HttpContext context)
     {
         IHttpMaxRequestBodySizeFeature? serverLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
-        if (serverLimit is not null && !serverLimit.IsReadOnly && (serverLimit.MaxRequestBodySize is null || serverLimit.MaxRequestBodySize > _maxRequestBodyBytes))
+        long target = ServerLimitFor(_maxRequestBodyBytes, context.Request.ContentLength);
+        if (serverLimit is not null && !serverLimit.IsReadOnly && (serverLimit.MaxRequestBodySize is null || serverLimit.MaxRequestBodySize > target))
         {
-            serverLimit.MaxRequestBodySize = _maxRequestBodyBytes;
+            serverLimit.MaxRequestBodySize = target;
         }
         BoundedRequestBodyStream body = new BoundedRequestBodyStream(context.Request.Body, _maxRequestBodyBytes);
         context.Request.Body = body;
         return body;
     }
+
+    /// <summary>
+    /// The least the server's own body limit is lowered to, for a body cap of <paramref name="maxRequestBodyBytes"/>.
+    /// With a declared length the server counts body bytes, so the cap itself. With none (chunked) Kestrel counts wire
+    /// bytes, chunk sizes, CRLFs and extensions included, so a body just under the cap would trip a limit of exactly the
+    /// cap (bam.protocol#188). Then the cap plus the larger of the cap and 64 KiB: room for the framing of any chunking
+    /// whose chunks carry 5 or more bytes, while the wrapper still bounds the body itself at exactly the cap.
+    /// </summary>
+    /// <param name="maxRequestBodyBytes">The configured body cap.</param>
+    /// <param name="declaredLength">The request's Content-Length, or null when it declares none.</param>
+    /// <returns>The server limit to lower to.</returns>
+    public static long ServerLimitFor(long maxRequestBodyBytes, long? declaredLength)
+    {
+        return declaredLength is null ? maxRequestBodyBytes + Math.Max(maxRequestBodyBytes, ChunkedFramingFloor) : maxRequestBodyBytes;
+    }
+
+    /// <summary>The least framing room a body with no declared length gets over the cap (<see cref="ServerLimitFor"/>).</summary>
+    public const long ChunkedFramingFloor = 64 * 1024;
 
     /// <summary>
     /// Runs the rest of the pipeline, then answers 413 if the body turned out to be over the limit and nothing has been

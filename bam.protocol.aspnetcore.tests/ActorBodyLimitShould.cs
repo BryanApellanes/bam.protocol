@@ -134,25 +134,36 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
     [UnitTest]
     public void LowerTheServersOwnLimitToTheConfiguredOne()
     {
-        When.A<ActorAuthenticationOptions>("gets an anonymous request on a server whose own limit is 30 MB, and one whose limit is smaller",
+        When.A<ActorAuthenticationOptions>("gets anonymous requests declaring a length and declaring none on a server whose own limit is 30 MB, and one on a server whose limit is smaller",
             () => Bounded,
             options =>
             {
                 ServerLimit high = new ServerLimit(30_000_000);
                 DefaultHttpContext highContext = Requests.WithEndpoint(new AnonymousAccessAttribute());
                 highContext.Features.Set<IHttpMaxRequestBodySizeFeature>(high);
+                highContext.Request.ContentLength = 0;
                 Run(highContext, options, readsBody: false, Verifier(out _));
+                ServerLimit chunked = new ServerLimit(30_000_000);
+                DefaultHttpContext chunkedContext = Requests.WithEndpoint(new AnonymousAccessAttribute());
+                chunkedContext.Features.Set<IHttpMaxRequestBodySizeFeature>(chunked);
+                chunkedContext.Request.ContentLength = null;
+                Run(chunkedContext, options, readsBody: false, Verifier(out _));
                 ServerLimit low = new ServerLimit(1024);
                 DefaultHttpContext lowContext = Requests.WithEndpoint(new AnonymousAccessAttribute());
                 lowContext.Features.Set<IHttpMaxRequestBodySizeFeature>(low);
+                lowContext.Request.ContentLength = null;
                 Run(lowContext, options, readsBody: false, Verifier(out _));
-                return new ServerLimitOutcome(high.MaxRequestBodySize, low.MaxRequestBodySize);
+                return new ServerLimitOutcome(high.MaxRequestBodySize, chunked.MaxRequestBodySize, low.MaxRequestBodySize,
+                    ActorAuthenticationMiddleware.ServerLimitFor(100L * 1024 * 1024, null));
             })
             .TheTest
             .ShouldPass<ServerLimitOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"a higher server limit is lowered to the configured one ({outcome.High})", outcome.High == Limit);
-                because.ItsTrue($"a lower one is kept ({outcome.Low})", outcome.Low == 1024);
+                because.ItsTrue($"with a declared length, a higher server limit is lowered to the configured one ({outcome.High})", outcome.High == Limit);
+                because.ItsTrue($"with none, to the limit plus room for chunk framing, at least 64 KiB ({outcome.Chunked}; bam.protocol#188)",
+                    outcome.Chunked == Limit + ActorAuthenticationMiddleware.ChunkedFramingFloor);
+                because.ItsTrue($"a large limit gets framing room equal to itself ({outcome.LargeChunked})", outcome.LargeChunked == 2L * 100 * 1024 * 1024);
+                because.ItsTrue($"a lower one is kept, and never raised ({outcome.Low})", outcome.Low == 1024);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -289,7 +300,7 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
 
     private sealed record RereadOutcome(int StatusCode, bool FirstMatches, bool SecondMatches);
 
-    private sealed record ServerLimitOutcome(long? High, long? Low);
+    private sealed record ServerLimitOutcome(long? High, long? Chunked, long? Low, long LargeChunked);
 
     private sealed record RangeOutcome(string Zero, string Negative, string OverMax, string AtMax, long Default);
 }
