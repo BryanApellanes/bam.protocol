@@ -28,7 +28,11 @@ namespace Bam.Protocol;
 /// counts. Reading further than a parser would only counts more, which is safe; stopping sooner is not.</item>
 /// <item>The segments of a constructed string are joined and the result scanned once, as one string, because a parser
 /// decodes the joined octets, and nesting can continue across a segment boundary. The segments' own nesting counts.</item>
-/// <item>Strings inside strings are scanned the same way. Every walk keeps its own stack.</item>
+/// <item>A constructed tagged element whose children are all <c>OCTET STRING</c>s is also scanned as their joined
+/// octets, because a parser reading it as an implicitly tagged <c>OCTET STRING</c> joins them.</item>
+/// <item>Strings inside strings are scanned the same way. Every walk keeps its own stack, and the bytes queued for
+/// scanning are bounded at 64 times the input, so scanning content more than once can't compound; past the bound the
+/// input is refused.</item>
 /// </list>
 /// </remarks>
 public static class DerNesting
@@ -55,7 +59,7 @@ public static class DerNesting
             return false;
         }
 
-        Queue<Carried> carried = new Queue<Carried>();
+        Scans carried = new Scans((64L * der.Length) + 4096);
         if (!StrictWithin(der, maximumDepth, carried))
         {
             return false;
@@ -63,7 +67,7 @@ public static class DerNesting
 
         while (carried.Count > 0)
         {
-            if (!LenientWithin(carried.Dequeue(), maximumDepth, carried))
+            if (!LenientWithin(carried.Next(), maximumDepth, carried))
             {
                 return false;
             }
@@ -73,7 +77,7 @@ public static class DerNesting
     }
 
     /// <summary>Walks the DER structure strictly, queuing every string's content for the lenient scan.</summary>
-    private static bool StrictWithin(ReadOnlyMemory<byte> der, int maximumDepth, Queue<Carried> carried)
+    private static bool StrictWithin(ReadOnlyMemory<byte> der, int maximumDepth, Scans carried)
     {
         Stack<Level> pending = new Stack<Level>();
         pending.Push(new Level(der, 0));
@@ -110,15 +114,25 @@ public static class DerNesting
                         // A constructed string, which DER forbids; a parser would decode its joined segments.
                         return false;
                     }
+                    if (tag.TagClass != TagClass.Universal && !AddTaggedString(contents.Span, 0, contents.Length, depth, carried))
+                    {
+                        return false;
+                    }
                     pending.Push(new Level(contents, depth));
                 }
                 else if (tag.TagClass == TagClass.Universal && tag.TagValue == (int)UniversalTagNumber.OctetString)
                 {
-                    carried.Enqueue(new Carried(contents, depth));
+                    if (!carried.TryAdd(contents, depth))
+                    {
+                        return false;
+                    }
                 }
                 else if (tag.TagClass == TagClass.Universal && tag.TagValue == (int)UniversalTagNumber.BitString && contents.Length > 1)
                 {
-                    carried.Enqueue(new Carried(contents.Slice(1), depth));
+                    if (!carried.TryAdd(contents.Slice(1), depth))
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -138,7 +152,7 @@ public static class DerNesting
     /// Scans carried content as a BER parser would descend it, counting depth from the carrying string's. Returns false
     /// only when the depth goes past the maximum.
     /// </summary>
-    private static bool LenientWithin(Carried scan, int maximumDepth, Queue<Carried> carried)
+    private static bool LenientWithin(Carried scan, int maximumDepth, Scans carried)
     {
         ReadOnlySpan<byte> data = scan.Contents.Span;
         // The end of each open constructed element: an offset for a definite length, -1 for an indefinite one.
@@ -177,14 +191,14 @@ public static class DerNesting
             if (header.Constructed && header.UniversalString)
             {
                 // The string's segments are read once, as the parser reads them, and the scan goes on after it.
-                Joined joined = JoinedSegments(data, position, header.Length, header.BitString);
+                Joined joined = JoinedSegments(data, position, header.Length, header.BitString, false);
                 if (depth + joined.Depth > maximumDepth)
                 {
                     return false;
                 }
-                if (joined.Octets.Length > 0)
+                if (joined.Octets.Length > 0 && !carried.TryAdd(joined.Octets, depth))
                 {
-                    carried.Enqueue(new Carried(joined.Octets, depth));
+                    return false;
                 }
                 if (!joined.Complete)
                 {
@@ -196,6 +210,10 @@ public static class DerNesting
 
             if (header.Constructed)
             {
+                if (!header.Universal && !AddTaggedString(data, position, header.Length, depth, carried))
+                {
+                    return false;
+                }
                 open.Push(header.Length < 0 ? -1 : position + (int)Math.Min(header.Length, data.Length - position));
                 continue;
             }
@@ -214,9 +232,9 @@ public static class DerNesting
                 {
                     content = content.Length > 1 ? content.Slice(1) : ReadOnlyMemory<byte>.Empty;
                 }
-                if (content.Length > 0)
+                if (content.Length > 0 && !carried.TryAdd(content, depth))
                 {
-                    carried.Enqueue(new Carried(content, depth));
+                    return false;
                 }
             }
 
@@ -229,7 +247,7 @@ public static class DerNesting
     /// way a parser builds its octets, and measures how deep its segments nest below it. Reading stops where the
     /// headers stop; what was joined by then is returned, and the result is not complete.
     /// </summary>
-    private static Joined JoinedSegments(ReadOnlySpan<byte> data, int start, long length, bool bitString)
+    private static Joined JoinedSegments(ReadOnlySpan<byte> data, int start, long length, bool bitString, bool octetStringsOnly)
     {
         List<byte> octets = new List<byte>();
         Stack<int> open = new Stack<int>();
@@ -247,7 +265,7 @@ public static class DerNesting
             if (position >= data.Length)
             {
                 // An indefinite length the data ends inside; a parser stops there too.
-                return new Joined(octets.ToArray(), deepest, position, false);
+                return new Joined(octets.ToArray(), deepest, position, false, true);
             }
 
             if (open.Peek() < 0 && position + 1 < data.Length && data[position] == 0 && data[position + 1] == 0)
@@ -260,10 +278,15 @@ public static class DerNesting
             int level = open.Count;
             if (!TryReadHeader(data, ref position, out Header header))
             {
-                return new Joined(octets.ToArray(), deepest, position, false);
+                return new Joined(octets.ToArray(), deepest, position, false, true);
             }
 
             deepest = Math.Max(deepest, level);
+            if (octetStringsOnly && (!header.UniversalString || header.BitString))
+            {
+                return new Joined(ReadOnlyMemory<byte>.Empty, deepest, position, false, false);
+            }
+
             if (header.Constructed)
             {
                 open.Push(header.Length < 0 ? -1 : position + (int)Math.Min(header.Length, data.Length - position));
@@ -272,7 +295,7 @@ public static class DerNesting
 
             if (header.Length < 0)
             {
-                return new Joined(octets.ToArray(), deepest, position, false);
+                return new Joined(octets.ToArray(), deepest, position, false, true);
             }
 
             int segment = (int)Math.Min(header.Length, data.Length - position);
@@ -284,7 +307,7 @@ public static class DerNesting
             position += segment;
         }
 
-        return new Joined(octets.ToArray(), deepest, position, true);
+        return new Joined(octets.ToArray(), deepest, position, true, true);
     }
 
     /// <summary>
@@ -351,7 +374,7 @@ public static class DerNesting
             }
         }
 
-        header = new Header(constructed, universalString, bitString, length);
+        header = new Header(constructed, universal, universalString, bitString, length);
         return true;
     }
 
@@ -373,7 +396,49 @@ public static class DerNesting
 
     private readonly record struct Carried(ReadOnlyMemory<byte> Contents, int Depth);
 
-    private readonly record struct Joined(ReadOnlyMemory<byte> Octets, int Depth, int End, bool Complete);
+    private readonly record struct Joined(ReadOnlyMemory<byte> Octets, int Depth, int End, bool Complete, bool IsString);
 
-    private readonly record struct Header(bool Constructed, bool UniversalString, bool BitString, long Length);
+    /// <summary>
+    /// Queues the joined octets of a constructed tagged element whose children are all <c>OCTET STRING</c>s: a parser
+    /// reading it as an implicitly tagged <c>OCTET STRING</c> joins them, and nesting can continue across the joins. Its
+    /// children are still scanned one by one as well, since a parser reading the tag explicitly sees them that way.
+    /// </summary>
+    private static bool AddTaggedString(ReadOnlySpan<byte> data, int start, long length, int depth, Scans carried)
+    {
+        Joined joined = JoinedSegments(data, start, length, false, true);
+        return !joined.IsString || joined.Octets.Length == 0 || carried.TryAdd(joined.Octets, depth);
+    }
+
+    /// <summary>
+    /// The string contents waiting to be scanned, and a bound on how many bytes may be queued in all: content can be
+    /// scanned more than once (as one string and as its segments), and the bound keeps that from compounding.
+    /// </summary>
+    private sealed class Scans
+    {
+        private readonly Queue<Carried> _pending = new Queue<Carried>();
+        private long _remaining;
+
+        public Scans(long budget)
+        {
+            _remaining = budget;
+        }
+
+        public int Count => _pending.Count;
+
+        public Carried Next() => _pending.Dequeue();
+
+        /// <summary>Queues content for scanning; false, so the input is refused, once the budget is spent.</summary>
+        public bool TryAdd(ReadOnlyMemory<byte> contents, int depth)
+        {
+            _remaining -= contents.Length;
+            if (_remaining < 0)
+            {
+                return false;
+            }
+            _pending.Enqueue(new Carried(contents, depth));
+            return true;
+        }
+    }
+
+    private readonly record struct Header(bool Constructed, bool Universal, bool UniversalString, bool BitString, long Length);
 }

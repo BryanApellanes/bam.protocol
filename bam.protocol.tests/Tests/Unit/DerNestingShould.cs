@@ -101,7 +101,7 @@ public class DerNestingShould : UnitTestMenuContainer
     public void RefuseNestingAParserReadsPastTheScan()
     {
         // Round 2 of the #204 review: each of these got past the screen, and the first two then overflowed BouncyCastle.
-        When.A<DerNestingShould>("checks a constructed OCTET STRING, an extension of 200 string segments nesting 5,000 levels between them, a five-byte tag number before 5,000 levels, a length running past the data before 40 levels, a five-octet length before 5,000 and 40 levels in an extension and before 5,000 in the key bits, and a constructed string at the top",
+        When.A<DerNestingShould>("checks a constructed OCTET STRING, an extension of 200 string segments nesting 5,000 levels between them, a five-byte tag number before 5,000 levels, a length running past the data before 40 levels, a five-octet length before 5,000 and 40 levels in an extension and before 5,000 in the key bits, a tagged element of OCTET STRINGs nesting 5,000 levels between them in an extension and in the structure, and a constructed string at the top",
             () => this,
             _ => new ParserParityOutcome(
                 DerNesting.IsWithin(new byte[] { 0x30, 0x06, 0x24, 0x04, 0x04, 0x02, 0x05, 0x00 }),
@@ -113,6 +113,8 @@ public class DerNestingShould : UnitTestMenuContainer
                 DerNesting.IsWithin(CertificateWithKeyBits(FiveOctetLength(5_000))),
                 CertificateManager.CertificateDer(Pem(CertificateWithExtension(FiveOctetLength(5_000)))) is null,
                 CertificateManager.CertificateDer(Pem(CertificateWithKeyBits(FiveOctetLength(5_000)))) is null,
+                DerNesting.IsWithin(CertificateWithExtension(TaggedSegments(500, 10, indefinite: true))),
+                DerNesting.IsWithin(Concat(new byte[] { 0x30, 0x82, 0x28, 0xA4 }, TaggedSegments(200, 25, indefinite: false))),
                 DerNesting.IsWithin(CertificateWithExtension(SegmentedString(2, 2)))))
             .TheTest
             .ShouldPass<ParserParityOutcome>((because, outcome) =>
@@ -126,6 +128,8 @@ public class DerNestingShould : UnitTestMenuContainer
                 because.ItsTrue("nor in the public key bits, which BouncyCastle decodes later on the caller's stack", !outcome.FiveOctetLengthInKey);
                 because.ItsTrue("CertificateDer refuses the extension case", outcome.CertificateDerRefusesExtension);
                 because.ItsTrue("CertificateDer refuses the key-bits case", outcome.CertificateDerRefusesKey);
+                because.ItsTrue("a tagged element's OCTET STRING children are joined, as an implicit-tag parse joins them (in an extension)", !outcome.TaggedJoinInExtension);
+                because.ItsTrue("and in the DER structure", !outcome.TaggedJoinInStructure);
                 because.ItsTrue("4 levels split across 2 segments pass", outcome.SegmentedShallow);
             })
             .SoBeHappy()
@@ -149,6 +153,7 @@ public class DerNestingShould : UnitTestMenuContainer
                     Concat(new byte[] { 0xBF, 0x81, 0x80, 0x80, 0x80, 0x00, 0x80 }, IndefiniteSequences(5_000)),
                     Concat(new byte[] { 0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF }, IndefiniteSequences(5_000)),
                     FiveOctetLength(40), FiveOctetLength(5_000),
+                    TaggedSegments(500, 10, indefinite: true), TaggedSegments(2, 2, indefinite: true),
                     NestedSequences(20), NestedSequences(4_000),
                 };
                 List<byte[]> certificates = new List<byte[]>();
@@ -247,6 +252,23 @@ public class DerNestingShould : UnitTestMenuContainer
         return certificate.RawData;
     }
 
+    /// <summary>
+    /// A constructed [0] holding <paramref name="segments"/> OCTET STRINGs, each of <paramref name="levelsPerSegment"/>
+    /// indefinite SEQUENCE headers, so the nesting runs across them once joined; indefinite or a two-byte definite length.
+    /// </summary>
+    internal static byte[] TaggedSegments(int segments, int levelsPerSegment, bool indefinite)
+    {
+        byte[] segment = Concat(new byte[] { 0x04, (byte)(levelsPerSegment * 2) }, IndefiniteSequences(levelsPerSegment));
+        byte[] children = new byte[segments * segment.Length];
+        for (int index = 0; index < segments; index++)
+        {
+            segment.CopyTo(children, index * segment.Length);
+        }
+        return indefinite
+            ? Concat(Concat(new byte[] { 0xA0, 0x80 }, children), new byte[] { 0x00, 0x00 })
+            : Concat(new byte[] { 0xA0, 0x82, (byte)(children.Length >> 8), (byte)children.Length }, children);
+    }
+
     private static string Pem(byte[] der) => new string(PemEncoding.Write("CERTIFICATE", der));
 
     private static byte[] Concat(byte[] first, byte[] second)
@@ -333,7 +355,7 @@ public class DerNestingShould : UnitTestMenuContainer
 
     private sealed record DepthOutcome(bool AtLimit, bool PastLimit, bool VeryDeep, bool DeepInsideOctetString, bool DeepThenJunkInsideOctetString, bool ShallowInsideOctetString, bool Trailing, bool IndefiniteLength, bool Empty);
 
-    private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool FiveOctetLengthDeep, bool FiveOctetLengthForty, bool FiveOctetLengthInKey, bool CertificateDerRefusesExtension, bool CertificateDerRefusesKey, bool SegmentedShallow);
+    private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool FiveOctetLengthDeep, bool FiveOctetLengthForty, bool FiveOctetLengthInKey, bool CertificateDerRefusesExtension, bool CertificateDerRefusesKey, bool TaggedJoinInExtension, bool TaggedJoinInStructure, bool SegmentedShallow);
 
     private sealed record GuardOutcome(int Checked, int Passed, int ParsedCleanly, bool RealCertificate);
 
