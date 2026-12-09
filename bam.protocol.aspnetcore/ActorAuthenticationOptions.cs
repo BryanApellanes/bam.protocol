@@ -96,8 +96,10 @@ public sealed record ActorAuthenticationOptions
     /// The largest request body <see cref="ActorAuthenticationMiddleware"/> lets through, in bytes, on every request it
     /// gates, anonymous routes included. A larger <c>Content-Length</c> is refused with 413 before the body is read,
     /// and a body without one is cut off with 413 once it passes the limit, so neither buffering nor the request
-    /// proof's digest reads more than this (bam.protocol#126). It also lowers the server's own limit
-    /// (<c>IHttpMaxRequestBodySizeFeature</c>) when that is higher. Defaults to 1 MiB. Must be positive and at most
+    /// proof's digest reads more than this (bam.protocol#126). It also sets the server's own limit
+    /// (<c>IHttpMaxRequestBodySizeFeature</c>) to <see cref="ActorAuthenticationMiddleware.ServerLimitFor"/>: lowered
+    /// when that is higher, and raised when nothing earlier in the pipeline set it
+    /// (<see cref="ActorAuthenticationMiddleware.ShouldSetServerLimit"/>, bam.protocol#187). Defaults to 1 MiB. Must be positive and at most
     /// <see cref="MaximumRequestBodyBytesLimit"/>; anything else refuses start-up.
     /// </summary>
     public long MaxRequestBodyBytes { get; init; } = 1024 * 1024;

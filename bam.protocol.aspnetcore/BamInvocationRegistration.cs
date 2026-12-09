@@ -41,7 +41,8 @@ public static class BamInvocationRegistration
     /// <paramref name="dispatchRegistry"/>, whose type list also holds everything it has constructed.
     /// </remarks>
     /// <exception cref="ArgumentException">
-    /// <see cref="BamInvocationOptions.InvocableTypes"/> is null or empty, or lists a type that is not registered.
+    /// <see cref="BamInvocationOptions.InvocableTypes"/> is null or empty, or lists a type that is not registered; or
+    /// <see cref="BamInvocationOptions.MaxBodyBytes"/> is not positive or is over 100 MiB.
     /// </exception>
     /// <exception cref="InvalidOperationException">The bridge was already added to <paramref name="services"/>.</exception>
     public static IServiceCollection AddBamInvocation(this IServiceCollection services, ServiceRegistry dispatchRegistry, BamInvocationOptions options)
@@ -59,6 +60,12 @@ public static class BamInvocationRegistration
         if (effective.InvocableTypes is null || effective.InvocableTypes.Count == 0)
         {
             throw new ArgumentException("BamInvocationOptions.InvocableTypes must list every type the bridge may dispatch to; the allow-list is never derived from the registry.", nameof(options));
+        }
+
+        string? sizeProblem = effective.MaxBodyBytesProblem();
+        if (sizeProblem is not null)
+        {
+            throw new ArgumentException(sizeProblem, nameof(options));
         }
 
         AmbientActorContext ambient = new AmbientActorContext();
