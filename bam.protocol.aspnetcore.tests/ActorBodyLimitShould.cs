@@ -6,6 +6,8 @@ using Bam.Test;
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Options;
 
 namespace Bam.Protocol.AspNetCore.Tests;
 
@@ -170,6 +172,54 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RaiseTheServersLimitOnlyWhenNothingEarlierSetIt()
+    {
+        // bam.protocol#187: a cap above the server-wide limit used to get Kestrel's 413 below the cap.
+        When.A<ActorAuthenticationOptions>("gets anonymous requests on a server whose own limit is 8 KiB, below the 16 KiB cap: at that limit declared and chunked, at a lower limit an earlier middleware set, and through the constructor that doesn't know the server's limit",
+            () => Bounded,
+            options =>
+            {
+                const long ServerWide = 8 * 1024;
+                IOptions<KestrelServerOptions> kestrel = Options.Create(new KestrelServerOptions());
+                kestrel.Value.Limits.MaxRequestBodySize = ServerWide;
+                return new RaiseOutcome(
+                    LimitAfter(options, kestrel, ServerWide, 12 * 1024),
+                    LimitAfter(options, kestrel, ServerWide, null),
+                    LimitAfter(options, kestrel, 4 * 1024, 2 * 1024),
+                    LimitAfter(options, null, ServerWide, 12 * 1024),
+                    ActorAuthenticationMiddleware.ShouldSetServerLimit(null, null, Limit),
+                    ActorAuthenticationMiddleware.ShouldSetServerLimit(Limit, Limit, Limit));
+            })
+            .TheTest
+            .ShouldPass<RaiseOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"with a declared length, the server-wide limit is raised to the cap ({outcome.Declared})", outcome.Declared == Limit);
+                because.ItsTrue($"with none, to the cap plus framing room ({outcome.Chunked})", outcome.Chunked == ActorAuthenticationMiddleware.ServerLimitFor(Limit, null));
+                because.ItsTrue($"a limit an earlier middleware set is kept ({outcome.SetEarlier})", outcome.SetEarlier == 4 * 1024);
+                because.ItsTrue($"without the server's settings nothing is raised ({outcome.Unknown})", outcome.Unknown == 8 * 1024);
+                because.ItsTrue("an unlimited request is still lowered", outcome.UnlimitedLowered);
+                because.ItsTrue("a limit already at the target is left alone", !outcome.AtTargetSet);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static long? LimitAfter(ActorAuthenticationOptions options, IOptions<KestrelServerOptions>? kestrel, long current, long? declaredLength)
+    {
+        ServerLimit limit = new ServerLimit(current);
+        DefaultHttpContext context = Requests.WithEndpoint(new AnonymousAccessAttribute());
+        context.Features.Set<IHttpMaxRequestBodySizeFeature>(limit);
+        context.Request.ContentLength = declaredLength;
+        context.Response.Body = new MemoryStream();
+        RequestDelegate next = _ => Task.CompletedTask;
+        ActorAuthenticationMiddleware middleware = kestrel is null
+            ? new ActorAuthenticationMiddleware(next, options)
+            : new ActorAuthenticationMiddleware(next, options, kestrel);
+        middleware.InvokeAsync(context, Verifier(out _), new AnonymousActorProvider(), Everyone).GetAwaiter().GetResult();
+        return limit.MaxRequestBodySize;
+    }
+
+    [UnitTest]
     public void RefuseALimitOutOfRange()
     {
         When.A<ActorAuthenticationOptions>("builds the middleware with limits of 0, -1, the maximum plus one, and the maximum",
@@ -295,6 +345,8 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
 
         public long? MaxRequestBodySize { get; set; }
     }
+
+    private sealed record RaiseOutcome(long? Declared, long? Chunked, long? SetEarlier, long? Unknown, bool UnlimitedLowered, bool AtTargetSet);
 
     private sealed record BodyOutcome(bool NextCalled, int StatusCode, long SourceBytesRead, string ResponseBody);
 

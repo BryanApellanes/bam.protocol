@@ -87,6 +87,35 @@ public partial class ActorBodyLimitShould
     }
 
     [UnitTest]
+    public void GetABodyOverKestrelsLimitButUnderTheCapThroughOnARealHost()
+    {
+        // bam.protocol#187: Kestrel's own limit (8 KiB here, standing in for its 30,000,000-byte default) used to
+        // answer 413 below a larger cap. A limit an earlier middleware pinned is still kept.
+        When.A<ActorAuthenticationOptions>("is registered with a 16 KiB cap on Kestrel limited to 8 KiB, and /actor/token gets 12 KiB of JSON declared and chunked, then the same on a host whose earlier middleware pins 8 KiB",
+            () => new ActorAuthenticationOptions { Enabled = true, OpenEnrollment = true, ClientTokenAudience = Audience, MaxRequestBodyBytes = Limit },
+            options =>
+            {
+                const long KestrelLimit = 8 * 1024;
+                byte[] json = Encoding.UTF8.GetBytes("{\"ClientToken\":\"" + new string('a', 12 * 1024) + "\"}");
+                RaisedOutcome raised = HostAsync(options, async client => new RaisedOutcome(
+                    await PostAsync(client, json, chunked: false),
+                    await PostAsync(client, json, chunked: true),
+                    null), kestrelLimit: KestrelLimit).GetAwaiter().GetResult();
+                HostAnswer pinned = HostAsync(options, client => PostAsync(client, json, chunked: false), kestrelLimit: KestrelLimit, pinnedLimit: KestrelLimit).GetAwaiter().GetResult();
+                return raised with { Pinned = pinned };
+            })
+            .TheTest
+            .ShouldPass<RaisedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a declared body over Kestrel's limit but under the cap is not refused for size ({outcome.Declared})", outcome.Declared.Status != 413);
+                because.ItsTrue($"nor is a chunked one ({outcome.Chunked})", outcome.Chunked.Status != 413);
+                because.ItsTrue($"a limit an earlier middleware pinned still answers 413 ({outcome.Pinned})", outcome.Pinned?.Status == 413);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void BoundTheProofDigestWithoutTheMiddleware()
     {
         EccKeyPair pair = TestKeys.NewEcc();
@@ -277,13 +306,17 @@ public partial class ActorBodyLimitShould
         return new HostAnswer((int)response.StatusCode, await response.Content.ReadAsStringAsync());
     }
 
-    private static async Task<T> HostAsync<T>(ActorAuthenticationOptions options, Func<HttpClient, Task<T>> calls)
+    private static async Task<T> HostAsync<T>(ActorAuthenticationOptions options, Func<HttpClient, Task<T>> calls, long? kestrelLimit = null, long? pinnedLimit = null)
     {
         InMemoryNamedKeyStorage storage = new InMemoryNamedKeyStorage();
         storage.SaveNamedKey(options.ServerKeyName, TestKeys.PairPem(TestKeys.NewEcc()));
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
+        if (kestrelLimit is not null)
+        {
+            builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = kestrelLimit);
+        }
         builder.Logging.ClearProviders();
         builder.Services.AddSingleton<IPublicKeySetResolver>(new FakeKeySetResolver());
         builder.Services.AddSingleton<IPublicKeySetRegistrar>(new FakeKeySetRegistrar());
@@ -292,6 +325,15 @@ public partial class ActorBodyLimitShould
         builder.Services.AddActorAuthentication(options);
         WebApplication app = builder.Build();
         app.UseRouting();
+        if (pinnedLimit is not null)
+        {
+            // An earlier middleware choosing the request's limit, as bamgateway's per-route limits do.
+            app.Use((context, next) =>
+            {
+                context.Features.GetRequiredFeature<IHttpMaxRequestBodySizeFeature>().MaxRequestBodySize = pinnedLimit;
+                return next(context);
+            });
+        }
         app.UseActorAuthentication();
         app.MapActorToken();
         await app.StartAsync();
@@ -317,6 +359,8 @@ public partial class ActorBodyLimitShould
     public sealed record NamedPayload(string Name);
 
     private sealed record HostAnswer(int Status, string Body);
+
+    private sealed record RaisedOutcome(HostAnswer Declared, HostAnswer Chunked, HostAnswer? Pinned);
 
     private sealed record HostOutcome(HostAnswer Declared, HostAnswer Chunked, HostAnswer Small);
 

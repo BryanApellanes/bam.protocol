@@ -24,9 +24,22 @@ public sealed record BamInvocationOptions
 
     /// <summary>
     /// Gets the largest request body the endpoint reads, in bytes; a larger body answers 413 before anything is
-    /// deserialized. Default <see cref="DefaultMaxBodyBytes"/>.
+    /// deserialized. Default <see cref="DefaultMaxBodyBytes"/>. Must be positive and at most
+    /// <see cref="ActorAuthenticationOptions.MaximumRequestBodyBytesLimit"/>;
+    /// <see cref="BamInvocationRegistration.AddBamInvocation"/> refuses anything else (bam.protocol#187).
     /// </summary>
     public long MaxBodyBytes { get; init; } = DefaultMaxBodyBytes;
+
+    /// <summary>
+    /// Describes what is wrong with <see cref="MaxBodyBytes"/>, or returns null when it is in range.
+    /// </summary>
+    /// <returns>The problem, or null.</returns>
+    public string? MaxBodyBytesProblem()
+    {
+        return MaxBodyBytes <= 0 || MaxBodyBytes > ActorAuthenticationOptions.MaximumRequestBodyBytesLimit
+            ? $"BamInvocationOptions.MaxBodyBytes must be positive and at most {ActorAuthenticationOptions.MaximumRequestBodyBytesLimit} bytes (100 MiB); it is {MaxBodyBytes}."
+            : null;
+    }
 
     /// <summary>
     /// Gets the exact types the bridge may dispatch to. Required: <see cref="BamInvocationRegistration.AddBamInvocation"/>

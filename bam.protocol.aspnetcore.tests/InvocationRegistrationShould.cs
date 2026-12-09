@@ -260,6 +260,45 @@ public class BamInvocationRegistrationShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseAnInvocationLimitOutOfRange()
+    {
+        // bam.protocol#187: 0 or a negative limit would answer 413 to every body; one over 100 MiB can never be met,
+        // since the actor cap that must be at least as large stops there.
+        When.A<ServiceRegistry>("adds the bridge with an invocation limit of 0, -1, 1, 100 MiB and 100 MiB + 1",
+            DispatchRegistry,
+            (registry) => new LimitRangeOutcome(
+                AddWithLimit(registry, 0),
+                AddWithLimit(DispatchRegistry(), -1),
+                AddWithLimit(DispatchRegistry(), 1),
+                AddWithLimit(DispatchRegistry(), ActorAuthenticationOptions.MaximumRequestBodyBytesLimit),
+                AddWithLimit(DispatchRegistry(), ActorAuthenticationOptions.MaximumRequestBodyBytesLimit + 1)))
+            .TheTest
+            .ShouldPass<LimitRangeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"0 is refused ({outcome.Zero})", outcome.Zero?.Contains("BamInvocationOptions.MaxBodyBytes", StringComparison.Ordinal) == true);
+                because.ItsTrue($"-1 is refused ({outcome.Negative})", outcome.Negative?.Contains("BamInvocationOptions.MaxBodyBytes", StringComparison.Ordinal) == true);
+                because.ItsTrue($"1 is accepted ({outcome.One})", outcome.One is null);
+                because.ItsTrue($"100 MiB is accepted ({outcome.Maximum})", outcome.Maximum is null);
+                because.ItsTrue($"100 MiB + 1 is refused ({outcome.OverMaximum})", outcome.OverMaximum?.Contains("BamInvocationOptions.MaxBodyBytes", StringComparison.Ordinal) == true);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static string? AddWithLimit(ServiceRegistry registry, long limit)
+    {
+        try
+        {
+            new ServiceCollection().AddBamInvocation(registry, new BamInvocationOptions { InvocableTypes = Invocable, MaxBodyBytes = limit });
+            return null;
+        }
+        catch (ArgumentException ex)
+        {
+            return ex.Message;
+        }
+    }
+
     private static string? MapWithCaps(ServiceRegistry registry, long? actorCap, long? invocationLimit)
     {
         ActorAuthenticationOptions actor = actorCap is null ? ClientSigned : new ActorAuthenticationOptions
@@ -292,6 +331,8 @@ public class BamInvocationRegistrationShould : UnitTestMenuContainer
     }
 
     private sealed record RegistrationOutcome(bool Handler, bool Resolver, string? Pattern, long? MaxBodyBytes, bool SameRegistry, bool AmbientInRegistry, bool SharedAmbient, bool PresetKept, string? SecondAdd);
+
+    private sealed record LimitRangeOutcome(string? Zero, string? Negative, string? One, string? Maximum, string? OverMaximum);
 
     private sealed record BodyCapOutcome(string? Below, string? Equal, string? Above, string? Defaults);
 
