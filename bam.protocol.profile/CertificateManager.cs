@@ -2,6 +2,7 @@ using Bam.Encryption;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using Org.BouncyCastle.X509;
 
@@ -98,13 +99,44 @@ public class CertificateManager : ICertificateManager
     private static X509Certificate ParseCertificate(string pem)
     {
         byte[] der = CertificateDer(pem) ?? throw new InvalidOperationException(MalformedStoredCertificate);
-        X509CertificateParser parser = new X509CertificateParser();
-        X509Certificate? certificate = parser.ReadCertificate(der);
+        X509Certificate? certificate = ReadOnBoundedStack(der);
         // The parser takes the first certificate out of a PKCS#7 bundle; what it read must be exactly the stored bytes.
         if (certificate is null || !certificate.GetEncoded().AsSpan().SequenceEqual(der))
         {
             throw new InvalidOperationException(MalformedStoredCertificate);
         }
+        return certificate;
+    }
+
+    /// <summary>
+    /// The stack BouncyCastle parses a stored certificate on. <see cref="MaximumPemLength"/> bounds the DER to about
+    /// 12,000 bytes, so nesting to about 6,000 levels at two bytes a level; this stack holds that, so the parse survives
+    /// even nesting <see cref="DerNesting"/> failed to refuse (bam.protocol#204 review).
+    /// </summary>
+    internal const int ParseStackBytes = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Parses <paramref name="der"/> with BouncyCastle on a thread whose stack is <see cref="ParseStackBytes"/>, and
+    /// rethrows whatever the parse threw.
+    /// </summary>
+    internal static X509Certificate? ReadOnBoundedStack(byte[] der)
+    {
+        X509Certificate? certificate = null;
+        ExceptionDispatchInfo? failure = null;
+        Thread thread = new Thread(() =>
+        {
+            try
+            {
+                certificate = new X509CertificateParser().ReadCertificate(der);
+            }
+            catch (Exception exception)
+            {
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
+        }, ParseStackBytes);
+        thread.Start();
+        thread.Join();
+        failure?.Throw();
         return certificate;
     }
 

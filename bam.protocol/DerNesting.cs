@@ -10,21 +10,29 @@ namespace Bam.Protocol;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The element itself is read strictly: exactly one DER element, nothing after it, and every constructed element inside
-/// it DER as well. Its depth counts, the outermost element being level 1.
+/// The element itself is read strictly: exactly one DER element, nothing after it, every constructed element inside it
+/// DER as well, and no constructed strings (DER encodes every string primitively). Its depth counts, the outermost
+/// element being level 1.
 /// </para>
 /// <para>
 /// The content of every <c>OCTET STRING</c> and <c>BIT STRING</c> is scanned too, because certificate extensions carry
 /// their values that way and BouncyCastle decodes some of them eagerly, with rules that accept BER. That scan is
-/// lenient on purpose: it reads tag and length headers the way a BER parser descends (indefinite lengths, long-form
-/// lengths that aren't minimal) and counts the depth reached, continuing from the string's own depth. Content that
-/// stops reading as headers ends its own scan only, since a parser stops there too, but depth reached before that point
-/// counts. Strings inside strings are scanned the same way. Every walk keeps its own stack.
+/// lenient on purpose and counts the depth reached, continuing from the string's own depth:
 /// </para>
+/// <list type="bullet">
+/// <item>It reads headers at least as far as a BER parser does: indefinite lengths, long-form lengths that aren't
+/// minimal, and tag numbers of any length. A definite length that runs past the data is read as running to its end.</item>
+/// <item>It stops only where a BER parser must also stop before descending: a header cut off by the end of the data, a
+/// length of more than four bytes, or an indefinite length on a primitive element. Depth reached before that point
+/// counts. Reading further than a parser would only counts more, which is safe; stopping sooner is not.</item>
+/// <item>The segments of a constructed string are joined and the result scanned once, as one string, because a parser
+/// decodes the joined octets, and nesting can continue across a segment boundary. The segments' own nesting counts.</item>
+/// <item>Strings inside strings are scanned the same way. Every walk keeps its own stack.</item>
+/// </list>
 /// </remarks>
 public static class DerNesting
 {
-    /// <summary>A depth no certificate needs: real ones nest under 12 levels, encapsulated extension values included.</summary>
+    /// <summary>A depth no certificate needs: certificates nest only a few levels deep, extension values included.</summary>
     public const int DefaultMaximumDepth = 32;
 
     /// <summary>
@@ -96,6 +104,11 @@ public static class DerNesting
                 ReadOnlyMemory<byte> contents = encoded.Slice(contentOffset, contentLength);
                 if (tag.IsConstructed)
                 {
+                    if (tag.TagClass == TagClass.Universal && !IsConstructedUniversal(tag.TagValue))
+                    {
+                        // A constructed string, which DER forbids; a parser would decode its joined segments.
+                        return false;
+                    }
                     pending.Push(new Level(contents, depth));
                 }
                 else if (tag.TagClass == TagClass.Universal && tag.TagValue == (int)UniversalTagNumber.OctetString)
@@ -112,9 +125,17 @@ public static class DerNesting
         return true;
     }
 
+    /// <summary>The universal types DER encodes constructed: SEQUENCE, SET, EXTERNAL, EMBEDDED PDV, CHARACTER STRING.</summary>
+    private static bool IsConstructedUniversal(int tagValue) =>
+        tagValue == (int)UniversalTagNumber.Sequence
+        || tagValue == (int)UniversalTagNumber.Set
+        || tagValue == (int)UniversalTagNumber.External
+        || tagValue == (int)UniversalTagNumber.Embedded
+        || tagValue == (int)UniversalTagNumber.UnrestrictedCharacterString;
+
     /// <summary>
     /// Scans carried content as a BER parser would descend it, counting depth from the carrying string's. Returns false
-    /// only when the depth goes past the maximum; anything that stops reading as headers ends this scan.
+    /// only when the depth goes past the maximum.
     /// </summary>
     private static bool LenientWithin(Carried scan, int maximumDepth, Queue<Carried> carried)
     {
@@ -141,7 +162,7 @@ public static class DerNesting
                 continue;
             }
 
-            if (!TryReadHeader(data, ref position, out bool constructed, out bool universalString, out bool bitString, out long length))
+            if (!TryReadHeader(data, ref position, out Header header))
             {
                 return true;
             }
@@ -152,32 +173,43 @@ public static class DerNesting
                 return false;
             }
 
-            if (constructed)
+            if (header.Constructed && header.UniversalString)
             {
-                if (length < 0)
+                // The string's segments are read once, as the parser reads them, and the scan goes on after it.
+                Joined joined = JoinedSegments(data, position, header.Length, header.BitString);
+                if (depth + joined.Depth > maximumDepth)
                 {
-                    open.Push(-1);
+                    return false;
                 }
-                else if (length <= data.Length - position)
+                if (joined.Octets.Length > 0)
                 {
-                    open.Push(position + (int)length);
+                    carried.Enqueue(new Carried(joined.Octets, depth));
                 }
-                else
+                if (!joined.Complete)
                 {
                     return true;
                 }
+                position = joined.End;
                 continue;
             }
 
-            if (length < 0 || length > data.Length - position)
+            if (header.Constructed)
             {
+                open.Push(header.Length < 0 ? -1 : position + (int)Math.Min(header.Length, data.Length - position));
+                continue;
+            }
+
+            if (header.Length < 0)
+            {
+                // An indefinite length on a primitive element: a parser refuses it before going further.
                 return true;
             }
 
-            if (universalString)
+            int length = (int)Math.Min(header.Length, data.Length - position);
+            if (header.UniversalString)
             {
-                ReadOnlyMemory<byte> content = scan.Contents.Slice(position, (int)length);
-                if (bitString)
+                ReadOnlyMemory<byte> content = scan.Contents.Slice(position, length);
+                if (header.BitString)
                 {
                     content = content.Length > 1 ? content.Slice(1) : ReadOnlyMemory<byte>.Empty;
                 }
@@ -187,27 +219,90 @@ public static class DerNesting
                 }
             }
 
-            position += (int)length;
+            position += length;
         }
     }
 
-    /// <summary>Reads one BER tag and length header; a length of -1 is indefinite.</summary>
-    private static bool TryReadHeader(ReadOnlySpan<byte> data, ref int position, out bool constructed, out bool universalString, out bool bitString, out long length)
+    /// <summary>
+    /// Joins the primitive segments of the constructed string whose contents start at <paramref name="start"/>, the
+    /// way a parser builds its octets, and measures how deep its segments nest below it. Reading stops where the
+    /// headers stop; what was joined by then is returned, and the result is not complete.
+    /// </summary>
+    private static Joined JoinedSegments(ReadOnlySpan<byte> data, int start, long length, bool bitString)
     {
-        constructed = false;
-        universalString = false;
-        bitString = false;
-        length = 0;
+        List<byte> octets = new List<byte>();
+        Stack<int> open = new Stack<int>();
+        open.Push(length < 0 ? -1 : start + (int)Math.Min(length, data.Length - start));
+        int position = start;
+        int deepest = 0;
+        while (open.Count > 0)
+        {
+            if (open.Peek() >= 0 && position >= open.Peek())
+            {
+                open.Pop();
+                continue;
+            }
 
+            if (position >= data.Length)
+            {
+                // An indefinite length the data ends inside; a parser stops there too.
+                return new Joined(octets.ToArray(), deepest, position, false);
+            }
+
+            if (open.Peek() < 0 && position + 1 < data.Length && data[position] == 0 && data[position + 1] == 0)
+            {
+                open.Pop();
+                position += 2;
+                continue;
+            }
+
+            int level = open.Count;
+            if (!TryReadHeader(data, ref position, out Header header))
+            {
+                return new Joined(octets.ToArray(), deepest, position, false);
+            }
+
+            deepest = Math.Max(deepest, level);
+            if (header.Constructed)
+            {
+                open.Push(header.Length < 0 ? -1 : position + (int)Math.Min(header.Length, data.Length - position));
+                continue;
+            }
+
+            if (header.Length < 0)
+            {
+                return new Joined(octets.ToArray(), deepest, position, false);
+            }
+
+            int segment = (int)Math.Min(header.Length, data.Length - position);
+            int skip = bitString && segment > 0 ? 1 : 0;
+            for (int index = position + skip; index < position + segment; index++)
+            {
+                octets.Add(data[index]);
+            }
+            position += segment;
+        }
+
+        return new Joined(octets.ToArray(), deepest, position, true);
+    }
+
+    /// <summary>
+    /// Reads one BER tag and length header, accepting at least what a BER parser accepts; a length of -1 is indefinite.
+    /// Fails only when the header is cut off, or its length takes more than four bytes.
+    /// </summary>
+    private static bool TryReadHeader(ReadOnlySpan<byte> data, ref int position, out Header header)
+    {
+        header = default;
         byte first = data[position++];
-        constructed = (first & 0x20) != 0;
+        bool constructed = (first & 0x20) != 0;
         int tagNumber = first & 0x1F;
         if (tagNumber == 0x1F)
         {
-            int tagBytes = 0;
+            // A high tag number, of any length; it names no universal type this scan treats specially.
+            tagNumber = -1;
             while (true)
             {
-                if (position >= data.Length || ++tagBytes > 4)
+                if (position >= data.Length)
                 {
                     return false;
                 }
@@ -219,8 +314,8 @@ public static class DerNesting
         }
 
         bool universal = (first & 0xC0) == 0;
-        universalString = universal && (tagNumber == (int)UniversalTagNumber.OctetString || tagNumber == (int)UniversalTagNumber.BitString);
-        bitString = universal && tagNumber == (int)UniversalTagNumber.BitString;
+        bool bitString = universal && tagNumber == (int)UniversalTagNumber.BitString;
+        bool universalString = bitString || (universal && tagNumber == (int)UniversalTagNumber.OctetString);
 
         if (position >= data.Length)
         {
@@ -228,28 +323,31 @@ public static class DerNesting
         }
 
         byte lengthByte = data[position++];
+        long length;
         if (lengthByte == 0x80)
         {
             length = -1;
-            return true;
         }
-
-        if (lengthByte < 0x80)
+        else if (lengthByte < 0x80)
         {
             length = lengthByte;
-            return true;
+        }
+        else
+        {
+            int count = lengthByte & 0x7F;
+            if (count > 4 || position + count > data.Length)
+            {
+                return false;
+            }
+
+            length = 0;
+            for (int index = 0; index < count; index++)
+            {
+                length = (length << 8) | data[position++];
+            }
         }
 
-        int count = lengthByte & 0x7F;
-        if (count > 4 || position + count > data.Length)
-        {
-            return false;
-        }
-
-        for (int index = 0; index < count; index++)
-        {
-            length = (length << 8) | data[position++];
-        }
+        header = new Header(constructed, universalString, bitString, length);
         return true;
     }
 
@@ -270,4 +368,8 @@ public static class DerNesting
     private readonly record struct Level(ReadOnlyMemory<byte> Contents, int Depth);
 
     private readonly record struct Carried(ReadOnlyMemory<byte> Contents, int Depth);
+
+    private readonly record struct Joined(ReadOnlyMemory<byte> Octets, int Depth, int End, bool Complete);
+
+    private readonly record struct Header(bool Constructed, bool UniversalString, bool BitString, long Length);
 }

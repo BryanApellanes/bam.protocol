@@ -125,17 +125,14 @@ public class CertificateManagerShould : UnitTestMenuContainer
             {
                 X509Certificate created = certManager.CreateRootCACertificate(issuer);
                 X509Certificate loaded = certManager.LoadRootCACertificate(issuer);
-                return new object[] { created, loaded };
+                return new RoundTripOutcome(created, loaded);
             })
         .TheTest
-        .ShouldPass(because =>
+        .ShouldPass<RoundTripOutcome>((because, outcome) =>
         {
-            because.TheResult
-                .As<object[]>("loaded is not null", r => r[1] != null)
-                .As<object[]>("loaded subject matches created subject", r =>
-                    ((X509Certificate)r[1]).SubjectDN.ToString() == ((X509Certificate)r[0]).SubjectDN.ToString())
-                .As<object[]>("loaded serial matches created serial", r =>
-                    ((X509Certificate)r[1]).SerialNumber.Equals(((X509Certificate)r[0]).SerialNumber));
+            because.ItsTrue("loaded is not null", outcome.Loaded is not null);
+            because.ItsTrue("loaded subject matches created subject", outcome.Loaded.SubjectDN.ToString() == outcome.Created.SubjectDN.ToString());
+            because.ItsTrue("loaded serial matches created serial", outcome.Loaded.SerialNumber.Equals(outcome.Created.SerialNumber));
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -378,6 +375,40 @@ public class CertificateManagerShould : UnitTestMenuContainer
     }
 
     private sealed record StoredPemOutcome(string Nested, string NestedWithinSize, string BerInExtension, int BerPemLength, string Two, string Prefixed, string WrongLabel, string Oversized, bool TrailingWhitespaceAccepted);
+
+    [UnitTest]
+    public void SurviveNestingTheScreenMissesWithinTheSizeBound()
+    {
+        // Defence in depth (#204 review): even if the depth screen missed something, the parse runs on a stack sized
+        // for the deepest nesting a PEM within MaximumPemLength can hold, so it fails cleanly instead of crashing.
+        When.A<CertificateManager>("parses, past the screen, a certificate carrying 6,000 indefinite-length levels in BasicConstraints",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                byte[] der = Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(Bam.Protocol.Tests.Unit.DerNestingShould.IndefiniteSequences(6_000));
+                try
+                {
+                    CertificateManager.ReadOnBoundedStack(der);
+                    return new BoundedStackOutcome(der.Length, "returned");
+                }
+                catch (Exception exception)
+                {
+                    return new BoundedStackOutcome(der.Length, exception.GetType().Name);
+                }
+            })
+            .TheTest
+            .ShouldPass<BoundedStackOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the DER ({outcome.DerLength} bytes) is at least what a PEM within the size bound can carry (16,384 characters of Base64 is about 12,000 bytes)", outcome.DerLength >= 12_000);
+                because.ItsTrue($"the parse ended without crashing the process ({outcome.Result})", outcome.Result.Length > 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private sealed record RoundTripOutcome(X509Certificate Created, X509Certificate Loaded);
+
+    private sealed record BoundedStackOutcome(int DerLength, string Result);
 
     private sealed record LeafVsCaOutcome(int RootBasicConstraints, int SignedBasicConstraints);
 }
