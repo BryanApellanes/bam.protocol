@@ -104,6 +104,41 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void GiveTheDeviceEachEntryListedEvenAfterItIsRemoved()
+    {
+        When.A<AccountKeyChainVerifierShould>("folds a chain whose genesis device is removed, then asks which device each seq listed",
+            () => this,
+            _ =>
+            {
+                using TestDevice laptop = new TestDevice("Laptop");
+                using TestDevice phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
+                AccountChainBuilder builder = new AccountChainBuilder(laptop)
+                    .Add(new AddDeviceOperation(phone.Key), laptop)
+                    .Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Compromised, 1764460800), phone);
+                AccountKeyState? state = (AccountChainBuilder.Verifier().Verify(builder.Chain) as AccountKeyVerification.Verified)?.State;
+                AccountDeviceKey? genesis = state?.DeviceListedAt(0);
+                AccountDeviceKey? added = state?.DeviceListedAt(1);
+                return new ListedOutcome(state is not null,
+                    genesis?.DeviceFingerprint == laptop.Fingerprint && genesis?.RequestFingerprint == laptop.RequestFingerprint,
+                    state?.KeyStatusAt(laptop.RequestFingerprint).Kind ?? AccountKeyStatusKind.Unknown,
+                    added?.DeviceFingerprint == phone.Fingerprint && added?.RequestFingerprint == phone.RequestFingerprint,
+                    state?.DeviceListedAt(2) is null, state?.DeviceListedAt(3) is null && state?.DeviceListedAt(-1) is null);
+            })
+            .TheTest
+            .ShouldPass<ListedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the chain verifies", outcome.Verified);
+                because.ItsTrue("seq 0 gives the genesis device's device and request keys", outcome.GenesisIsLaptop);
+                because.ItsTrue($"even though that device is removed now ({outcome.LaptopRequestStatus})", outcome.LaptopRequestStatus == AccountKeyStatusKind.Removed);
+                because.ItsTrue("seq 1 gives the device its add-device entry listed", outcome.AddedIsPhone);
+                because.ItsTrue("a removal entry lists no device", outcome.RemovalListsNone);
+                because.ItsTrue("and a seq past the head, or before genesis, gives none", outcome.OutOfRangeGivesNone);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void FoldADeviceSignedChainIntoItsState()
     {
         When.A<AccountKeyChainVerifierShould>("builds a chain that adds, links, retires, marks compromised and removes, then verifies it",
@@ -527,6 +562,8 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
         AccountKeyStatus Laptop, AccountKeyStatus LaptopRequest, AccountKeyStatus Browser, AccountKeyStatus PhoneRequest, AccountKeyStatus Never, bool HashesKept);
 
     private sealed record RulesOutcome(IReadOnlyList<string> Results);
+
+    private sealed record ListedOutcome(bool Verified, bool GenesisIsLaptop, AccountKeyStatusKind LaptopRequestStatus, bool AddedIsPhone, bool RemovalListsNone, bool OutOfRangeGivesNone);
 
     private sealed record LastDeviceOutcome(bool RemovedVerifies, int DevicesLeft, string Afterwards);
 

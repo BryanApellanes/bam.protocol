@@ -77,6 +77,7 @@ public sealed class AccountKeyState
     private readonly Dictionary<string, AccountRecoveryRecord> _recoveries = new Dictionary<string, AccountRecoveryRecord>(StringComparer.Ordinal);
     private readonly Dictionary<string, AccountLinkRecord> _links = new Dictionary<string, AccountLinkRecord>(StringComparer.Ordinal);
     private readonly List<string> _hashes = new List<string>();
+    private readonly Dictionary<long, AccountDeviceKey> _listed = new Dictionary<long, AccountDeviceKey>();
 
     internal AccountKeyState(string accountId)
     {
@@ -118,6 +119,17 @@ public sealed class AccountKeyState
             ? new AccountKeyStatus(AccountKeyStatusKind.Current, record.Role, record.AddedSeq, null, null, null)
             : new AccountKeyStatus(AccountKeyStatusKind.Removed, record.Role, record.AddedSeq, record.Removal.Reason, record.Removal.CompromisedSince, record.Removal.RemovedSeq);
     }
+
+    /// <summary>
+    /// The device the genesis or add-device entry at <paramref name="seq"/> listed, its device key and request key,
+    /// whether that device is still current or was removed since; null when the entry at that seq listed no device or
+    /// the chain has no such entry. A process certificate's request key comes from here, the entry its
+    /// <c>chainRef</c> names, never from the certificate (spec/content-signature.md; socialkeyinfrastructure.io#77).
+    /// Whether the key is still current is <see cref="KeyStatusAt"/>'s question.
+    /// </summary>
+    /// <param name="seq">The seq of the entry.</param>
+    /// <returns>The device that entry listed, or null.</returns>
+    public AccountDeviceKey? DeviceListedAt(long seq) => _listed.TryGetValue(seq, out AccountDeviceKey? device) ? device : null;
 
     /// <summary>The hash of the envelope at a seq, or null when the chain has no such entry.</summary>
     /// <param name="seq">The seq.</param>
@@ -174,6 +186,7 @@ public sealed class AccountKeyState
     internal void AddDevice(AccountDeviceKey device, long seq)
     {
         _devices[device.DeviceFingerprint] = new AccountDeviceRecord(device, seq);
+        _listed[seq] = device;
         _keys[device.DeviceFingerprint] = new KeyRecord(AccountKeyRole.Device, seq, device.DeviceFingerprint, device.Protection);
         _keys[device.RequestFingerprint] = new KeyRecord(AccountKeyRole.Request, seq, device.DeviceFingerprint, device.Protection);
     }
