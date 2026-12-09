@@ -43,13 +43,14 @@ public class SecureTransportRoundtripShould : UnitTestMenuContainer
 
         // 4. Build server with overridden dependencies and unique ports
         BamServerOptions options = new BamServerOptions();
-        options.UseNameBasedPort = true;
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);
         BamServerInfo info = server.GetInfo();
         Message.PrintLine($"Server info: {info.ToJson(true)}", ConsoleColor.Cyan);
         await server.StartAsync();
+        server.ThrowIfStartFailed();
 
         // 5. Create client ECC key pair (we control it for JWT signing)
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();
