@@ -110,9 +110,15 @@ public class CertificateManager : ICertificateManager
 
     /// <summary>
     /// The stack BouncyCastle parses a stored certificate on. <see cref="MaximumPemLength"/> bounds the DER to about
-    /// 12,000 bytes, so nesting to about 6,000 levels at two bytes a level; this stack holds that, so the parse survives
-    /// even nesting <see cref="DerNesting"/> failed to refuse (bam.protocol#204 review).
+    /// 12,000 bytes, so nesting to about 6,000 levels at two bytes a level; this stack holds that, so the eager parse
+    /// survives even nesting <see cref="DerNesting"/> failed to refuse (bam.protocol#204 review).
     /// </summary>
+    /// <remarks>
+    /// This covers only what <c>ReadCertificate</c> decodes eagerly (the structure, BasicConstraints and KeyUsage).
+    /// BouncyCastle decodes the public key and the other extensions later, on the caller's thread, so for those
+    /// <see cref="DerNesting"/> is the only defence. Each load starts a thread: fine for loading a root CA, not for a hot
+    /// path.
+    /// </remarks>
     internal const int ParseStackBytes = 16 * 1024 * 1024;
 
     /// <summary>

@@ -101,13 +101,18 @@ public class DerNestingShould : UnitTestMenuContainer
     public void RefuseNestingAParserReadsPastTheScan()
     {
         // Round 2 of the #204 review: each of these got past the screen, and the first two then overflowed BouncyCastle.
-        When.A<DerNestingShould>("checks a constructed OCTET STRING, an extension of 200 string segments nesting 5,000 levels between them, a five-byte tag number before 5,000 levels, a length running past the data before 40 levels, and a constructed string at the top",
+        When.A<DerNestingShould>("checks a constructed OCTET STRING, an extension of 200 string segments nesting 5,000 levels between them, a five-byte tag number before 5,000 levels, a length running past the data before 40 levels, a five-octet length before 5,000 and 40 levels in an extension and before 5,000 in the key bits, and a constructed string at the top",
             () => this,
             _ => new ParserParityOutcome(
                 DerNesting.IsWithin(new byte[] { 0x30, 0x06, 0x24, 0x04, 0x04, 0x02, 0x05, 0x00 }),
                 DerNesting.IsWithin(CertificateWithExtension(SegmentedString(200, 25))),
                 DerNesting.IsWithin(CertificateWithExtension(Concat(new byte[] { 0xBF, 0x81, 0x80, 0x80, 0x80, 0x00, 0x80 }, IndefiniteSequences(5_000)))),
                 DerNesting.IsWithin(CertificateWithExtension(Concat(new byte[] { 0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF }, IndefiniteSequences(40)))),
+                DerNesting.IsWithin(CertificateWithExtension(FiveOctetLength(5_000))),
+                DerNesting.IsWithin(CertificateWithExtension(FiveOctetLength(40))),
+                DerNesting.IsWithin(CertificateWithKeyBits(FiveOctetLength(5_000))),
+                CertificateManager.CertificateDer(Pem(CertificateWithExtension(FiveOctetLength(5_000)))) is null,
+                CertificateManager.CertificateDer(Pem(CertificateWithKeyBits(FiveOctetLength(5_000)))) is null,
                 DerNesting.IsWithin(CertificateWithExtension(SegmentedString(2, 2)))))
             .TheTest
             .ShouldPass<ParserParityOutcome>((because, outcome) =>
@@ -116,6 +121,11 @@ public class DerNestingShould : UnitTestMenuContainer
                 because.ItsTrue("segments are joined, so nesting split across 200 segments is refused", !outcome.SegmentedDeep);
                 because.ItsTrue("a tag number longer than four bytes doesn't end the scan", !outcome.FiveByteTag);
                 because.ItsTrue("a length running past the data doesn't end the scan", !outcome.LengthOverrun);
+                because.ItsTrue("a five-octet length with leading zeros doesn't end the scan (5,000 levels)", !outcome.FiveOctetLengthDeep);
+                because.ItsTrue("nor at 40 levels", !outcome.FiveOctetLengthForty);
+                because.ItsTrue("nor in the public key bits, which BouncyCastle decodes later on the caller's stack", !outcome.FiveOctetLengthInKey);
+                because.ItsTrue("CertificateDer refuses the extension case", outcome.CertificateDerRefusesExtension);
+                because.ItsTrue("CertificateDer refuses the key-bits case", outcome.CertificateDerRefusesKey);
                 because.ItsTrue("4 levels split across 2 segments pass", outcome.SegmentedShallow);
             })
             .SoBeHappy()
@@ -127,7 +137,7 @@ public class DerNestingShould : UnitTestMenuContainer
     {
         // The property the screen exists for: whatever it passes, BouncyCastle parses on a default 1 MB stack and returns
         // or throws, rather than overflowing and taking the process with it.
-        When.A<DerNestingShould>("parses with BouncyCastle, on a 1 MB stack, every certificate in a set of hostile and ordinary ones that the screen passes",
+        When.A<DerNestingShould>("parses with BouncyCastle, and reads the public key of, on a 1 MB stack, every certificate in a set of hostile and ordinary ones (in an extension and in the key bits) that the screen passes",
             () => this,
             _ =>
             {
@@ -138,13 +148,19 @@ public class DerNestingShould : UnitTestMenuContainer
                     SegmentedString(2, 2), SegmentedString(200, 25),
                     Concat(new byte[] { 0xBF, 0x81, 0x80, 0x80, 0x80, 0x00, 0x80 }, IndefiniteSequences(5_000)),
                     Concat(new byte[] { 0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF }, IndefiniteSequences(5_000)),
+                    FiveOctetLength(40), FiveOctetLength(5_000),
                     NestedSequences(20), NestedSequences(4_000),
                 };
-                int passed = 0;
-                int parsedCleanly = 0;
+                List<byte[]> certificates = new List<byte[]>();
                 foreach (byte[] value in values)
                 {
-                    byte[] certificate = CertificateWithExtension(value);
+                    certificates.Add(CertificateWithExtension(value));
+                    certificates.Add(CertificateWithKeyBits(value));
+                }
+                int passed = 0;
+                int parsedCleanly = 0;
+                foreach (byte[] certificate in certificates)
+                {
                     if (!DerNesting.IsWithin(certificate))
                     {
                         continue;
@@ -156,7 +172,7 @@ public class DerNestingShould : UnitTestMenuContainer
                     }
                 }
                 byte[] real = SelfSignedCertificate();
-                return new GuardOutcome(values.Count, passed, parsedCleanly, DerNesting.IsWithin(real) && ParsesOnDefaultStack(real));
+                return new GuardOutcome(certificates.Count, passed, parsedCleanly, DerNesting.IsWithin(real) && ParsesOnDefaultStack(real));
             })
             .TheTest
             .ShouldPass<GuardOutcome>((because, outcome) =>
@@ -170,8 +186,9 @@ public class DerNestingShould : UnitTestMenuContainer
     }
 
     /// <summary>
-    /// Parses <paramref name="certificate"/> with BouncyCastle on a thread with a 1 MB stack. True when the parse returned
-    /// or threw; a stack overflow ends the process, which fails the run.
+    /// Parses <paramref name="certificate"/> with BouncyCastle on a thread with a 1 MB stack, then reads its public key,
+    /// which BouncyCastle decodes only then. True when both returned or threw; a stack overflow ends the process, which
+    /// fails the run.
     /// </summary>
     private static bool ParsesOnDefaultStack(byte[] certificate)
     {
@@ -180,7 +197,7 @@ public class DerNestingShould : UnitTestMenuContainer
         {
             try
             {
-                new X509CertificateParser().ReadCertificate(certificate);
+                new X509CertificateParser().ReadCertificate(certificate)?.GetPublicKey();
             }
             catch (Exception)
             {
@@ -212,6 +229,25 @@ public class DerNestingShould : UnitTestMenuContainer
         }
         return value;
     }
+
+    /// <summary><paramref name="depth"/> indefinite levels inside a SEQUENCE whose length takes five octets, three of them zero.</summary>
+    internal static byte[] FiveOctetLength(int depth)
+    {
+        byte[] inner = IndefiniteSequences(depth);
+        return Concat(new byte[] { 0x30, 0x85, 0x00, 0x00, 0x00, (byte)(inner.Length >> 8), (byte)inner.Length }, inner);
+    }
+
+    /// <summary>A certificate whose RSA public key bits are <paramref name="keyBits"/>, signed with a throwaway ECDSA key.</summary>
+    internal static byte[] CertificateWithKeyBits(byte[] keyBits)
+    {
+        using ECDsa signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        PublicKey key = new PublicKey(new Oid("1.2.840.113549.1.1.1"), new AsnEncodedData(new byte[] { 0x05, 0x00 }), new AsnEncodedData(keyBits));
+        CertificateRequest request = new CertificateRequest(new X500DistinguishedName("CN=der-nesting"), key, HashAlgorithmName.SHA256);
+        using X509Certificate2 certificate = request.Create(new X500DistinguishedName("CN=der-nesting"), X509SignatureGenerator.CreateForECDsa(signer), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1), new byte[] { 1 });
+        return certificate.RawData;
+    }
+
+    private static string Pem(byte[] der) => new string(PemEncoding.Write("CERTIFICATE", der));
 
     private static byte[] Concat(byte[] first, byte[] second)
     {
@@ -297,7 +333,7 @@ public class DerNestingShould : UnitTestMenuContainer
 
     private sealed record DepthOutcome(bool AtLimit, bool PastLimit, bool VeryDeep, bool DeepInsideOctetString, bool DeepThenJunkInsideOctetString, bool ShallowInsideOctetString, bool Trailing, bool IndefiniteLength, bool Empty);
 
-    private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool SegmentedShallow);
+    private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool FiveOctetLengthDeep, bool FiveOctetLengthForty, bool FiveOctetLengthInKey, bool CertificateDerRefusesExtension, bool CertificateDerRefusesKey, bool SegmentedShallow);
 
     private sealed record GuardOutcome(int Checked, int Passed, int ParsedCleanly, bool RealCertificate);
 

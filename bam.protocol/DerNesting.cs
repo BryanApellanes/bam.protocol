@@ -22,8 +22,9 @@ namespace Bam.Protocol;
 /// <list type="bullet">
 /// <item>It reads headers at least as far as a BER parser does: indefinite lengths, long-form lengths that aren't
 /// minimal, and tag numbers of any length. A definite length that runs past the data is read as running to its end.</item>
-/// <item>It stops only where a BER parser must also stop before descending: a header cut off by the end of the data, a
-/// length of more than four bytes, or an indefinite length on a primitive element. Depth reached before that point
+/// <item>It stops only where a BER parser must also stop before descending: a header cut off by the end of the data, the
+/// reserved length byte <c>0xFF</c>, or an indefinite length on a primitive element. Long-form lengths of any number of
+/// octets are read, leading zeros included, and a value too large for the data runs to its end. Depth reached before that point
 /// counts. Reading further than a parser would only counts more, which is safe; stopping sooner is not.</item>
 /// <item>The segments of a constructed string are joined and the result scanned once, as one string, because a parser
 /// decodes the joined octets, and nesting can continue across a segment boundary. The segments' own nesting counts.</item>
@@ -288,7 +289,7 @@ public static class DerNesting
 
     /// <summary>
     /// Reads one BER tag and length header, accepting at least what a BER parser accepts; a length of -1 is indefinite.
-    /// Fails only when the header is cut off, or its length takes more than four bytes.
+    /// Fails only when the header is cut off, or its length byte is the reserved <c>0xFF</c>.
     /// </summary>
     private static bool TryReadHeader(ReadOnlySpan<byte> data, ref int position, out Header header)
     {
@@ -335,15 +336,18 @@ public static class DerNesting
         else
         {
             int count = lengthByte & 0x7F;
-            if (count > 4 || position + count > data.Length)
+            if (lengthByte == 0xFF || position + count > data.Length)
             {
                 return false;
             }
 
+            // Any number of octets, as BouncyCastle reads them; a value past what any data holds saturates, and the
+            // callers read it as running to the end of the data.
             length = 0;
             for (int index = 0; index < count; index++)
             {
-                length = (length << 8) | data[position++];
+                length = length > int.MaxValue ? length : (length << 8) | data[position];
+                position++;
             }
         }
 
