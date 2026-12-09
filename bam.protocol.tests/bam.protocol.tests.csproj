@@ -25,6 +25,8 @@
     <ItemGroup>
       <!-- The account key chain vectors, read by AccountKeyChainVectorsShould. -->
       <None Include="..\spec\vectors\account-key-chain.json" Link="vectors\account-key-chain.json" CopyToOutputDirectory="PreserveNewest" />
+      <!-- The content signature vectors, read by ContentSignatureVectorsShould. -->
+      <None Include="..\spec\vectors\content-signature.json" Link="vectors\content-signature.json" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <ItemGroup>

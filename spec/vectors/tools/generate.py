@@ -10,6 +10,7 @@ takes no care with its secrets. Do not copy it into a client or use it to sign a
     python spec/vectors/tools/generate.py
 """
 import base64
+import datetime
 import hashlib
 import hmac
 import json
@@ -874,6 +875,407 @@ def account_key_chain():
             'envelopeBase64': b64(envelope_webauthn(chain[0]['payload'], authenticator_data, client_data, webauthn_signature, 'whoiam.is', salt)),
         },
     })
+    return {'account': account, 'device': device_b, 'request': request_b, 'entry': chain[1], 'chain_ref_der': chain_ref_der}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Content signature (bam.protocol#122, spec/content-signature.md)
+
+CONTENT_TAG = 'BAM-CONTENT-1'
+CONTENT_MAGIC = b'BAMCSE1'
+INLINE_PREFIX = 'bam-signature:'
+CONTENT_PART_MAX = 65536
+CONTENT_RECEIPTS_MAX = 8
+CONTENT_ENVELOPE_MAX = 262144
+
+
+def der_tlv(tag, content):
+    length = len(content)
+    if length < 128:
+        head = bytes([length])
+    else:
+        encoded = length.to_bytes((length.bit_length() + 7) // 8, 'big')
+        head = bytes([0x80 | len(encoded)]) + encoded
+    return bytes([tag]) + head + content
+
+
+def der_oid(dotted):
+    arcs = [int(arc) for arc in dotted.split('.')]
+    body = bytearray()
+    for value in [arcs[0] * 40 + arcs[1]] + arcs[2:]:
+        chunk = [value & 0x7F]
+        value >>= 7
+        while value:
+            chunk.append(0x80 | (value & 0x7F))
+            value >>= 7
+        body += bytes(reversed(chunk))
+    return der_tlv(0x06, bytes(body))
+
+
+def der_name(common_name):
+    attribute = der_tlv(0x30, der_oid('2.5.4.3') + der_tlv(0x0C, common_name.encode('utf-8')))
+    return der_tlv(0x30, der_tlv(0x31, attribute))
+
+
+def der_time(unix_seconds):
+    moment = datetime.datetime.fromtimestamp(unix_seconds, datetime.timezone.utc)
+    assert 1950 <= moment.year < 2050
+    return der_tlv(0x17, moment.strftime('%y%m%d%H%M%SZ').encode('ascii'))
+
+
+def der_extension(oid, critical, value):
+    return der_tlv(0x30, der_oid(oid) + (b'\x01\x01\xff' if critical else b'') + der_tlv(0x04, value))
+
+
+ECDSA_WITH_SHA256 = der_tlv(0x30, der_oid('1.2.840.10045.4.3.2'))
+BASIC_CONSTRAINTS_OID, KEY_USAGE_OID = '2.5.29.19', '2.5.29.15'
+END_ENTITY = der_extension(BASIC_CONSTRAINTS_OID, True, b'\x30\x00')
+CERTIFICATE_AUTHORITY = der_extension(BASIC_CONSTRAINTS_OID, True, b'\x30\x03\x01\x01\xff')
+DIGITAL_SIGNATURE = der_extension(KEY_USAGE_OID, True, b'\x03\x02\x07\x80')
+
+
+def certificate(label, issuer, subject, not_before, not_after, subject_key, extensions, signer, tbs_algorithm=ECDSA_WITH_SHA256):
+    """A DER X.509 v3 certificate, ECDSA with SHA-256, signed with a low S as every signature here is. tbs_algorithm
+    replaces tbsCertificate.signature only (the outer signatureAlgorithm stays the pin), for refused vectors."""
+    serial = int.from_bytes(hashlib.sha256(('bam-wire test serial: ' + label).encode()).digest()[:16], 'big') >> 1
+    tbs = der_tlv(0x30,
+                  der_tlv(0xA0, der_integer(2))
+                  + der_integer(serial)
+                  + tbs_algorithm
+                  + der_name(issuer)
+                  + der_tlv(0x30, der_time(not_before) + der_time(not_after))
+                  + der_name(subject)
+                  + subject_key.spki
+                  + der_tlv(0xA3, der_tlv(0x30, b''.join(extensions))))
+    r, s = low_s_sign(signer.d, tbs)
+    return der_tlv(0x30, tbs + ECDSA_WITH_SHA256 + der_tlv(0x03, b'\x00' + der(r, s)))
+
+
+def content_payload_text(account, media_type, length, sha256_hex, signed):
+    return '\n'.join([CONTENT_TAG, 'account:' + account, 'type:' + media_type, 'length:' + str(length),
+                      'sha256:' + sha256_hex, 'signed:' + str(signed)])
+
+
+def content_envelope(parts, kind=1):
+    return CONTENT_MAGIC + bytes([kind]) + b''.join(len(part).to_bytes(4, 'big') + part for part in parts)
+
+
+def content_signature(context):
+    account, device, request, entry = context['account'], context['device'], context['request'], context['entry']
+    chain_ref = der_extension(three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC), True,
+                              context['chain_ref_der'](account, entry['seq'], entry['hash']))
+    process = account_key('content process key')
+    stranger = account_key('content stranger key')
+    device_from, device_to = 1764547200, 1827619200            # 2025-12-01 to 2027-12-01
+    issued = 1765584000                                        # 2025-12-13T00:00:00Z
+    signed = issued + 3600
+    device_name = 'SKIP device ' + device.fingerprint()[:16]
+    request_name = 'SKIP request ' + request.fingerprint()[:16]
+    process_name = 'SKIP process ' + process.fingerprint()[:16]
+    device_certificate = certificate('content device', device_name, device_name, device_from, device_to, device, [chain_ref], device)
+
+    def process_certificate_with(label, extensions, signer=request, not_after=issued + 12 * 3600, issuer=request_name,
+                                 tbs_algorithm=ECDSA_WITH_SHA256):
+        return certificate(label, issuer, process_name, issued, not_after, process, extensions, signer, tbs_algorithm)
+
+    process_certificate = process_certificate_with('content process', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref])
+
+    def payload_for(content, media_type, signed_at=signed):
+        return content_payload_text(account, media_type, len(content), hashlib.sha256(content).hexdigest(), signed_at).encode('utf-8')
+
+    def envelope_for(payload, signature, receipts=()):
+        return content_envelope([payload, signature, process_certificate, device_certificate] + list(receipts))
+
+    def signed_envelope(content, media_type):
+        payload = payload_for(content, media_type)
+        signature = der(*low_s_sign(process.d, payload))
+        return payload, signature, envelope_for(payload, signature)
+
+    def expect(content, media_type):
+        return {'accountId': account, 'type': media_type, 'length': len(content), 'sha256': hashlib.sha256(content).hexdigest(),
+                'signed': signed, 'referenceTime': signed, 'timeSource': 'Signer'}
+
+    text = 'Hello from Ada. Café ☕\nSecond line, posted as typed.'.encode('utf-8')
+    image = b'\x89PNG\r\n\x1a\n' + b''.join(hashlib.sha256(b'content image ' + bytes([i])).digest() for i in range(8))
+    valid_inputs = [
+        ('a UTF-8 text post', text, 'text/plain'),
+        ('an image file, signed as its bytes', image, 'image/png'),
+        ('empty content: length 0 is written 0', b'', 'text/plain'),
+        ('a media type using the listed punctuation', b'{"post":"hello"}', 'application/vnd.bam+json'),
+    ]
+    valid = []
+    for name, content, media_type in valid_inputs:
+        payload, signature, envelope = signed_envelope(content, media_type)
+        valid.append({'name': name, 'contentBase64': b64(content), 'payloadText': payload.decode('utf-8'),
+                      'signatureHex': signature.hex(), 'envelopeBase64': b64(envelope), 'expect': expect(content, media_type)})
+
+    text_payload, text_signature, text_envelope = signed_envelope(text, 'text/plain')
+    r, s = low_s_sign(process.d, text_payload)
+    other_payload = payload_for(b'Some other post.', 'text/plain')
+    stranger_signature = der(*low_s_sign(stranger.d, text_payload))
+    padded_r = b'\x02' + bytes([len(der_integer(r)) - 1]) + b'\x00' + der_integer(r)[2:]
+    non_strict = b'\x30' + bytes([len(padded_r) + len(der_integer(s))]) + padded_r + der_integer(s)
+    refused = [
+        ('a byte of the content changed', text[:-1] + bytes([text[-1] ^ 1]), text_envelope, 'ContentMismatch'),
+        ('a byte appended to the content', text + b'\n', text_envelope, 'ContentMismatch'),
+        ('the content of another signed post', b'Some other post.', text_envelope, 'ContentMismatch'),
+        ('the same signature with a high S', text, envelope_for(text_payload, der(r, N - s)), 'NonCanonicalSignature'),
+        ('the same signature with a needless leading zero on r', text, envelope_for(text_payload, non_strict), 'NonCanonicalSignature'),
+        ('a signature by a key the process certificate does not name', text, envelope_for(text_payload, stranger_signature), 'BadSignature'),
+        ('a signature over another payload', text, envelope_for(text_payload, der(*low_s_sign(process.d, other_payload))), 'BadSignature'),
+        ('a malformed payload is refused before the content is compared', text,
+         envelope_for(text_payload + b'\n', der(*low_s_sign(process.d, text_payload + b'\n'))), 'MalformedPayload'),
+    ]
+
+    # Parts 3 and 4 are each exactly one DER certificate, byte for byte, and the process certificate's chainRef names the
+    # payload's account (bam.protocol#190 review). Each case keeps a valid signature over the text payload by the process
+    # key, so only the part named is wrong.
+    def with_parts(process_part, device_part=device_certificate):
+        return content_envelope([text_payload, text_signature, process_part, device_part])
+
+    def pem(der_bytes):
+        body = base64.b64encode(der_bytes).decode('ascii')
+        lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+        return ('-----BEGIN CERTIFICATE-----\n' + '\n'.join(lines) + '\n-----END CERTIFICATE-----\n').encode('ascii')
+
+    class SpkiOnly:
+        def __init__(self, spki):
+            self.spki = spki
+
+    nested = der_tlv(0x05, b'')
+    while len(der_tlv(0x30, nested)) <= CONTENT_PART_MAX:
+        nested = der_tlv(0x30, nested)
+    pkcs7 = der_tlv(0x30, der_oid('1.2.840.113549.1.7.2') + der_tlv(0xA0, der_tlv(0x30,
+        der_integer(1) + der_tlv(0x31, b'') + der_tlv(0x30, der_oid('1.2.840.113549.1.7.1'))
+        + der_tlv(0xA0, device_certificate + process_certificate) + der_tlv(0x31, b''))))
+    rsa_modulus = int.from_bytes(b''.join(hashlib.sha256(b'content rsa key ' + bytes([i])).digest() for i in range(8)), 'big') | (1 << 2047) | 1
+    rsa_spki = der_tlv(0x30, der_tlv(0x30, der_oid('1.2.840.113549.1.1.1') + b'\x05\x00')
+                       + der_tlv(0x03, b'\x00' + der_tlv(0x30, der_tlv(0x02, b'\x00' + rsa_modulus.to_bytes(256, 'big')) + der_integer(65537))))
+
+    def process_certificate_keyed(label, spki):
+        return certificate(label, request_name, process_name, issued, issued + 12 * 3600, SpkiOnly(spki), [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], request)
+
+    def long_form(element):
+        # The same element with its length written one byte longer than DER allows (a leading zero length byte).
+        assert element[1] & 0x80, 'expects a long-form length already'
+        count = element[1] & 0x7F
+        return bytes([element[0], 0x80 | (count + 1), 0]) + element[2:]
+
+    def outer_content(certificate_der):
+        count = certificate_der[1] & 0x7F
+        return certificate_der[2 + count:]
+
+    def tbs_long_form(certificate_der):
+        content = outer_content(certificate_der)
+        tbs_count = content[1] & 0x7F
+        tbs_length = int.from_bytes(content[2:2 + tbs_count], 'big')
+        tbs = content[:2 + tbs_count + tbs_length]
+        return der_tlv(0x30, long_form(tbs) + content[len(tbs):])
+
+    def with_outer_algorithm(certificate_der, algorithm):
+        # The same certificate with its outer signatureAlgorithm replaced; tbsCertificate.signature is untouched.
+        content = outer_content(certificate_der)
+        tbs_count = content[1] & 0x7F
+        tbs = content[:2 + tbs_count + int.from_bytes(content[2:2 + tbs_count], 'big')]
+        rest = content[len(tbs):]
+        assert rest.startswith(ECDSA_WITH_SHA256)
+        return der_tlv(0x30, tbs + algorithm + rest[len(ECDSA_WITH_SHA256):])
+
+    null_parameters = der_tlv(0x30, der_oid('1.2.840.10045.4.3.2') + b'\x05\x00')
+    ber_parameters = der_tlv(0x30, der_oid('1.2.840.10045.4.3.2') + b'\x05\x81\x00')
+    sha384_algorithm = der_tlv(0x30, der_oid('1.2.840.10045.4.3.3'))
+
+    def indefinite(certificate_der):
+        return b'\x30\x80' + outer_content(certificate_der) + b'\x00\x00'
+
+    other_account = hashlib.sha256(b'content other account').hexdigest()
+    other_chain_ref = der_extension(three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC), True,
+                                    context['chain_ref_der'](other_account, entry['seq'], entry['hash']))
+    refused += [
+        ('a process certificate nested in SEQUENCEs to the part limit', text, with_parts(nested), 'BadSignature'),
+        ('the process certificate with a byte after it', text, with_parts(process_certificate + b'\x00'), 'BadSignature'),
+        ('the process certificate in PEM', text, with_parts(pem(process_certificate)), 'BadSignature'),
+        ('a certificates-only PKCS#7 bundle of the device and process certificates', text, with_parts(pkcs7), 'BadSignature'),
+        ('a process key with explicit curve parameters', text,
+         with_parts(process_certificate_keyed('content process explicit', SPKI_EXPLICIT + process.point)), 'BadSignature'),
+        ('an RSA process key', text, with_parts(process_certificate_keyed('content process rsa', rsa_spki)), 'BadSignature'),
+        ('a process certificate whose chainRef names another account', text,
+         with_parts(process_certificate_with('content process other account', [END_ENTITY, DIGITAL_SIGNATURE, other_chain_ref])), 'AccountMismatch'),
+        ('a process certificate with no chainRef', text,
+         with_parts(process_certificate_with('content process no chainRef', [END_ENTITY, DIGITAL_SIGNATURE])), 'AccountMismatch'),
+        ('the process certificate with a non-minimal outer length', text, with_parts(long_form(process_certificate)), 'BadSignature'),
+        ('the process certificate with a non-minimal tbsCertificate length', text, with_parts(tbs_long_form(process_certificate)), 'BadSignature'),
+        ('the process certificate with an indefinite outer length', text, with_parts(indefinite(process_certificate)), 'BadSignature'),
+        ('the process certificate with NULL signature algorithm parameters', text, with_parts(with_outer_algorithm(process_certificate, null_parameters)), 'BadSignature'),
+        ('the process certificate with BER inside the signature algorithm parameters', text, with_parts(with_outer_algorithm(process_certificate, ber_parameters)), 'BadSignature'),
+        ('the process certificate with an outer algorithm that is not its tbsCertificate algorithm', text, with_parts(with_outer_algorithm(process_certificate, sha384_algorithm)), 'BadSignature'),
+        ('the process certificate signed over a tbsCertificate whose algorithm has NULL parameters', text,
+         with_parts(process_certificate_with('content process', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], tbs_algorithm=null_parameters)), 'BadSignature'),
+        ('the device certificate signed over a tbsCertificate whose algorithm has NULL parameters', text,
+         with_parts(process_certificate, certificate('content device', device_name, device_name, device_from, device_to, device, [chain_ref], device,
+                                                     null_parameters)), 'CertificateRefused'),
+        ('the device certificate with NULL signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, null_parameters)), 'CertificateRefused'),
+        ('the device certificate with BER inside the signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, ber_parameters)), 'CertificateRefused'),
+        ('the device certificate with a non-minimal outer length', text, with_parts(process_certificate, long_form(device_certificate)), 'CertificateRefused'),
+        ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused'),
+        ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused'),
+        ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused'),
+    ]
+
+    sha = hashlib.sha256(text).hexdigest()
+
+    def lines_payload(lines):
+        return '\n'.join([CONTENT_TAG] + lines).encode('utf-8')
+
+    good_lines = ['account:' + account, 'type:text/plain', 'length:' + str(len(text)), 'sha256:' + sha, 'signed:' + str(signed)]
+
+    def replaced(index, line):
+        return lines_payload(good_lines[:index] + [line] + good_lines[index + 1:])
+
+    malformed_payloads = [
+        ('a trailing line feed', lines_payload(good_lines) + b'\n'),
+        ('CRLF line endings', lines_payload(good_lines).replace(b'\n', b'\r\n')),
+        ('a byte order mark before the tag', b'\xef\xbb\xbf' + lines_payload(good_lines)),
+        ('an unknown version tag', lines_payload(good_lines).replace(b'BAM-CONTENT-1', b'BAM-CONTENT-2')),
+        ('a field missing', lines_payload(good_lines[:4])),
+        ('two fields swapped', lines_payload([good_lines[1], good_lines[0]] + good_lines[2:])),
+        ('a field repeated', lines_payload(good_lines[:3] + [good_lines[2]] + good_lines[3:])),
+        ('an unknown field', lines_payload(good_lines + ['note:hello'])),
+        ('a space after the colon', replaced(2, 'length: ' + str(len(text)))),
+        ('a 63-digit account id', replaced(0, 'account:' + account[:63])),
+        ('an account id in uppercase hex', replaced(0, 'account:' + account.upper())),
+        ('a sha256 in uppercase hex', replaced(3, 'sha256:' + sha.upper())),
+        ('a length with a leading zero', replaced(2, 'length:0' + str(len(text)))),
+        ('a length with a sign', replaced(2, 'length:+' + str(len(text)))),
+        ('a length of 2^53', replaced(2, 'length:' + str(1 << 53))),
+        ('a negative signing time', replaced(4, 'signed:-1')),
+        ('a media type in uppercase', replaced(1, 'type:Text/plain')),
+        ('a media type with a parameter', replaced(1, 'type:text/plain;charset=utf-8')),
+        ('a media type with two slashes', replaced(1, 'type:text/plain/x')),
+        ('a media type with no slash', replaced(1, 'type:textplain')),
+        ('a media type with an empty subtype', replaced(1, 'type:abc/')),
+        ('a media type whose subtype starts with punctuation', replaced(1, 'type:text/.plain')),
+        ('a media type of 128 bytes', replaced(1, 'type:application/' + 'x' * 116)),
+        ('a byte that is not UTF-8', replaced(1, 'type:text/plain').replace(b'type:text/plain', b'type:text/pl\xffin')),
+    ]
+    assert len(('application/' + 'x' * 116).encode()) == 128
+
+    def framed(parts, kind=1, magic=CONTENT_MAGIC):
+        return magic + bytes([kind]) + b''.join(len(part).to_bytes(4, 'big') + part for part in parts)
+
+    good_parts = [text_payload, text_signature, process_certificate, device_certificate]
+    malformed_envelopes = [
+        ('the wrong magic', framed(good_parts, magic=b'BAMCSE2')),
+        ('kind 0', framed(good_parts, kind=0)),
+        ('kind 2, which version 1 does not define', framed(good_parts, kind=2)),
+        ('the magic alone', CONTENT_MAGIC),
+        ('a part cut short', framed(good_parts)[:-1]),
+        ('three parts', framed(good_parts[:3])),
+        ('an empty part', framed([text_payload, b'', process_certificate, device_certificate])),
+        ('an empty receipt', framed(good_parts + [b''])),
+        ('nine receipts, one more than eight', framed(good_parts + [b'r'] * 9)),
+        ('a byte after the last part', framed(good_parts) + b'\x00'),
+        ('a part declared 65 537 bytes long', CONTENT_MAGIC + b'\x01' + (CONTENT_PART_MAX + 1).to_bytes(4, 'big') + b'\x00' * 16),
+    ]
+    eight_receipts = framed(good_parts + [b'receipt ' + bytes([0x30 + i]) for i in range(8)])
+
+    # Inline: the envelope's base64url must leave a partial final group, so the padding and final-bit cases exist.
+    inline_content = text
+    inline_envelope = text_envelope
+    encoded = b64url(inline_envelope)
+    assert len(inline_envelope) % 3 != 0, len(inline_envelope) % 3
+    last = encoded[-1]
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    unused_bits = 4 if len(inline_envelope) % 3 == 1 else 2
+    nonzero_final = encoded[:-1] + alphabet[alphabet.index(last) | 1]
+    assert alphabet.index(last) & ((1 << unused_bits) - 1) == 0
+    post = inline_content.decode('utf-8') + '\n' + INLINE_PREFIX
+    # Signed over a post whose first line also starts with the prefix: only the last line is the signature.
+    earlier_content = b'bam-signature: is how I sign.\n' + inline_content
+    earlier_envelope = signed_envelope(earlier_content, 'text/plain')[2]
+    inline = [
+        ('a signed post', post + encoded, 'Signed'),
+        ('a carriage return after the signature', post + encoded + '\r', 'Signed'),
+        ('spaces and a tab after the signature', post + encoded + ' \t ', 'Signed'),
+        ('an earlier line that starts with the prefix is part of the post', earlier_content.decode('utf-8') + '\n' + INLINE_PREFIX + b64url(earlier_envelope), 'Signed'),
+        ('a last line in another case', inline_content.decode('utf-8') + '\nBam-signature:' + encoded, 'None'),
+        ('a space before the prefix', inline_content.decode('utf-8') + '\n bam-signature:' + encoded, 'None'),
+        ('a space before the colon', inline_content.decode('utf-8') + '\nbam-signature :' + encoded, 'None'),
+        ('the prefix on the only line, with no line feed before it', INLINE_PREFIX + encoded, 'None'),
+        ('padding', post + encoded + '=' * (4 - len(encoded) % 4), 'MalformedEnvelope'),
+        ('a space inside the base64url', post + encoded[:20] + ' ' + encoded[20:], 'MalformedEnvelope'),
+        ('a space between the prefix and the base64url', post + ' ' + encoded, 'MalformedEnvelope'),
+        ('standard base64 characters', post + encoded.replace('-', '+').replace('_', '/') + ('' if ('-' in encoded or '_' in encoded) else '+'), 'MalformedEnvelope'),
+        ('unused bits set in the final character', post + nonzero_final, 'MalformedEnvelope'),
+        ('nothing after the prefix', post, 'MalformedEnvelope'),
+        ('a base64url that decodes to something other than an envelope', post + b64url(b'not an envelope'), 'MalformedEnvelope'),
+    ]
+
+    def inline_vector(name, text_value, result):
+        vector = {'name': name, 'postText': text_value, 'result': result}
+        if result == 'Signed':
+            vector['contentBase64'] = b64(text_value[:text_value.rindex('\n')].encode('utf-8'))
+            vector['envelopeBase64'] = b64(earlier_envelope if text_value.startswith('bam-signature:') else inline_envelope)
+        return vector
+
+    certificate_cases = [
+        ('a certificate authority', process_certificate_with('content process ca', [CERTIFICATE_AUTHORITY, DIGITAL_SIGNATURE, chain_ref])),
+        ('valid for 24 hours and one second', process_certificate_with('content process long', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], not_after=issued + 86401)),
+        ('no chainRef', process_certificate_with('content process unanchored', [END_ENTITY, DIGITAL_SIGNATURE])),
+        ('chainRef not critical', process_certificate_with('content process lax', [END_ENTITY, DIGITAL_SIGNATURE,
+                                                                                     der_extension(three_headz_oid(CERTIFICATE_EXTENSIONS_ARC, CHAIN_REF_ARC), False, context['chain_ref_der'](account, entry['seq'], entry['hash']))])),
+        ('signed by the device key, not the request key', process_certificate_with('content process device-signed', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], signer=device)),
+        ('an unknown critical extension', process_certificate_with('content process unknown', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref, der_extension('2.5.29.17', True, der_tlv(0x30, der_tlv(0x82, b'example.test')))])),
+        ('keyUsage repeated', process_certificate_with('content process repeated', [END_ENTITY, DIGITAL_SIGNATURE, DIGITAL_SIGNATURE, chain_ref])),
+        ('the device certificate, offered as a process certificate', device_certificate),
+    ]
+
+    write('content-signature.json', {
+        'description': 'Content signature vectors (bam.protocol#122; spec/content-signature.md). The signer is device b of '
+                       'account-key-chain.json, current at its head: the device certificate is signed by its own device key, '
+                       'and the process certificate by the request key listed beside it at seq 1. Both carry a critical '
+                       'chainRef naming that entry. Keys are test keys as in account-key-chain.json; the process key\'s scalar '
+                       'is derived the same way from its name. Signatures use RFC 6979 nonces with a low S, so this file is '
+                       'regenerated byte for byte. No vector carries a BAM-RECEIPT-1 receipt yet: those arrive with '
+                       'bam.protocol#103, and until then the reference time is the signer\'s.',
+        'tag': CONTENT_TAG,
+        'magic': CONTENT_MAGIC.decode('ascii'),
+        'limits': {'partBytes': CONTENT_PART_MAX, 'receipts': CONTENT_RECEIPTS_MAX, 'envelopeBytes': CONTENT_ENVELOPE_MAX},
+        'signer': {
+            'accountId': account,
+            'chain': 'account-key-chain.json',
+            'chainSeq': entry['seq'],
+            'chainEnvelopeHash': entry['hash'],
+            'deviceKeyFingerprint': device.fingerprint(),
+            'requestKeyFingerprint': request.fingerprint(),
+            'processKey': {'name': process.name, 'privateScalarHex': b32(process.d).hex(), 'spkiBase64Url': b64url(process.spki),
+                           'fingerprint': process.fingerprint()},
+            'strangerKeyFingerprint': stranger.fingerprint(),
+            'deviceCertificateBase64': b64(device_certificate),
+            'processCertificateBase64': b64(process_certificate),
+            'processNotBefore': issued,
+            'processNotAfter': issued + 12 * 3600,
+        },
+        'valid': valid,
+        'eightReceipts': {'note': 'Eight receipt parts, the most an envelope carries; they are not real receipts, so only the '
+                                  'envelope decodes. The signature and content are those of the first valid vector.',
+                          'envelopeBase64': b64(eight_receipts), 'receiptCount': 8},
+        # The verifier itself refuses a part-4 certificate that is not one DER certificate, so every CertificateRefused here
+        # carries the verifier's own code, not one from the certificate rules.
+        'refused': [dict({'name': name, 'contentBase64': b64(content), 'envelopeBase64': b64(envelope), 'refusal': code},
+                         **({'certificateCode': 'MalformedCertificate'} if code == 'CertificateRefused' else {}))
+                    for name, content, envelope, code in refused],
+        'malformedPayloads': [{'name': name, 'payloadBase64': b64(data)} for name, data in malformed_payloads],
+        'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data), 'refusal': 'MalformedEnvelope'} for name, data in malformed_envelopes],
+        'inline': [inline_vector(name, text_value, result) for name, text_value, result in inline],
+        'processCertificatesRefused': {
+            'note': 'Process certificates for the certificate rules (socialkeyinfrastructure.io#77, '
+                    'spec/account-key-chain.md "chainRef"): each differs from signer.processCertificateBase64 in the one way '
+                    'named (the last is the device certificate itself, in the process certificate\'s place), and a verifier refuses each. '
+                    'Their refusal codes are the certificate verifier\'s.',
+            'certificates': [{'name': name, 'certificateBase64': b64(data)} for name, data in certificate_cases],
+        },
+    })
 
 
 if __name__ == '__main__':
@@ -887,4 +1289,4 @@ if __name__ == '__main__':
     request_proofs()
     request_proofs_v2()
     messages()
-    account_key_chain()
+    content_signature(account_key_chain())
