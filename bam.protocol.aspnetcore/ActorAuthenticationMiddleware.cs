@@ -3,7 +3,6 @@ using Bam.Protocol.Server;
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -67,7 +66,7 @@ public sealed class ActorAuthenticationMiddleware
     /// </remarks>
     /// <exception cref="InvalidOperationException"><see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is out of range.</exception>
     [ActivatorUtilitiesConstructor]
-    public ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options, IOptions<KestrelServerOptions> kestrel)
+    public ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options, IOptions<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions> kestrel)
         : this(next, options, ServerWideLimitOf(kestrel))
     {
     }
@@ -86,7 +85,7 @@ public sealed class ActorAuthenticationMiddleware
         _serverWideLimit = serverWideLimit;
     }
 
-    private static long? ServerWideLimitOf(IOptions<KestrelServerOptions> kestrel)
+    private static long? ServerWideLimitOf(IOptions<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions> kestrel)
     {
         ArgumentNullException.ThrowIfNull(kestrel);
         return kestrel.Value.Limits.MaxRequestBodySize;
