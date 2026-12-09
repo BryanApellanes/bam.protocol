@@ -15,8 +15,10 @@ namespace Bam.Protocol.ContentSignatures;
 /// </summary>
 /// <remarks>
 /// The bytes come from anyone. The DER check reads only the outer elements, without recursing, so a part nested to its
-/// 65 536-byte limit is refused before anything else parses it. The nested-to-the-limit refused vectors in
-/// <c>spec/vectors/content-signature.json</c> guard that (bam.protocol#190 review).
+/// 65 536-byte limit at the outer level is refused before anything else parses it; the nested-to-the-limit refused
+/// vectors in <c>spec/vectors/content-signature.json</c> guard that. Nesting inside <c>tbsCertificate</c> passes the
+/// walk: the platform loaders keep an <c>ANY</c> opaque, and the certificate rules must not hand the bytes to a
+/// recursive parser (spec, "A part comes from anyone"; socialkeyinfrastructure.io#77).
 /// </remarks>
 public static class ContentSignatureCertificates
 {
