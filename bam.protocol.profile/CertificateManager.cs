@@ -104,9 +104,10 @@ public class CertificateManager : ICertificateManager
         {
             certificate = ReadOnBoundedStack(der);
         }
-        catch (Exception exception) when (exception is not InvalidOperationException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // Whatever BouncyCastle refused with, callers see the one documented failure.
+            // Whatever BouncyCastle refused with, callers see the one documented failure; running out of memory is not
+            // a malformed certificate, so it passes through.
             throw new InvalidOperationException(MalformedStoredCertificate, exception);
         }
         // The parser takes the first certificate out of a PKCS#7 bundle; what it read must be exactly the stored bytes.

@@ -144,10 +144,11 @@ public class DerNestingShould : UnitTestMenuContainer
         // Round 4 of the #204 review. A ladder of [0] { OCTET STRING { ... } } is scanned twice per rung (as the tag's
         // joined string and as the OCTET STRING itself), so the work doubles with each rung while the depth stays legal:
         // only the scan budget refuses it. Primitive tagged content is the documented boundary: it is not scanned.
-        When.A<DerNestingShould>("checks a 15-rung and a 3-rung tagged-string ladder, a 12-rung one in an extension, and 5,000 levels inside a primitive [0]",
+        When.A<DerNestingShould>("checks a 15-rung, a 6-rung and a 3-rung tagged-string ladder, a 12-rung one in an extension, and 5,000 levels inside a primitive [0]",
             () => this,
             _ => new BudgetOutcome(
                 DerNesting.IsWithin(TaggedStringLadder(15)),
+                DerNesting.IsWithin(TaggedStringLadder(6)),
                 DerNesting.IsWithin(TaggedStringLadder(3)),
                 DerNesting.IsWithin(CertificateWithExtension(TaggedStringLadder(12))),
                 DerNesting.IsWithin(Concat(new byte[] { 0x30, 0x82, 0x27, 0x14, 0x80, 0x82, 0x27, 0x10 }, IndefiniteSequences(5_000)))))
@@ -155,6 +156,7 @@ public class DerNestingShould : UnitTestMenuContainer
             .ShouldPass<BudgetOutcome>((because, outcome) =>
             {
                 because.ItsTrue("15 rungs, within the depth limit, are refused by the scan budget alone", !outcome.FifteenRungs);
+                because.ItsTrue("6 rungs, where the budget starts refusing, are refused (a looser budget shows up here)", !outcome.SixRungs);
                 because.ItsTrue("3 rungs pass, so the shape itself isn't refused", outcome.ThreeRungs);
                 because.ItsTrue("12 rungs in an extension are refused", !outcome.TwelveRungsInExtension);
                 because.ItsTrue("primitive tagged content is not scanned: the documented boundary", outcome.PrimitiveTaggedPasses);
@@ -425,7 +427,7 @@ public class DerNestingShould : UnitTestMenuContainer
 
     private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool FiveOctetLengthDeep, bool FiveOctetLengthForty, bool FiveOctetLengthInKey, bool CertificateDerRefusesExtension, bool CertificateDerRefusesKey, bool TaggedJoinInExtension, bool TaggedJoinInStructure, bool TaggedBitJoin, bool SegmentedShallow);
 
-    private sealed record BudgetOutcome(bool FifteenRungs, bool ThreeRungs, bool TwelveRungsInExtension, bool PrimitiveTaggedPasses);
+    private sealed record BudgetOutcome(bool FifteenRungs, bool SixRungs, bool ThreeRungs, bool TwelveRungsInExtension, bool PrimitiveTaggedPasses);
 
     private sealed record GuardOutcome(int Checked, int Passed, int ParsedCleanly, bool RealCertificate);
 

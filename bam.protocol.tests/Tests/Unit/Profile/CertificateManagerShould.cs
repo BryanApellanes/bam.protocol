@@ -406,6 +406,50 @@ public class CertificateManagerShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void WrapWhatBouncyCastleRefusesPastTheScreen()
+    {
+        // #204 round 5: a certificate within the depth limit that BouncyCastle still refuses (BasicConstraints is an
+        // INTEGER, not a SEQUENCE) reaches the parse; the caller must still see the one documented exception.
+        When.A<CertificateManager>("loads a stored certificate whose BasicConstraints value is 02 01 05",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                byte[] der = Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(new byte[] { 0x02, 0x01, 0x05 });
+                Exception? failure = LoadStoredFailure(Pem("CERTIFICATE", der));
+                return new WrapOutcome(DerNesting.IsWithin(der), failure?.GetType().Name ?? "loaded", failure?.InnerException?.GetType().Name ?? "none");
+            })
+            .TheTest
+            .ShouldPass<WrapOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the certificate passes the depth screen, so the parse is reached", outcome.PassesScreen);
+                because.ItsTrue($"the load throws InvalidOperationException ({outcome.Thrown})", outcome.Thrown == nameof(InvalidOperationException));
+                because.ItsTrue($"wrapping BouncyCastle's CertificateParsingException ({outcome.Inner})", outcome.Inner == "CertificateParsingException");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static Exception? LoadStoredFailure(string pem)
+    {
+        IProfileRepository repo = Substitute.For<IProfileRepository>();
+        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = "h", CertificateHashAlgorithm = "SHA256" });
+        repo.FindCertificateByHash("h").Returns(new CertificateData { Pem = pem, Hash = "h", HashAlgorithm = "SHA256" });
+        IActor actor = Substitute.For<IActor>();
+        actor.Handle.Returns("stored");
+        try
+        {
+            new CertificateManager(repo, null!).LoadRootCACertificate(actor);
+            return null;
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
+    }
+
+    private sealed record WrapOutcome(bool PassesScreen, string Thrown, string Inner);
+
     private sealed record RoundTripOutcome(X509Certificate Created, X509Certificate Loaded);
 
     private sealed record BoundedStackOutcome(int DerLength, string Result);
