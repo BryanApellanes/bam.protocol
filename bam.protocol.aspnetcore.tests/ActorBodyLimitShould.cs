@@ -6,6 +6,9 @@ using Bam.Test;
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Http.Metadata;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Options;
 
 namespace Bam.Protocol.AspNetCore.Tests;
 
@@ -170,6 +173,63 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RaiseTheServersLimitOnlyWhenNothingEarlierSetIt()
+    {
+        // bam.protocol#187: a cap above the server-wide limit used to get Kestrel's 413 below the cap.
+        When.A<ActorAuthenticationOptions>("gets anonymous requests on a server whose own limit is 8 KiB, below the 16 KiB cap: at that limit declared and chunked, at a lower limit an earlier middleware set, and through the constructor that doesn't know the server's limit",
+            () => Bounded,
+            options =>
+            {
+                const long ServerWide = 8 * 1024;
+                IOptions<KestrelServerOptions> kestrel = Options.Create(new KestrelServerOptions());
+                kestrel.Value.Limits.MaxRequestBodySize = ServerWide;
+                IOptions<KestrelServerOptions> kestrelAtCap = Options.Create(new KestrelServerOptions());
+                kestrelAtCap.Value.Limits.MaxRequestBodySize = Limit;
+                return new RaiseOutcome(
+                    LimitAfter(options, kestrel, ServerWide, 12 * 1024),
+                    LimitAfter(options, kestrel, ServerWide, null),
+                    LimitAfter(options, kestrel, 4 * 1024, 2 * 1024),
+                    LimitAfter(options, null, ServerWide, 12 * 1024),
+                    LimitAfter(options, kestrelAtCap, Limit, null),
+                    LimitAfter(options, kestrel, ServerWide, 12 * 1024, new RouteLimit(ServerWide)),
+                    ActorAuthenticationMiddleware.ShouldSetServerLimit(null, null, Limit),
+                    ActorAuthenticationMiddleware.ShouldSetServerLimit(Limit, Limit, Limit));
+            })
+            .TheTest
+            .ShouldPass<RaiseOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"with a declared length, the server-wide limit is raised to the cap ({outcome.Declared})", outcome.Declared == Limit);
+                because.ItsTrue($"with none, to the cap plus framing room ({outcome.Chunked})", outcome.Chunked == ActorAuthenticationMiddleware.ServerLimitFor(Limit, null));
+                because.ItsTrue($"a limit an earlier middleware set is kept ({outcome.SetEarlier})", outcome.SetEarlier == 4 * 1024);
+                because.ItsTrue($"without the server's settings nothing is raised ({outcome.Unknown})", outcome.Unknown == 8 * 1024);
+                because.ItsTrue($"a server limit equal to the cap is raised for a chunked body to the cap plus framing room ({outcome.ChunkedAtCap}; bam.protocol#188)",
+                    outcome.ChunkedAtCap == ActorAuthenticationMiddleware.ServerLimitFor(Limit, null));
+                because.ItsTrue($"a route's own limit is kept, even when it equals the server-wide one ({outcome.RouteLimit})", outcome.RouteLimit == 8 * 1024);
+                because.ItsTrue("an unlimited request is still lowered", outcome.UnlimitedLowered);
+                because.ItsTrue("a limit already at the target is left alone", !outcome.AtTargetSet);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static long? LimitAfter(ActorAuthenticationOptions options, IOptions<KestrelServerOptions>? kestrel, long current, long? declaredLength, RouteLimit? routeLimit = null)
+    {
+        ServerLimit limit = new ServerLimit(current);
+        DefaultHttpContext context = routeLimit is null
+            ? Requests.WithEndpoint(new AnonymousAccessAttribute())
+            : Requests.WithEndpoint(new AnonymousAccessAttribute(), routeLimit);
+        context.Features.Set<IHttpMaxRequestBodySizeFeature>(limit);
+        context.Request.ContentLength = declaredLength;
+        context.Response.Body = new MemoryStream();
+        RequestDelegate next = _ => Task.CompletedTask;
+        ActorAuthenticationMiddleware middleware = kestrel is null
+            ? new ActorAuthenticationMiddleware(next, options)
+            : new ActorAuthenticationMiddleware(next, options, kestrel);
+        middleware.InvokeAsync(context, Verifier(out _), new AnonymousActorProvider(), Everyone).GetAwaiter().GetResult();
+        return limit.MaxRequestBodySize;
+    }
+
+    [UnitTest]
     public void RefuseALimitOutOfRange()
     {
         When.A<ActorAuthenticationOptions>("builds the middleware with limits of 0, -1, the maximum plus one, and the maximum",
@@ -294,6 +354,19 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
         public bool IsReadOnly => false;
 
         public long? MaxRequestBodySize { get; set; }
+    }
+
+    private sealed record RaiseOutcome(long? Declared, long? Chunked, long? SetEarlier, long? Unknown, long? ChunkedAtCap, long? RouteLimit, bool UnlimitedLowered, bool AtTargetSet);
+
+    /// <summary>A route's own body limit, as <c>[RequestSizeLimit]</c> records it.</summary>
+    private sealed class RouteLimit : IRequestSizeLimitMetadata
+    {
+        public RouteLimit(long? limit)
+        {
+            MaxRequestBodySize = limit;
+        }
+
+        public long? MaxRequestBodySize { get; }
     }
 
     private sealed record BodyOutcome(bool NextCalled, int StatusCode, long SourceBytesRead, string ResponseBody);

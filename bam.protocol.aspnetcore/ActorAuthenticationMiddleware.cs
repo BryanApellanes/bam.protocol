@@ -3,8 +3,10 @@ using Bam.Protocol.Server;
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Bam.Protocol.AspNetCore;
 
@@ -35,6 +37,7 @@ public sealed class ActorAuthenticationMiddleware
 
     private readonly RequestDelegate _next;
     private readonly long _maxRequestBodyBytes;
+    private readonly long? _serverWideLimit;
 
     /// <summary>Creates the middleware with the default body limit of <see cref="ActorAuthenticationOptions"/>.</summary>
     /// <param name="next">The next delegate in the pipeline.</param>
@@ -45,8 +48,34 @@ public sealed class ActorAuthenticationMiddleware
     /// <summary>Creates the middleware.</summary>
     /// <param name="next">The next delegate in the pipeline.</param>
     /// <param name="options">The options; <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> bounds every request body.</param>
+    /// <remarks>
+    /// Without the server's own settings the middleware only ever lowers the server's per-request body limit, never
+    /// raises it. <see cref="ActorAuthenticationRegistration.UseActorAuthentication"/> uses the other constructor.
+    /// </remarks>
     /// <exception cref="InvalidOperationException"><see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is out of range.</exception>
-    public ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options)
+    public ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options) : this(next, options, serverWideLimit: null)
+    {
+    }
+
+    /// <summary>Creates the middleware, knowing the server-wide body limit Kestrel starts every request with.</summary>
+    /// <param name="next">The next delegate in the pipeline.</param>
+    /// <param name="options">The options; <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> bounds every request body.</param>
+    /// <param name="kestrel">Kestrel's options: <c>Limits.MaxRequestBodySize</c> is the limit each request starts with.</param>
+    /// <remarks>
+    /// A request whose limit still equals the server-wide one, so nothing earlier in the pipeline set it, has its limit
+    /// raised as well as lowered to <see cref="ServerLimitFor"/> (bam.protocol#187). See <see cref="ShouldSetServerLimit"/>.
+    /// The value is read once, here; Kestrel's limits don't reload. Only Kestrel is meant: on IIS or HTTP.sys these options
+    /// still resolve to Kestrel's default, so a server whose own starting limit differs is never raised, which is safe,
+    /// and one left at the shared 30,000,000-byte default is raised as on Kestrel.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException"><see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is out of range.</exception>
+    [ActivatorUtilitiesConstructor]
+    public ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options, IOptions<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions> kestrel)
+        : this(next, options, ServerWideLimitOf(kestrel))
+    {
+    }
+
+    private ActorAuthenticationMiddleware(RequestDelegate next, ActorAuthenticationOptions options, long? serverWideLimit)
     {
         ArgumentNullException.ThrowIfNull(next);
         ArgumentNullException.ThrowIfNull(options);
@@ -57,6 +86,13 @@ public sealed class ActorAuthenticationMiddleware
         }
         _next = next;
         _maxRequestBodyBytes = options.MaxRequestBodyBytes;
+        _serverWideLimit = serverWideLimit;
+    }
+
+    private static long? ServerWideLimitOf(IOptions<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions> kestrel)
+    {
+        ArgumentNullException.ThrowIfNull(kestrel);
+        return kestrel.Value.Limits.MaxRequestBodySize;
     }
 
     /// <summary>
@@ -125,15 +161,19 @@ public sealed class ActorAuthenticationMiddleware
     }
 
     /// <summary>
-    /// Lowers the server's own body limit toward this one when it is higher and can still change, and wraps the body so
-    /// a read past the limit fails with 413 whether or not the server enforces one (a test host, or a limit already
-    /// fixed). The wrapper is the exact bound on body bytes; the server's limit is a backstop on wire bytes.
+    /// Sets the server's own body limit to <see cref="ServerLimitFor"/> when <see cref="ShouldSetServerLimit"/> says so
+    /// and the limit can still change, and wraps the body so a read past the limit fails with 413 whether or not the
+    /// server enforces one (a test host, or a limit already fixed). The wrapper is the exact bound on body bytes; the
+    /// server's limit is a backstop on wire bytes.
     /// </summary>
     private BoundedRequestBodyStream BoundBody(HttpContext context)
     {
         IHttpMaxRequestBodySizeFeature? serverLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
         long target = ServerLimitFor(_maxRequestBodyBytes, context.Request.ContentLength);
-        if (serverLimit is not null && !serverLimit.IsReadOnly && (serverLimit.MaxRequestBodySize is null || serverLimit.MaxRequestBodySize > target))
+        // A route that declares its own limit ([RequestSizeLimit], WithRequestSizeLimit) had it applied by UseRouting,
+        // before this middleware: whatever its value, it was set earlier, so it is only ever lowered.
+        long? serverWide = context.GetEndpoint()?.Metadata.GetMetadata<IRequestSizeLimitMetadata>() is null ? _serverWideLimit : null;
+        if (serverLimit is not null && !serverLimit.IsReadOnly && ShouldSetServerLimit(serverLimit.MaxRequestBodySize, serverWide, target))
         {
             serverLimit.MaxRequestBodySize = target;
         }
@@ -151,10 +191,45 @@ public sealed class ActorAuthenticationMiddleware
     /// </summary>
     /// <param name="maxRequestBodyBytes">The configured body cap.</param>
     /// <param name="declaredLength">The request's Content-Length, or null when it declares none.</param>
-    /// <returns>The server limit to lower to.</returns>
+    /// <returns>The server limit to set.</returns>
+    /// <remarks>
+    /// A host that pins the per-request limit itself, before this middleware or instead of it, needs the same room for
+    /// chunked bodies: a limit of exactly the cap refuses chunked bodies some way under it.
+    /// </remarks>
     public static long ServerLimitFor(long maxRequestBodyBytes, long? declaredLength)
     {
         return declaredLength is null ? maxRequestBodyBytes + Math.Max(maxRequestBodyBytes, ChunkedFramingFloor) : maxRequestBodyBytes;
+    }
+
+    /// <summary>
+    /// Whether the middleware sets a request's server limit to <paramref name="target"/> (bam.protocol#187). It always
+    /// lowers a limit that is unset or above the target. It raises one below the target only while that limit still equals
+    /// the server-wide one: then nothing earlier in the pipeline chose a limit for this request, and the host's own
+    /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is the deliberate choice, so a cap above Kestrel's
+    /// 30,000,000-byte default, or a server limit set equal to the cap, no longer answers 413 below the cap.
+    /// </summary>
+    /// <remarks>
+    /// A limit set earlier is kept, with one exception. A route's own limit (<see cref="IRequestSizeLimitMetadata"/>,
+    /// applied by <c>UseRouting</c>) is always kept: the middleware passes no server-wide limit for such a route. A limit
+    /// an earlier middleware set is kept when it differs from the server-wide one. The feature doesn't say who set its
+    /// value, though, so a middleware that pins exactly the server-wide value looks untouched and is raised to the target.
+    /// The body is still bounded at the cap either way. A middleware that must hold such a limit runs after this one,
+    /// or the host lowers <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/>.
+    /// </remarks>
+    /// <param name="current">The request's server limit now; null when unlimited.</param>
+    /// <param name="serverWideLimit">
+    /// The limit every request starts with (Kestrel's <c>Limits.MaxRequestBodySize</c>); null when unknown or unlimited.
+    /// An unlimited <paramref name="current"/> is lowered either way, so the two need no telling apart.
+    /// </param>
+    /// <param name="target">The limit <see cref="ServerLimitFor"/> chose.</param>
+    /// <returns>True to set the request's limit to <paramref name="target"/>.</returns>
+    public static bool ShouldSetServerLimit(long? current, long? serverWideLimit, long target)
+    {
+        if (current is null || current > target)
+        {
+            return true;
+        }
+        return serverWideLimit is not null && current == serverWideLimit && current < target;
     }
 
     /// <summary>The least framing room a body with no declared length gets over the cap (<see cref="ServerLimitFor"/>).</summary>
