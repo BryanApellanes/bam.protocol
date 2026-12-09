@@ -934,6 +934,16 @@ CERTIFICATE_AUTHORITY = der_extension(BASIC_CONSTRAINTS_OID, True, b'\x30\x03\x0
 DIGITAL_SIGNATURE = der_extension(KEY_USAGE_OID, True, b'\x03\x02\x07\x80')
 
 
+def refused_vector(name, content, envelope, code, certificate_code=None):
+    """One refused vector; a CertificateRefused one must name its certificate code, and only it may."""
+    if (code == 'CertificateRefused') != (certificate_code is not None):
+        raise ValueError(f'{name}: a CertificateRefused vector, and only one, names its certificate code')
+    vector = {'name': name, 'contentBase64': b64(content), 'envelopeBase64': b64(envelope), 'refusal': code}
+    if certificate_code is not None:
+        vector['certificateCode'] = certificate_code
+    return vector
+
+
 def certificate(label, issuer, subject, not_before, not_after, subject_key, extensions, signer, tbs_algorithm=ECDSA_WITH_SHA256):
     """A DER X.509 v3 certificate, ECDSA with SHA-256, signed with a low S as every signature here is. tbs_algorithm
     replaces tbsCertificate.signature only (the outer signatureAlgorithm stays the pin), for refused vectors."""
@@ -1113,13 +1123,13 @@ def content_signature(context):
          with_parts(process_certificate_with('content process', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], tbs_algorithm=null_parameters)), 'BadSignature'),
         ('the device certificate signed over a tbsCertificate whose algorithm has NULL parameters', text,
          with_parts(process_certificate, certificate('content device', device_name, device_name, device_from, device_to, device, [chain_ref], device,
-                                                     null_parameters)), 'CertificateRefused'),
-        ('the device certificate with NULL signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, null_parameters)), 'CertificateRefused'),
-        ('the device certificate with BER inside the signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, ber_parameters)), 'CertificateRefused'),
-        ('the device certificate with a non-minimal outer length', text, with_parts(process_certificate, long_form(device_certificate)), 'CertificateRefused'),
-        ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused'),
-        ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused'),
-        ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused'),
+                                                     null_parameters)), 'CertificateRefused', 'MalformedCertificate'),
+        ('the device certificate with NULL signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, null_parameters)), 'CertificateRefused', 'MalformedCertificate'),
+        ('the device certificate with BER inside the signature algorithm parameters', text, with_parts(process_certificate, with_outer_algorithm(device_certificate, ber_parameters)), 'CertificateRefused', 'MalformedCertificate'),
+        ('the device certificate with a non-minimal outer length', text, with_parts(process_certificate, long_form(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
+        ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
+        ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused', 'MalformedCertificate'),
+        ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
     ]
 
     sha = hashlib.sha256(text).hexdigest()
@@ -1260,11 +1270,9 @@ def content_signature(context):
         'eightReceipts': {'note': 'Eight receipt parts, the most an envelope carries; they are not real receipts, so only the '
                                   'envelope decodes. The signature and content are those of the first valid vector.',
                           'envelopeBase64': b64(eight_receipts), 'receiptCount': 8},
-        # The verifier itself refuses a part-4 certificate that is not one DER certificate, so every CertificateRefused here
-        # carries the verifier's own code, not one from the certificate rules.
-        'refused': [dict({'name': name, 'contentBase64': b64(content), 'envelopeBase64': b64(envelope), 'refusal': code},
-                         **({'certificateCode': 'MalformedCertificate'} if code == 'CertificateRefused' else {}))
-                    for name, content, envelope, code in refused],
+        # A CertificateRefused vector names its certificate code in its own tuple (refused_vector refuses one that doesn't),
+        # so a later vector refused by the rules with another code can't be mislabelled.
+        'refused': [refused_vector(*vector) for vector in refused],
         'malformedPayloads': [{'name': name, 'payloadBase64': b64(data)} for name, data in malformed_payloads],
         'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data), 'refusal': 'MalformedEnvelope'} for name, data in malformed_envelopes],
         'inline': [inline_vector(name, text_value, result) for name, text_value, result in inline],
