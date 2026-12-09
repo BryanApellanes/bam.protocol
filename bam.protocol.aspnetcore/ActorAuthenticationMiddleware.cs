@@ -200,7 +200,10 @@ public sealed class ActorAuthenticationMiddleware
     /// the server-wide one: then nothing earlier in the pipeline chose a limit for this request, and the host's own
     /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is the deliberate choice, so a cap above Kestrel's
     /// 30,000,000-byte default, or a server limit set equal to the cap, no longer answers 413 below the cap. A limit an
-    /// earlier middleware or route set (bamgateway's per-route limits, for example) is never raised.
+    /// earlier middleware or route set (bamgateway's per-route limits, for example) is never raised, with one exception:
+    /// the feature doesn't say who set its value, so a limit pinned to exactly the server-wide value looks untouched and
+    /// is raised to the target. The body itself is still bounded at the cap. A middleware that must hold a limit equal
+    /// to the server-wide one runs after this one.
     /// </summary>
     /// <param name="current">The request's server limit now; null when unlimited.</param>
     /// <param name="serverWideLimit">

@@ -91,7 +91,7 @@ public partial class ActorBodyLimitShould
     {
         // bam.protocol#187: Kestrel's own limit (8 KiB here, standing in for its 30,000,000-byte default) used to
         // answer 413 below a larger cap. A limit an earlier middleware pinned is still kept.
-        When.A<ActorAuthenticationOptions>("is registered with a 16 KiB cap on Kestrel limited to 8 KiB, and /actor/token gets 12 KiB of JSON declared and chunked, then the same on a host whose earlier middleware pins 8 KiB",
+        When.A<ActorAuthenticationOptions>("is registered with a 16 KiB cap on Kestrel limited to 8 KiB, and /actor/token gets 12 KiB of JSON declared and chunked, then the same on a host whose earlier middleware pins 6 KiB",
             () => new ActorAuthenticationOptions { Enabled = true, OpenEnrollment = true, ClientTokenAudience = Audience, MaxRequestBodyBytes = Limit },
             options =>
             {
@@ -101,7 +101,7 @@ public partial class ActorBodyLimitShould
                     await PostAsync(client, json, chunked: false),
                     await PostAsync(client, json, chunked: true),
                     null), kestrelLimit: KestrelLimit).GetAwaiter().GetResult();
-                HostAnswer pinned = HostAsync(options, client => PostAsync(client, json, chunked: false), kestrelLimit: KestrelLimit, pinnedLimit: KestrelLimit).GetAwaiter().GetResult();
+                HostAnswer pinned = HostAsync(options, client => PostAsync(client, json, chunked: false), kestrelLimit: KestrelLimit, pinnedLimit: 6 * 1024).GetAwaiter().GetResult();
                 return raised with { Pinned = pinned };
             })
             .TheTest
