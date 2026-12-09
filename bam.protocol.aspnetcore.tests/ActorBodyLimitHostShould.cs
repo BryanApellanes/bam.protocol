@@ -107,8 +107,8 @@ public partial class ActorBodyLimitShould
             .TheTest
             .ShouldPass<RaisedOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"a declared body over Kestrel's limit but under the cap is not refused for size ({outcome.Declared})", outcome.Declared.Status != 413);
-                because.ItsTrue($"nor is a chunked one ({outcome.Chunked})", outcome.Chunked.Status != 413);
+                because.ItsTrue($"a declared body over Kestrel's limit but under the cap is read whole and its token refused, not cut off ({outcome.Declared})", outcome.Declared.Status == 401);
+                because.ItsTrue($"and so is a chunked one ({outcome.Chunked})", outcome.Chunked.Status == 401);
                 because.ItsTrue($"a limit an earlier middleware pinned still answers 413 ({outcome.Pinned})", outcome.Pinned?.Status == 413);
             })
             .SoBeHappy()

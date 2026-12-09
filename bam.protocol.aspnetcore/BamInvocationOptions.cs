@@ -37,7 +37,7 @@ public sealed record BamInvocationOptions
     public string? MaxBodyBytesProblem()
     {
         return MaxBodyBytes <= 0 || MaxBodyBytes > ActorAuthenticationOptions.MaximumRequestBodyBytesLimit
-            ? $"BamInvocationOptions.MaxBodyBytes must be positive and at most {ActorAuthenticationOptions.MaximumRequestBodyBytesLimit} bytes (100 MiB); it is {MaxBodyBytes}."
+            ? $"BamInvocationOptions.MaxBodyBytes must be positive and at most {ActorAuthenticationOptions.MaximumRequestBodyBytesLimit} bytes ({ActorAuthenticationOptions.MaximumRequestBodyBytesLimit / (1024 * 1024)} MiB); it is {MaxBodyBytes}."
             : null;
     }
 

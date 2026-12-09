@@ -6,6 +6,7 @@ using Bam.Test;
 using Bam.Web;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Options;
 
@@ -182,11 +183,15 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
                 const long ServerWide = 8 * 1024;
                 IOptions<KestrelServerOptions> kestrel = Options.Create(new KestrelServerOptions());
                 kestrel.Value.Limits.MaxRequestBodySize = ServerWide;
+                IOptions<KestrelServerOptions> kestrelAtCap = Options.Create(new KestrelServerOptions());
+                kestrelAtCap.Value.Limits.MaxRequestBodySize = Limit;
                 return new RaiseOutcome(
                     LimitAfter(options, kestrel, ServerWide, 12 * 1024),
                     LimitAfter(options, kestrel, ServerWide, null),
                     LimitAfter(options, kestrel, 4 * 1024, 2 * 1024),
                     LimitAfter(options, null, ServerWide, 12 * 1024),
+                    LimitAfter(options, kestrelAtCap, Limit, null),
+                    LimitAfter(options, kestrel, ServerWide, 12 * 1024, new RouteLimit(ServerWide)),
                     ActorAuthenticationMiddleware.ShouldSetServerLimit(null, null, Limit),
                     ActorAuthenticationMiddleware.ShouldSetServerLimit(Limit, Limit, Limit));
             })
@@ -197,6 +202,9 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
                 because.ItsTrue($"with none, to the cap plus framing room ({outcome.Chunked})", outcome.Chunked == ActorAuthenticationMiddleware.ServerLimitFor(Limit, null));
                 because.ItsTrue($"a limit an earlier middleware set is kept ({outcome.SetEarlier})", outcome.SetEarlier == 4 * 1024);
                 because.ItsTrue($"without the server's settings nothing is raised ({outcome.Unknown})", outcome.Unknown == 8 * 1024);
+                because.ItsTrue($"a server limit equal to the cap is raised for a chunked body to the cap plus framing room ({outcome.ChunkedAtCap}; bam.protocol#188)",
+                    outcome.ChunkedAtCap == ActorAuthenticationMiddleware.ServerLimitFor(Limit, null));
+                because.ItsTrue($"a route's own limit is kept, even when it equals the server-wide one ({outcome.RouteLimit})", outcome.RouteLimit == 8 * 1024);
                 because.ItsTrue("an unlimited request is still lowered", outcome.UnlimitedLowered);
                 because.ItsTrue("a limit already at the target is left alone", !outcome.AtTargetSet);
             })
@@ -204,10 +212,12 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
-    private static long? LimitAfter(ActorAuthenticationOptions options, IOptions<KestrelServerOptions>? kestrel, long current, long? declaredLength)
+    private static long? LimitAfter(ActorAuthenticationOptions options, IOptions<KestrelServerOptions>? kestrel, long current, long? declaredLength, RouteLimit? routeLimit = null)
     {
         ServerLimit limit = new ServerLimit(current);
-        DefaultHttpContext context = Requests.WithEndpoint(new AnonymousAccessAttribute());
+        DefaultHttpContext context = routeLimit is null
+            ? Requests.WithEndpoint(new AnonymousAccessAttribute())
+            : Requests.WithEndpoint(new AnonymousAccessAttribute(), routeLimit);
         context.Features.Set<IHttpMaxRequestBodySizeFeature>(limit);
         context.Request.ContentLength = declaredLength;
         context.Response.Body = new MemoryStream();
@@ -346,7 +356,18 @@ public partial class ActorBodyLimitShould : UnitTestMenuContainer
         public long? MaxRequestBodySize { get; set; }
     }
 
-    private sealed record RaiseOutcome(long? Declared, long? Chunked, long? SetEarlier, long? Unknown, bool UnlimitedLowered, bool AtTargetSet);
+    private sealed record RaiseOutcome(long? Declared, long? Chunked, long? SetEarlier, long? Unknown, long? ChunkedAtCap, long? RouteLimit, bool UnlimitedLowered, bool AtTargetSet);
+
+    /// <summary>A route's own body limit, as <c>[RequestSizeLimit]</c> records it.</summary>
+    private sealed class RouteLimit : IRequestSizeLimitMetadata
+    {
+        public RouteLimit(long? limit)
+        {
+            MaxRequestBodySize = limit;
+        }
+
+        public long? MaxRequestBodySize { get; }
+    }
 
     private sealed record BodyOutcome(bool NextCalled, int StatusCode, long SourceBytesRead, string ResponseBody);
 
