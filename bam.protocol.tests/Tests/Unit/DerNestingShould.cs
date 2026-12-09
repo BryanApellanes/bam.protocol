@@ -15,7 +15,7 @@ public class DerNestingShould : UnitTestMenuContainer
     [UnitTest]
     public void BoundTheDepthWithoutRecursing()
     {
-        When.A<DerNestingShould>("checks nesting at the limit, one past it, 64 KiB deep, inside an OCTET STRING, with a trailing byte, in BER, and a real certificate",
+        When.A<DerNestingShould>("checks nesting at the limit, one past it, 16,384 levels deep, inside an OCTET STRING, with a trailing byte, in BER, and a real certificate",
             () => this,
             _ =>
             {
