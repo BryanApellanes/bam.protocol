@@ -2,6 +2,7 @@ using Bam.Encryption;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
+using System.Security.Cryptography;
 using Org.BouncyCastle.X509;
 
 namespace Bam.Protocol;
@@ -83,9 +84,57 @@ public class CertificateManager : ICertificateManager
         return certificate;
     }
 
+    /// <summary>The longest stored certificate PEM read back, in characters (bam.protocol#191).</summary>
+    /// <remarks>An RSA-4096 certificate issued here is under 3,000 characters of PEM.</remarks>
+    public const int MaximumPemLength = 16 * 1024;
+
+    /// <summary>
+    /// Reads a stored certificate back. The PEM is written only by <see cref="SaveCertificate"/>, from certificates this
+    /// manager issued, but storage is outside this process, so the bytes are screened before BouncyCastle's recursive
+    /// parser sees them (bam.protocol#191): a size bound, exactly one <c>CERTIFICATE</c> block with nothing else but
+    /// whitespace, and DER nested no deeper than <see cref="DerNesting.DefaultMaximumDepth"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The stored PEM is not one well-formed certificate.</exception>
     private static X509Certificate ParseCertificate(string pem)
     {
+        byte[] der = CertificateDer(pem)
+            ?? throw new InvalidOperationException("The stored certificate is not a single well-formed PEM certificate.");
         X509CertificateParser parser = new X509CertificateParser();
-        return parser.ReadCertificate(System.Text.Encoding.UTF8.GetBytes(pem));
+        X509Certificate? certificate = parser.ReadCertificate(der);
+        return certificate ?? throw new InvalidOperationException("The stored certificate is not a single well-formed PEM certificate.");
+    }
+
+    /// <summary>
+    /// The DER of <paramref name="pem"/> when it is exactly one <c>CERTIFICATE</c> block, at most
+    /// <see cref="MaximumPemLength"/> characters, whose DER is one element nested within
+    /// <see cref="DerNesting.DefaultMaximumDepth"/>; otherwise null.
+    /// </summary>
+    /// <param name="pem">The PEM text.</param>
+    /// <returns>The certificate's DER, or null.</returns>
+    public static byte[]? CertificateDer(string? pem)
+    {
+        if (string.IsNullOrEmpty(pem) || pem.Length > MaximumPemLength)
+        {
+            return null;
+        }
+
+        if (!PemEncoding.TryFind(pem, out PemFields fields))
+        {
+            return null;
+        }
+
+        ReadOnlySpan<char> text = pem.AsSpan();
+        if (!text[fields.Label].SequenceEqual("CERTIFICATE") || !text[..fields.Location.Start].IsWhiteSpace() || !text[fields.Location.End..].IsWhiteSpace())
+        {
+            return null;
+        }
+
+        byte[] der = new byte[fields.DecodedDataLength];
+        if (!Convert.TryFromBase64Chars(text[fields.Base64Data], der, out int written) || written != der.Length)
+        {
+            return null;
+        }
+
+        return DerNesting.IsWithin(der) ? der : null;
     }
 }

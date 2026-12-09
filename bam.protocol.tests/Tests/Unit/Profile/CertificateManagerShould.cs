@@ -307,5 +307,71 @@ public class CertificateManagerShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseAStoredCertificateThatIsNotOneShallowPemCertificate()
+    {
+        // bam.protocol#191: stored PEM is screened before BouncyCastle's recursive parser sees it.
+        When.A<CertificateManager>("loads stored certificates that are nested 20,000 levels deep, two certificates, prefixed with text, the wrong label, and over the size bound",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ => new StoredPemOutcome(
+                LoadStored(Pem("CERTIFICATE", NestedSequences(20_000))),
+                LoadStored(Pem("CERTIFICATE", NestedSequences(3)) + Pem("CERTIFICATE", NestedSequences(3))),
+                LoadStored("junk\n" + Pem("CERTIFICATE", NestedSequences(3))),
+                LoadStored(Pem("PRIVATE KEY", NestedSequences(3))),
+                LoadStored(new string(' ', CertificateManager.MaximumPemLength) + Pem("CERTIFICATE", NestedSequences(3))),
+                CertificateManager.CertificateDer(Pem("CERTIFICATE", NestedSequences(3)) + "\n\n") is not null))
+        .TheTest
+        .ShouldPass<StoredPemOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a deeply nested certificate is refused cleanly, and the process lives ({outcome.Nested})", outcome.Nested == nameof(InvalidOperationException));
+            because.ItsTrue($"two certificates are refused ({outcome.Two})", outcome.Two == nameof(InvalidOperationException));
+            because.ItsTrue($"text before the block is refused ({outcome.Prefixed})", outcome.Prefixed == nameof(InvalidOperationException));
+            because.ItsTrue($"another label is refused ({outcome.WrongLabel})", outcome.WrongLabel == nameof(InvalidOperationException));
+            because.ItsTrue($"PEM over the size bound is refused ({outcome.Oversized})", outcome.Oversized == nameof(InvalidOperationException));
+            because.ItsTrue("trailing whitespace is allowed", outcome.TrailingWhitespaceAccepted);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static string LoadStored(string pem)
+    {
+        IProfileRepository repo = Substitute.For<IProfileRepository>();
+        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = "h", CertificateHashAlgorithm = "SHA256" });
+        repo.FindCertificateByHash("h").Returns(new CertificateData { Pem = pem, Hash = "h", HashAlgorithm = "SHA256" });
+        IActor actor = Substitute.For<IActor>();
+        actor.Handle.Returns("stored");
+        try
+        {
+            new CertificateManager(repo, null!).LoadRootCACertificate(actor);
+            return "loaded";
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name;
+        }
+    }
+
+    private static string Pem(string label, byte[] der)
+    {
+        return new string(System.Security.Cryptography.PemEncoding.Write(label, der)) + "\n";
+    }
+
+    private static byte[] NestedSequences(int depth)
+    {
+        System.Formats.Asn1.AsnWriter writer = new System.Formats.Asn1.AsnWriter(System.Formats.Asn1.AsnEncodingRules.DER);
+        for (int level = 0; level < depth; level++)
+        {
+            writer.PushSequence();
+        }
+        for (int level = 0; level < depth; level++)
+        {
+            writer.PopSequence();
+        }
+        return writer.Encode();
+    }
+
+    private sealed record StoredPemOutcome(string Nested, string Two, string Prefixed, string WrongLabel, string Oversized, bool TrailingWhitespaceAccepted);
+
     private sealed record LeafVsCaOutcome(int RootBasicConstraints, int SignedBasicConstraints);
 }
