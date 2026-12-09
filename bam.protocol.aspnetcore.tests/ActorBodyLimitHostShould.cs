@@ -67,7 +67,11 @@ public partial class ActorBodyLimitShould
             options => HostAsync(options, async client =>
             {
                 HostAnswer declared = await PostAsync(client, new byte[Limit + 1], chunked: false);
-                HostAnswer chunked = await PostAsync(client, new byte[64 * 1024], chunked: true);
+                // A JSON body the binder must read past the limit to finish: zero bytes would be refused as malformed JSON
+                // (400) at the first byte, before the limit is reached, now that Kestrel no longer refuses chunked bodies
+                // on its own at the limit (bam.protocol#188).
+                byte[] oversizedJson = Encoding.UTF8.GetBytes("{\"ClientToken\":\"" + new string('a', 64 * 1024) + "\"}");
+                HostAnswer chunked = await PostAsync(client, oversizedJson, chunked: true);
                 HostAnswer small = await PostAsync(client, Encoding.UTF8.GetBytes("{\"ClientToken\":\"not-a-token\"}"), chunked: false);
                 return new HostOutcome(declared, chunked, small);
             }).GetAwaiter().GetResult())
