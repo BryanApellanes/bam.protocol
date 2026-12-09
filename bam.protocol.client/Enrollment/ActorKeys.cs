@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Bam.Encryption;
+using Bam.Protocol.Data;
 using Bam.Protocol.Profile;
 using Org.BouncyCastle.Crypto;
 
@@ -68,27 +69,12 @@ public sealed class ActorKeys : IDisposable
     }
 
     /// <summary>
-    /// Gets whether a handle can name saved keys: 1 to 64 characters, starting with an ASCII letter or digit, then letters,
-    /// digits, <c>.</c>, <c>_</c> or <c>-</c>. This is bam.protocol#158's handle pattern.
+    /// Gets whether a handle can name saved keys. The rule is <see cref="KeySetHandles.IsValid"/>'s
+    /// (bam.protocol#158); this member delegates to it so the two can't drift.
     /// </summary>
     /// <param name="handle">The handle.</param>
-    public static bool IsValidHandle(string? handle)
-    {
-        if (string.IsNullOrEmpty(handle) || handle.Length > 64 || !IsAsciiLetterOrDigit(handle[0]))
-        {
-            return false;
-        }
-
-        foreach (char c in handle)
-        {
-            if (!IsAsciiLetterOrDigit(c) && c != '.' && c != '_' && c != '-')
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    /// <returns>True if <see cref="KeySetHandles.IsValid"/> accepts the handle.</returns>
+    public static bool IsValidHandle(string? handle) => KeySetHandles.IsValid(handle);
 
     /// <summary>The name under which <see cref="Save"/> keeps a handle's RSA key pair.</summary>
     /// <param name="handle">The actor's handle.</param>
@@ -216,8 +202,6 @@ public sealed class ActorKeys : IDisposable
         string suffix = Convert.ToHexString(digest, 0, 8).ToLowerInvariant();
         return $"actor-{handle}-{suffix}-{kind}";
     }
-
-    private static bool IsAsciiLetterOrDigit(char c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 
     private static void Clear(byte[]? bytes)
     {
