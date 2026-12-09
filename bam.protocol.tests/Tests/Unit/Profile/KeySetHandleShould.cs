@@ -1,5 +1,6 @@
 using Bam.Data.Objects;
 using Bam.Encryption;
+using Bam.Protocol.Client.Enrollment;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
@@ -60,6 +61,25 @@ public class KeySetHandleShould : UnitTestMenuContainer
                 because.ItsTrue($"every registrable handle passes ({string.Join(", ", outcome.WronglyRefused)})", outcome.WronglyRefused.Length == 0);
                 because.ItsTrue($"every refused handle fails ({string.Join(", ", outcome.WronglyAccepted.Select(Escape))})", outcome.WronglyAccepted.Length == 0);
                 because.ItsTrue("null fails", !outcome.NullAccepted);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AgreeWithTheClientsHandleCheck()
+    {
+        // bam.protocol#189: ActorKeys.IsValidHandle delegates to KeySetHandles.IsValid; pin that they agree on every case.
+        When.A<KeySetHandleShould>("asks ActorKeys.IsValidHandle and KeySetHandles.IsValid about the same handles",
+            () => this,
+            _ => new AgreementOutcome(
+                Registrable.Concat(Refused).Where(handle => ActorKeys.IsValidHandle(handle) != KeySetHandles.IsValid(handle)).ToArray(),
+                ActorKeys.IsValidHandle(null) == KeySetHandles.IsValid(null)))
+            .TheTest
+            .ShouldPass<AgreementOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the two checks agree on every handle ({string.Join(", ", outcome.Disagreements.Select(Escape))})", outcome.Disagreements.Length == 0);
+                because.ItsTrue("the two checks agree on null", outcome.AgreeOnNull);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -203,6 +223,8 @@ public class KeySetHandleShould : UnitTestMenuContainer
     private static string Escape(string handle) => string.Concat(handle.Select(character => character < 32 || character > 126 ? $"\\u{(int)character:X4}" : character.ToString()));
 
     private sealed record PatternOutcome(string[] WronglyRefused, string[] WronglyAccepted, bool NullAccepted);
+
+    private sealed record AgreementOutcome(string[] Disagreements, bool AgreeOnNull);
 
     private sealed record CaseVariantOutcome(bool AliceAlice, bool Punctuated, bool Same, bool Different, bool Null);
 
