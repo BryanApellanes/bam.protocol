@@ -28,21 +28,39 @@ namespace Bam.Protocol;
 /// counts. Reading further than a parser would only counts more, which is safe; stopping sooner is not.</item>
 /// <item>The segments of a constructed string are joined and the result scanned once, as one string, because a parser
 /// decodes the joined octets, and nesting can continue across a segment boundary. The segments' own nesting counts.</item>
-/// <item>A constructed tagged element whose children are all <c>OCTET STRING</c>s is also scanned as their joined
-/// octets, because a parser reading it as an implicitly tagged <c>OCTET STRING</c> joins them.</item>
+/// <item>A constructed tagged element whose children are all <c>OCTET STRING</c>s, or all <c>BIT STRING</c>s, is also
+/// scanned as their joined octets, because a parser reading it as an implicitly tagged string joins them.</item>
 /// <item>Strings inside strings are scanned the same way. Every walk keeps its own stack, and the bytes queued for
-/// scanning are bounded at 64 times the input, so scanning content more than once can't compound; past the bound the
-/// input is refused.</item>
+/// scanning are bounded at <see cref="ScanBudgetMultiple"/> times the input plus <see cref="ScanBudgetFloor"/>, so
+/// scanning content more than once can't compound; past the bound the input is refused.</item>
 /// </list>
+/// <para>
+/// What is not scanned: the content of a <em>primitive</em> tagged element (<c>[n] IMPLICIT OCTET STRING</c> in its DER
+/// form, <c>80 L ...</c>). Certificates carry text and addresses that way (GeneralName's DNS names, URIs, IP addresses),
+/// and reading those bytes as nesting would refuse real certificates. A consumer that reads an implicitly tagged primitive
+/// string and then parses its octets as ASN.1 must screen those octets with <see cref="IsWithin"/> itself.
+/// </para>
+/// <para>
+/// The stop conditions mirror BouncyCastle 2.6.2's <c>Asn1InputStream</c> (<c>ReadTagNumber</c>, <c>ReadLength</c>).
+/// When the BouncyCastle.Cryptography package is upgraded, re-check them against its source and run
+/// <c>DerNestingShould.NeverPassWhatOverflowsBouncyCastle</c>.
+/// </para>
 /// </remarks>
 public static class DerNesting
 {
     /// <summary>A depth no certificate needs: certificates nest only a few levels deep, extension values included.</summary>
     public const int DefaultMaximumDepth = 32;
 
+    /// <summary>How many times the input's length may be queued for scanning, in all, before the input is refused.</summary>
+    public const int ScanBudgetMultiple = 64;
+
+    /// <summary>Bytes added to the scan budget, so short inputs aren't refused for it.</summary>
+    public const int ScanBudgetFloor = 4096;
+
     /// <summary>
     /// Gets whether <paramref name="der"/> is exactly one DER element, with nothing after it, nested at most
     /// <paramref name="maximumDepth"/> levels deep, including what its <c>OCTET STRING</c>s and <c>BIT STRING</c>s carry.
+    /// The content of primitive tagged elements is not scanned; see the remarks on <see cref="DerNesting"/>.
     /// </summary>
     /// <param name="der">The bytes to check.</param>
     /// <param name="maximumDepth">The deepest nesting allowed; the outermost element is level 1.</param>
@@ -59,7 +77,7 @@ public static class DerNesting
             return false;
         }
 
-        Scans carried = new Scans((64L * der.Length) + 4096);
+        Scans carried = new Scans(((long)ScanBudgetMultiple * der.Length) + ScanBudgetFloor);
         if (!StrictWithin(der, maximumDepth, carried))
         {
             return false;
@@ -191,7 +209,7 @@ public static class DerNesting
             if (header.Constructed && header.UniversalString)
             {
                 // The string's segments are read once, as the parser reads them, and the scan goes on after it.
-                Joined joined = JoinedSegments(data, position, header.Length, header.BitString, false);
+                Joined joined = JoinedSegments(data, position, header.Length, header.BitString, Segments.Any);
                 if (depth + joined.Depth > maximumDepth)
                 {
                     return false;
@@ -247,7 +265,7 @@ public static class DerNesting
     /// way a parser builds its octets, and measures how deep its segments nest below it. Reading stops where the
     /// headers stop; what was joined by then is returned, and the result is not complete.
     /// </summary>
-    private static Joined JoinedSegments(ReadOnlySpan<byte> data, int start, long length, bool bitString, bool octetStringsOnly)
+    private static Joined JoinedSegments(ReadOnlySpan<byte> data, int start, long length, bool bitString, Segments only)
     {
         List<byte> octets = new List<byte>();
         Stack<int> open = new Stack<int>();
@@ -282,7 +300,8 @@ public static class DerNesting
             }
 
             deepest = Math.Max(deepest, level);
-            if (octetStringsOnly && (!header.UniversalString || header.BitString))
+            if ((only == Segments.OctetStrings && (!header.UniversalString || header.BitString))
+                || (only == Segments.BitStrings && !header.BitString))
             {
                 return new Joined(ReadOnlyMemory<byte>.Empty, deepest, position, false, false);
             }
@@ -399,14 +418,29 @@ public static class DerNesting
     private readonly record struct Joined(ReadOnlyMemory<byte> Octets, int Depth, int End, bool Complete, bool IsString);
 
     /// <summary>
-    /// Queues the joined octets of a constructed tagged element whose children are all <c>OCTET STRING</c>s: a parser
-    /// reading it as an implicitly tagged <c>OCTET STRING</c> joins them, and nesting can continue across the joins. Its
-    /// children are still scanned one by one as well, since a parser reading the tag explicitly sees them that way.
+    /// Queues the joined octets of a constructed tagged element whose children are all <c>OCTET STRING</c>s, or all
+    /// <c>BIT STRING</c>s (each segment's pad byte dropped): a parser reading it as an implicitly tagged string joins
+    /// them, and nesting can continue across the joins. Its children are still scanned one by one as well, since a parser
+    /// reading the tag explicitly sees them that way.
     /// </summary>
     private static bool AddTaggedString(ReadOnlySpan<byte> data, int start, long length, int depth, Scans carried)
     {
-        Joined joined = JoinedSegments(data, start, length, false, true);
-        return !joined.IsString || joined.Octets.Length == 0 || carried.TryAdd(joined.Octets, depth);
+        Joined octets = JoinedSegments(data, start, length, false, Segments.OctetStrings);
+        if (octets.IsString)
+        {
+            return octets.Octets.Length == 0 || carried.TryAdd(octets.Octets, depth);
+        }
+
+        Joined bits = JoinedSegments(data, start, length, true, Segments.BitStrings);
+        return !bits.IsString || bits.Octets.Length == 0 || carried.TryAdd(bits.Octets, depth);
+    }
+
+    /// <summary>Which segments a join accepts; any other child means the element isn't a string of that kind.</summary>
+    private enum Segments
+    {
+        Any,
+        OctetStrings,
+        BitStrings,
     }
 
     /// <summary>

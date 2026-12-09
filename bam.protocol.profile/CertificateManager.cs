@@ -99,7 +99,16 @@ public class CertificateManager : ICertificateManager
     private static X509Certificate ParseCertificate(string pem)
     {
         byte[] der = CertificateDer(pem) ?? throw new InvalidOperationException(MalformedStoredCertificate);
-        X509Certificate? certificate = ReadOnBoundedStack(der);
+        X509Certificate? certificate;
+        try
+        {
+            certificate = ReadOnBoundedStack(der);
+        }
+        catch (Exception exception) when (exception is not InvalidOperationException)
+        {
+            // Whatever BouncyCastle refused with, callers see the one documented failure.
+            throw new InvalidOperationException(MalformedStoredCertificate, exception);
+        }
         // The parser takes the first certificate out of a PKCS#7 bundle; what it read must be exactly the stored bytes.
         if (certificate is null || !certificate.GetEncoded().AsSpan().SequenceEqual(der))
         {

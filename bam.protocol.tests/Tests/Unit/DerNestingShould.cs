@@ -101,7 +101,7 @@ public class DerNestingShould : UnitTestMenuContainer
     public void RefuseNestingAParserReadsPastTheScan()
     {
         // Round 2 of the #204 review: each of these got past the screen, and the first two then overflowed BouncyCastle.
-        When.A<DerNestingShould>("checks a constructed OCTET STRING, an extension of 200 string segments nesting 5,000 levels between them, a five-byte tag number before 5,000 levels, a length running past the data before 40 levels, a five-octet length before 5,000 and 40 levels in an extension and before 5,000 in the key bits, a tagged element of OCTET STRINGs nesting 5,000 levels between them in an extension and in the structure, and a constructed string at the top",
+        When.A<DerNestingShould>("checks a constructed OCTET STRING, an extension of 200 string segments nesting 5,000 levels between them, a five-byte tag number before 5,000 levels, a length running past the data before 40 levels, a five-octet length before 5,000 and 40 levels in an extension and before 5,000 in the key bits, a tagged element of OCTET STRINGs nesting 5,000 levels between them in an extension and in the structure, the same of BIT STRINGs, and a constructed string at the top",
             () => this,
             _ => new ParserParityOutcome(
                 DerNesting.IsWithin(new byte[] { 0x30, 0x06, 0x24, 0x04, 0x04, 0x02, 0x05, 0x00 }),
@@ -115,6 +115,7 @@ public class DerNestingShould : UnitTestMenuContainer
                 CertificateManager.CertificateDer(Pem(CertificateWithKeyBits(FiveOctetLength(5_000)))) is null,
                 DerNesting.IsWithin(CertificateWithExtension(TaggedSegments(500, 10, indefinite: true))),
                 DerNesting.IsWithin(Concat(new byte[] { 0x30, 0x82, 0x28, 0xA4 }, TaggedSegments(200, 25, indefinite: false))),
+                DerNesting.IsWithin(CertificateWithExtension(TaggedBitSegments(500, 10))),
                 DerNesting.IsWithin(CertificateWithExtension(SegmentedString(2, 2)))))
             .TheTest
             .ShouldPass<ParserParityOutcome>((because, outcome) =>
@@ -130,7 +131,33 @@ public class DerNestingShould : UnitTestMenuContainer
                 because.ItsTrue("CertificateDer refuses the key-bits case", outcome.CertificateDerRefusesKey);
                 because.ItsTrue("a tagged element's OCTET STRING children are joined, as an implicit-tag parse joins them (in an extension)", !outcome.TaggedJoinInExtension);
                 because.ItsTrue("and in the DER structure", !outcome.TaggedJoinInStructure);
+                because.ItsTrue("a tagged element of BIT STRINGs is joined too, pad bytes dropped", !outcome.TaggedBitJoin);
                 because.ItsTrue("4 levels split across 2 segments pass", outcome.SegmentedShallow);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void BoundTheScanWorkAndDocumentWhatIsNotScanned()
+    {
+        // Round 4 of the #204 review. A ladder of [0] { OCTET STRING { ... } } is scanned twice per rung (as the tag's
+        // joined string and as the OCTET STRING itself), so the work doubles with each rung while the depth stays legal:
+        // only the scan budget refuses it. Primitive tagged content is the documented boundary: it is not scanned.
+        When.A<DerNestingShould>("checks a 15-rung and a 3-rung tagged-string ladder, a 12-rung one in an extension, and 5,000 levels inside a primitive [0]",
+            () => this,
+            _ => new BudgetOutcome(
+                DerNesting.IsWithin(TaggedStringLadder(15)),
+                DerNesting.IsWithin(TaggedStringLadder(3)),
+                DerNesting.IsWithin(CertificateWithExtension(TaggedStringLadder(12))),
+                DerNesting.IsWithin(Concat(new byte[] { 0x30, 0x82, 0x27, 0x14, 0x80, 0x82, 0x27, 0x10 }, IndefiniteSequences(5_000)))))
+            .TheTest
+            .ShouldPass<BudgetOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("15 rungs, within the depth limit, are refused by the scan budget alone", !outcome.FifteenRungs);
+                because.ItsTrue("3 rungs pass, so the shape itself isn't refused", outcome.ThreeRungs);
+                because.ItsTrue("12 rungs in an extension are refused", !outcome.TwelveRungsInExtension);
+                because.ItsTrue("primitive tagged content is not scanned: the documented boundary", outcome.PrimitiveTaggedPasses);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -154,6 +181,7 @@ public class DerNestingShould : UnitTestMenuContainer
                     Concat(new byte[] { 0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF }, IndefiniteSequences(5_000)),
                     FiveOctetLength(40), FiveOctetLength(5_000),
                     TaggedSegments(500, 10, indefinite: true), TaggedSegments(2, 2, indefinite: true),
+                    TaggedBitSegments(500, 10), TaggedBitSegments(2, 2),
                     NestedSequences(20), NestedSequences(4_000),
                 };
                 List<byte[]> certificates = new List<byte[]>();
@@ -269,6 +297,46 @@ public class DerNestingShould : UnitTestMenuContainer
             : Concat(new byte[] { 0xA0, 0x82, (byte)(children.Length >> 8), (byte)children.Length }, children);
     }
 
+    /// <summary>
+    /// An indefinite constructed [0] holding <paramref name="segments"/> BIT STRINGs, each a zero pad byte and
+    /// <paramref name="levelsPerSegment"/> indefinite SEQUENCE headers.
+    /// </summary>
+    internal static byte[] TaggedBitSegments(int segments, int levelsPerSegment)
+    {
+        byte[] segment = Concat(new byte[] { 0x03, (byte)((levelsPerSegment * 2) + 1), 0x00 }, IndefiniteSequences(levelsPerSegment));
+        byte[] children = new byte[segments * segment.Length];
+        for (int index = 0; index < segments; index++)
+        {
+            segment.CopyTo(children, index * segment.Length);
+        }
+        return Concat(Concat(new byte[] { 0xA0, 0x80 }, children), new byte[] { 0x00, 0x00 });
+    }
+
+    /// <summary>
+    /// A SEQUENCE of 5,500 NULLs wrapped <paramref name="rungs"/> times as <c>[0] { OCTET STRING { ... } }</c>, in DER.
+    /// </summary>
+    internal static byte[] TaggedStringLadder(int rungs)
+    {
+        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
+        writer.PushSequence();
+        for (int index = 0; index < 5_500; index++)
+        {
+            writer.WriteNull();
+        }
+        writer.PopSequence();
+        byte[] inner = writer.Encode();
+        for (int rung = 0; rung < rungs; rung++)
+        {
+            AsnWriter wrap = new AsnWriter(AsnEncodingRules.DER);
+            Asn1Tag tag = new Asn1Tag(TagClass.ContextSpecific, 0, true);
+            wrap.PushSequence(tag);
+            wrap.WriteOctetString(inner);
+            wrap.PopSequence(tag);
+            inner = wrap.Encode();
+        }
+        return inner;
+    }
+
     private static string Pem(byte[] der) => new string(PemEncoding.Write("CERTIFICATE", der));
 
     private static byte[] Concat(byte[] first, byte[] second)
@@ -355,7 +423,9 @@ public class DerNestingShould : UnitTestMenuContainer
 
     private sealed record DepthOutcome(bool AtLimit, bool PastLimit, bool VeryDeep, bool DeepInsideOctetString, bool DeepThenJunkInsideOctetString, bool ShallowInsideOctetString, bool Trailing, bool IndefiniteLength, bool Empty);
 
-    private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool FiveOctetLengthDeep, bool FiveOctetLengthForty, bool FiveOctetLengthInKey, bool CertificateDerRefusesExtension, bool CertificateDerRefusesKey, bool TaggedJoinInExtension, bool TaggedJoinInStructure, bool SegmentedShallow);
+    private sealed record ParserParityOutcome(bool ConstructedInStructure, bool SegmentedDeep, bool FiveByteTag, bool LengthOverrun, bool FiveOctetLengthDeep, bool FiveOctetLengthForty, bool FiveOctetLengthInKey, bool CertificateDerRefusesExtension, bool CertificateDerRefusesKey, bool TaggedJoinInExtension, bool TaggedJoinInStructure, bool TaggedBitJoin, bool SegmentedShallow);
+
+    private sealed record BudgetOutcome(bool FifteenRungs, bool ThreeRungs, bool TwelveRungsInExtension, bool PrimitiveTaggedPasses);
 
     private sealed record GuardOutcome(int Checked, int Passed, int ParsedCleanly, bool RealCertificate);
 
