@@ -1,7 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using Bam.Protocol.Server;
-using Bam.Web;
+using Bam.Server;
 
 namespace Bam.Protocol.Tests;
 
