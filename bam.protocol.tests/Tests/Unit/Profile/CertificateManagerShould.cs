@@ -311,10 +311,13 @@ public class CertificateManagerShould : UnitTestMenuContainer
     public void RefuseAStoredCertificateThatIsNotOneShallowPemCertificate()
     {
         // bam.protocol#191: stored PEM is screened before BouncyCastle's recursive parser sees it.
-        When.A<CertificateManager>("loads stored certificates that are nested 20,000 levels deep, two certificates, prefixed with text, the wrong label, and over the size bound",
+        When.A<CertificateManager>("loads stored certificates that are nested 20,000 levels deep, nested 1,000 levels within the size bound, carrying 5,000 BER levels in an extension within the size bound, two certificates, prefixed with text, the wrong label, and over the size bound",
             () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
             _ => new StoredPemOutcome(
                 LoadStored(Pem("CERTIFICATE", NestedSequences(20_000))),
+                LoadStored(Pem("CERTIFICATE", NestedSequences(1_000))),
+                LoadStored(Pem("CERTIFICATE", Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(Bam.Protocol.Tests.Unit.DerNestingShould.IndefiniteSequences(5_000)))),
+                Pem("CERTIFICATE", Bam.Protocol.Tests.Unit.DerNestingShould.CertificateWithExtension(Bam.Protocol.Tests.Unit.DerNestingShould.IndefiniteSequences(5_000))).Length,
                 LoadStored(Pem("CERTIFICATE", NestedSequences(3)) + Pem("CERTIFICATE", NestedSequences(3))),
                 LoadStored("junk\n" + Pem("CERTIFICATE", NestedSequences(3))),
                 LoadStored(Pem("PRIVATE KEY", NestedSequences(3))),
@@ -324,6 +327,9 @@ public class CertificateManagerShould : UnitTestMenuContainer
         .ShouldPass<StoredPemOutcome>((because, outcome) =>
         {
             because.ItsTrue($"a deeply nested certificate is refused cleanly, and the process lives ({outcome.Nested})", outcome.Nested == nameof(InvalidOperationException));
+            because.ItsTrue($"1,000 levels within the size bound are refused for depth ({outcome.NestedWithinSize})", outcome.NestedWithinSize == nameof(InvalidOperationException));
+            because.ItsTrue($"BER nesting in an extension within the size bound ({outcome.BerPemLength} of {CertificateManager.MaximumPemLength} characters) is refused, and the process lives ({outcome.BerInExtension})",
+                outcome.BerPemLength <= CertificateManager.MaximumPemLength && outcome.BerInExtension == nameof(InvalidOperationException));
             because.ItsTrue($"two certificates are refused ({outcome.Two})", outcome.Two == nameof(InvalidOperationException));
             because.ItsTrue($"text before the block is refused ({outcome.Prefixed})", outcome.Prefixed == nameof(InvalidOperationException));
             because.ItsTrue($"another label is refused ({outcome.WrongLabel})", outcome.WrongLabel == nameof(InvalidOperationException));
@@ -371,7 +377,7 @@ public class CertificateManagerShould : UnitTestMenuContainer
         return writer.Encode();
     }
 
-    private sealed record StoredPemOutcome(string Nested, string Two, string Prefixed, string WrongLabel, string Oversized, bool TrailingWhitespaceAccepted);
+    private sealed record StoredPemOutcome(string Nested, string NestedWithinSize, string BerInExtension, int BerPemLength, string Two, string Prefixed, string WrongLabel, string Oversized, bool TrailingWhitespaceAccepted);
 
     private sealed record LeafVsCaOutcome(int RootBasicConstraints, int SignedBasicConstraints);
 }

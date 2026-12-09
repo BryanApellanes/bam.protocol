@@ -97,12 +97,18 @@ public class CertificateManager : ICertificateManager
     /// <exception cref="InvalidOperationException">The stored PEM is not one well-formed certificate.</exception>
     private static X509Certificate ParseCertificate(string pem)
     {
-        byte[] der = CertificateDer(pem)
-            ?? throw new InvalidOperationException("The stored certificate is not a single well-formed PEM certificate.");
+        byte[] der = CertificateDer(pem) ?? throw new InvalidOperationException(MalformedStoredCertificate);
         X509CertificateParser parser = new X509CertificateParser();
         X509Certificate? certificate = parser.ReadCertificate(der);
-        return certificate ?? throw new InvalidOperationException("The stored certificate is not a single well-formed PEM certificate.");
+        // The parser takes the first certificate out of a PKCS#7 bundle; what it read must be exactly the stored bytes.
+        if (certificate is null || !certificate.GetEncoded().AsSpan().SequenceEqual(der))
+        {
+            throw new InvalidOperationException(MalformedStoredCertificate);
+        }
+        return certificate;
     }
+
+    private const string MalformedStoredCertificate = "The stored certificate is not a single well-formed PEM certificate.";
 
     /// <summary>
     /// The DER of <paramref name="pem"/> when it is exactly one <c>CERTIFICATE</c> block, at most
