@@ -67,7 +67,11 @@ public partial class ActorBodyLimitShould
             options => HostAsync(options, async client =>
             {
                 HostAnswer declared = await PostAsync(client, new byte[Limit + 1], chunked: false);
-                HostAnswer chunked = await PostAsync(client, new byte[64 * 1024], chunked: true);
+                // A JSON body the binder must read past the limit to finish: zero bytes would be refused as malformed JSON
+                // (400) at the first byte, before the limit is reached, now that Kestrel no longer refuses chunked bodies
+                // on its own at the limit (bam.protocol#188).
+                byte[] oversizedJson = Encoding.UTF8.GetBytes("{\"ClientToken\":\"" + new string('a', 64 * 1024) + "\"}");
+                HostAnswer chunked = await PostAsync(client, oversizedJson, chunked: true);
                 HostAnswer small = await PostAsync(client, Encoding.UTF8.GetBytes("{\"ClientToken\":\"not-a-token\"}"), chunked: false);
                 return new HostOutcome(declared, chunked, small);
             }).GetAwaiter().GetResult())
@@ -174,11 +178,15 @@ public partial class ActorBodyLimitShould
                 HostAnswer chunked = await SignedPostAsync(client, alice, token, over, chunked: true);
                 HostAnswer declared = await SignedPostAsync(client, alice, token, over, chunked: false);
                 HostAnswer fits = await SignedPostAsync(client, alice, token, atLimit, chunked: false);
-                // Under half the limit: Kestrel, with its own limit lowered to this one, refuses chunked bodies nearer
-                // the limit on its own (bam.protocol#188).
-                HostAnswer chunkedFits = await SignedPostAsync(client, alice, token, atLimit[..4096], chunked: true);
+                // Chunked bodies at half the limit, one under it and exactly at it all reach the handler, and one over it
+                // gets the middleware's 413: Kestrel counts chunk framing against its own limit, which used to refuse
+                // them near the limit (bam.protocol#188).
+                HostAnswer chunkedHalf = await SignedPostAsync(client, alice, token, atLimit[..((int)Limit / 2)], chunked: true);
+                HostAnswer chunkedUnder = await SignedPostAsync(client, alice, token, atLimit[..((int)Limit - 1)], chunked: true);
+                HostAnswer chunkedFits = await SignedPostAsync(client, alice, token, atLimit, chunked: true);
+                HostAnswer chunkedOver = await SignedPostAsync(client, alice, token, over[..((int)Limit + 1)], chunked: true);
                 RequestProofResult tooLarge = RequestProofResult.Failed("too large", RequestProofFailure.BodyTooLarge);
-                return new ProofRouteOutcome(chunked, declared, fits, chunkedFits, RequestProofRefusal.StatusCodeOf(tooLarge), tooLarge.IsRetryable);
+                return new ProofRouteOutcome(chunked, declared, fits, chunkedHalf, chunkedUnder, chunkedFits, chunkedOver, RequestProofRefusal.StatusCodeOf(tooLarge), tooLarge.IsRetryable);
             }).GetAwaiter().GetResult())
             .TheTest
             .ShouldPass<ProofRouteOutcome>((because, outcome) =>
@@ -186,7 +194,10 @@ public partial class ActorBodyLimitShould
                 because.ItsTrue($"a signed chunked body over the limit gets 413 with the middleware's body ({outcome.Chunked})", outcome.Chunked.Status == StatusCodes.Status413PayloadTooLarge && outcome.Chunked.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
                 because.ItsTrue($"so does a declared one ({outcome.Declared})", outcome.Declared.Status == StatusCodes.Status413PayloadTooLarge && outcome.Declared.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
                 because.ItsTrue($"a signed body exactly at the limit reaches the handler ({outcome.Fits})", outcome.Fits.Status == StatusCodes.Status200OK && outcome.Fits.Body == "handled " + Limit);
-                because.ItsTrue($"so does a signed chunked body under it ({outcome.ChunkedFits})", outcome.ChunkedFits.Status == StatusCodes.Status200OK && outcome.ChunkedFits.Body == "handled 4096");
+                because.ItsTrue($"so does a signed chunked body at half the limit ({outcome.ChunkedHalf})", outcome.ChunkedHalf.Status == StatusCodes.Status200OK && outcome.ChunkedHalf.Body == "handled " + (Limit / 2));
+                because.ItsTrue($"one byte under it ({outcome.ChunkedUnder})", outcome.ChunkedUnder.Status == StatusCodes.Status200OK && outcome.ChunkedUnder.Body == "handled " + (Limit - 1));
+                because.ItsTrue($"and exactly at it (bam.protocol#188; {outcome.ChunkedFits})", outcome.ChunkedFits.Status == StatusCodes.Status200OK && outcome.ChunkedFits.Body == "handled " + Limit);
+                because.ItsTrue($"a signed chunked body one byte over it gets the middleware's 413 ({outcome.ChunkedOver})", outcome.ChunkedOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.ChunkedOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
                 because.ItsTrue($"BodyTooLarge maps to 413 ({outcome.MappedStatus})", outcome.MappedStatus == StatusCodes.Status413PayloadTooLarge);
                 because.ItsTrue("and is not retryable: the client must send less, not sign again", !outcome.Retryable);
             })
@@ -311,5 +322,5 @@ public partial class ActorBodyLimitShould
 
     private sealed record EvaluatorOutcome(bool FitsVerifies, bool FitsRereads, bool UnsizedVerifies, string? UnsizedReason, long UnsizedBytesRead, bool DeclaredVerifies, long DeclaredBytesRead, bool BufferedVerifies, bool UpstreamVerifies, string? UpstreamReason, long UpstreamBytesRead, RequestProofFailure[] OverLimitFailures);
 
-    private sealed record ProofRouteOutcome(HostAnswer Chunked, HostAnswer Declared, HostAnswer Fits, HostAnswer ChunkedFits, int MappedStatus, bool Retryable);
+    private sealed record ProofRouteOutcome(HostAnswer Chunked, HostAnswer Declared, HostAnswer Fits, HostAnswer ChunkedHalf, HostAnswer ChunkedUnder, HostAnswer ChunkedFits, HostAnswer ChunkedOver, int MappedStatus, bool Retryable);
 }
