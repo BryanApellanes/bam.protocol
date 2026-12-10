@@ -46,7 +46,6 @@ public class AuthenticatedRoundtripShould : UnitTestMenuContainer
         BamServerInfo info = server.GetInfo();
         Message.PrintLine($"Server info: {info.ToJson(true)}", ConsoleColor.Cyan);
         await server.StartAsync();
-        server.ThrowIfStartFailed();
 
         // 5. Create client ECC key pair (we control it for JWT signing)
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();

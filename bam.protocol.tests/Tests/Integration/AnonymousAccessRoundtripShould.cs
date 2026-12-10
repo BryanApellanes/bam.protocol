@@ -37,7 +37,6 @@ public class AnonymousAccessRoundtripShould : UnitTestMenuContainer
         BamServerInfo info = server.GetInfo();
         Message.PrintLine($"Server info: {info.ToJson(true)}", ConsoleColor.Cyan);
         await server.StartAsync();
-        server.ThrowIfStartFailed();
 
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();
         EccPublicKey clientPublicKey = clientKeyPair.GetEccPublicKey();
@@ -171,7 +170,6 @@ public class AnonymousAccessRoundtripShould : UnitTestMenuContainer
         BamServer server = new BamServer(options);
         BamServerInfo info = server.GetInfo();
         await server.StartAsync();
-        server.ThrowIfStartFailed();
 
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();
         EccPublicKey clientPublicKey = clientKeyPair.GetEccPublicKey();
