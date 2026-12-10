@@ -309,45 +309,53 @@ namespace Bam.Protocol.Server
         public void Start()
         {
             FireEvent(Starting);
+            LastExceptionMessage = null!;
+            HttpServer? httpServer = null;
+            TcpListener? tcpListener = null;
+            UdpClient? udpClient = null;
             string binding = "nothing";
             try
             {
                 if (Options.EnableHttpListener)
                 {
                     binding = $"HTTP {HttpHostBinding}";
-                    HttpServer = new HttpServer(HandleHttpRequests);
-                    HttpServer.Start(HttpHostBinding);
+                    httpServer = new HttpServer(HandleHttpRequests);
+                    httpServer.Start(HttpHostBinding);
                 }
 
                 binding = $"TCP {TcpIPAddress}:{TcpPort}";
-                TcpListener = new TcpListener(TcpIPAddress, TcpPort);
-                TcpListener.Start();
+                tcpListener = new TcpListener(TcpIPAddress, TcpPort);
+                tcpListener.Start();
                 binding = $"UDP {UdpIPAddress}:{UdpPort}";
-                UdpClient = new UdpClient(new IPEndPoint(UdpIPAddress, UdpPort));
+                udpClient = new UdpClient(new IPEndPoint(UdpIPAddress, UdpPort));
             }
             catch (Exception ex)
             {
+                // Close only what this call bound: a second Start on a running server must leave it running.
                 LastExceptionMessage = $"{binding}: {ex.Message}";
-                CloseListeners();
+                CloseListeners(httpServer, tcpListener, udpClient);
                 FireEvent(StartExceptionThrown, new ErrorEventArgs(ex));
                 FireEvent(ServerStartException, new ErrorEventArgs(ex));
                 throw new BamServerStartException(ServerName, $"couldn't bind {binding}", ex);
             }
 
+            HttpServer = httpServer!;
+            TcpListener = tcpListener;
+            UdpClient = udpClient;
             Task.Run(HandleTcpRequests);
             Task.Run(HandleUdpRequests);
             FireEvent(Started);
         }
 
         /// <summary>
-        /// Closes whichever listeners bound before a start failed, without firing <see cref="Stopping"/> or
-        /// <see cref="Stopped"/>: the server never started.
+        /// Closes the listeners one call to <see cref="Start"/> bound before it failed, without firing
+        /// <see cref="Stopping"/> or <see cref="Stopped"/>: that start never happened.
         /// </summary>
-        private void CloseListeners()
+        private void CloseListeners(HttpServer? httpServer, TcpListener? tcpListener, UdpClient? udpClient)
         {
             try
             {
-                UdpClient?.Close();
+                udpClient?.Close();
             }
             catch (Exception ex)
             {
@@ -356,7 +364,7 @@ namespace Bam.Protocol.Server
 
             try
             {
-                TcpListener?.Stop();
+                tcpListener?.Stop();
             }
             catch (Exception ex)
             {
@@ -365,16 +373,12 @@ namespace Bam.Protocol.Server
 
             try
             {
-                HttpServer?.Stop();
+                httpServer?.Stop();
             }
             catch (Exception ex)
             {
                 Log.Error("Exception closing the HTTP listener after a failed start ({0})", ServerName, ex);
             }
-
-            UdpClient = null!;
-            TcpListener = null!;
-            HttpServer = null!;
         }
 
         protected HttpServer HttpServer { get; set; } = null!;

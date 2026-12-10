@@ -109,7 +109,7 @@ public class BamServerStartShould : UnitTestMenuContainer
                 server.StartAsync().GetAwaiter().GetResult();
                 bool held = !TcpPortFree(options.TcpPort) && !UdpPortFree(options.UdpPort) && !HttpPrefixFree(options);
                 server.Stop();
-                bool released = TcpPortFree(options.TcpPort) && UdpPortFree(options.UdpPort);
+                bool released = TcpPortFree(options.TcpPort) && UdpPortFree(options.UdpPort) && HttpPrefixFree(options);
                 return new RunOutcome(started, server.LastExceptionMessage, held, released);
             })
         .TheTest
@@ -118,7 +118,80 @@ public class BamServerStartShould : UnitTestMenuContainer
             because.ItsTrue("Started fired", outcome.StartedFired);
             because.ItsTrue($"no start failure was recorded ({outcome.LastExceptionMessage})", string.IsNullOrEmpty(outcome.LastExceptionMessage));
             because.ItsTrue("its HTTP, TCP and UDP listeners were bound while it ran", outcome.ListenersHeld);
-            because.ItsTrue("and its TCP and UDP ports were released when it stopped", outcome.PortsReleased);
+            because.ItsTrue("and all three were released when it stopped", outcome.PortsReleased);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void FaultWhenAnotherServerInThisProcessHoldsTheHttpBinding()
+    {
+        BamServerOptions firstOptions = new BamServerOptions().UseFreePorts();
+        BamServerOptions secondOptions = new BamServerOptions().UseFreePorts();
+        secondOptions.HttpHostBinding = firstOptions.HttpHostBinding;
+        When.A<BamServer>("starts on an HTTP binding a running server in this process holds",
+            () => new BamServer(secondOptions),
+            (second) =>
+            {
+                BamServer first = new BamServer(firstOptions);
+                first.StartAsync().GetAwaiter().GetResult();
+                try
+                {
+                    StartOutcome outcome = StartAndObserve(second, secondOptions);
+                    return new SharedBindingOutcome(outcome, !HttpPrefixFree(firstOptions), !TcpPortFree(firstOptions.TcpPort));
+                }
+                finally
+                {
+                    first.Stop();
+                }
+            })
+        .TheTest
+        .ShouldPass<SharedBindingOutcome>((because, outcome) =>
+        {
+            AssertFailedStart(because, outcome.Second, $"HTTP {secondOptions.HttpHostBinding}");
+            because.ItsTrue("the second server's TCP and UDP ports were left free", outcome.Second.TcpPortFree && outcome.Second.UdpPortFree);
+            because.ItsTrue("the first server still holds the HTTP binding", outcome.FirstStillHoldsHttp);
+            because.ItsTrue("and its TCP port", outcome.FirstStillHoldsTcp);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LeaveARunningServerRunningWhenStartIsCalledAgain()
+    {
+        BamServerOptions options = new BamServerOptions().UseFreePorts();
+        When.A<BamServer>("is started a second time while it runs",
+            () => new BamServer(options),
+            (server) =>
+            {
+                server.StartAsync().GetAwaiter().GetResult();
+                try
+                {
+                    Exception? thrown = null;
+                    try
+                    {
+                        server.StartAsync().GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        thrown = ex;
+                    }
+
+                    bool held = !TcpPortFree(options.TcpPort) && !UdpPortFree(options.UdpPort) && !HttpPrefixFree(options);
+                    return new RestartOutcome(thrown?.GetType().Name, held);
+                }
+                finally
+                {
+                    server.Stop();
+                }
+            })
+        .TheTest
+        .ShouldPass<RestartOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the second start faulted with {nameof(BamServerStartException)} ({outcome.Thrown})", outcome.Thrown == nameof(BamServerStartException));
+            because.ItsTrue("and the running server still holds its HTTP, TCP and UDP listeners", outcome.ListenersStillHeld);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -209,6 +282,10 @@ public class BamServerStartShould : UnitTestMenuContainer
 
     private sealed record StartOutcome(string? Thrown, string? Message, bool StartedFired, bool StartExceptionFired, string? LastExceptionMessage,
         bool TcpPortFree, bool UdpPortFree, bool HttpPrefixFree);
+
+    private sealed record SharedBindingOutcome(StartOutcome Second, bool FirstStillHoldsHttp, bool FirstStillHoldsTcp);
+
+    private sealed record RestartOutcome(string? Thrown, bool ListenersStillHeld);
 
     private sealed record RunOutcome(bool StartedFired, string? LastExceptionMessage, bool ListenersHeld, bool PortsReleased);
 }
