@@ -1254,12 +1254,13 @@ def content_signature(context):
         ('an unknown critical extension', process_certificate_with('content process unknown', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref, der_extension('2.5.29.17', True, der_tlv(0x30, der_tlv(0x82, b'example.test')))])),
         ('keyUsage repeated', process_certificate_with('content process repeated', [END_ENTITY, DIGITAL_SIGNATURE, DIGITAL_SIGNATURE, chain_ref])),
         ('the device certificate, offered as a process certificate', device_certificate),
-        # The verifier's outer walk doesn't recurse into tbsCertificate, so this passes it and reaches the rules intact;
-        # the rules refuse it by its name's shape, before any recursive parse (bam.protocol#200, the #195 reviews).
-        ('an issuer nested in SEQUENCEs to the part limit',
-         nested_to_fit(lambda value: process_certificate_with('content process nested issuer', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], issuer=value),
-                       CONTENT_PART_MAX)),
     ]
+
+    # Not a conformance vector: C# today passes this to the rules, while bam.js and bam.py refuse a constructed name value
+    # at step 3. bam.protocol#202 moves DER inside tbsCertificate into the verifier, after which it is a step-3 refusal in
+    # every port and joins the refused vectors (bam.protocol#200).
+    nested_issuer = nested_to_fit(lambda value: process_certificate_with('content process nested issuer', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref],
+                                                                        issuer=value), CONTENT_PART_MAX)
 
     write('content-signature.json', {
         'description': 'Content signature vectors (bam.protocol#122; spec/content-signature.md). The signer is device b of '
@@ -1300,10 +1301,16 @@ def content_signature(context):
         'processCertificatesRefused': {
             'note': 'Process certificates for the certificate rules (socialkeyinfrastructure.io#77, '
                     'spec/account-key-chain.md "chainRef"): each differs from signer.processCertificateBase64 in the one way '
-                    'named (one is the device certificate itself, in the process certificate\'s place; the last carries an issuer nested to the '
-                    '65 536-byte part limit, which the verifier\'s outer walk passes to the rules intact), and a verifier refuses each. '
+                    'named (the last is the device certificate itself, in the process certificate\'s place), and a verifier refuses each. '
                     'Their refusal codes are the certificate verifier\'s.',
             'certificates': [{'name': name, 'certificateBase64': b64(data)} for name, data in certificate_cases],
+        },
+        'csharpOnly': {
+            'note': 'Not conformance vectors; ports ignore this section. bam.protocol.tests uses them to pin what the C# verifier does '
+                    'today. nestedIssuerProcessCertificate is signer.processCertificateBase64 with its issuer AttributeValue nested in '
+                    'SEQUENCEs to the 65 536-byte part limit: C# passes it to the certificate rules intact without recursing, until '
+                    'bam.protocol#202 makes DER inside tbsCertificate the verifier\'s and it is refused at step 3 like the ports do.',
+            'nestedIssuerProcessCertificateBase64': b64(nested_issuer),
         },
     })
 
