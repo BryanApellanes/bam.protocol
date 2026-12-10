@@ -1146,14 +1146,6 @@ def content_signature(context):
         ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
         ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused', 'MalformedCertificate'),
         ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
-        # The outer walk doesn't recurse into tbsCertificate, so these pass it; the platform loader must refuse or keep
-        # the deep issuer value opaque, and nothing may crash (bam.protocol#200, the #195 reviews).
-        ('a process certificate whose issuer value is nested in SEQUENCEs to the part limit', text,
-         with_parts(nested_to_fit(lambda value: process_certificate_with('content process nested issuer', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref],
-                                                                          issuer=value), CONTENT_PART_MAX)), 'PROCESS_NESTED'),
-        ('a device certificate whose issuer value is nested in SEQUENCEs to the part limit', text,
-         with_parts(process_certificate, nested_to_fit(lambda value: certificate('content device nested issuer', value, device_name, device_from, device_to,
-                                                                                  device, [chain_ref], device), CONTENT_PART_MAX)), 'CertificateRefused', 'DEVICE_NESTED'),
     ]
 
     sha = hashlib.sha256(text).hexdigest()
@@ -1262,6 +1254,11 @@ def content_signature(context):
         ('an unknown critical extension', process_certificate_with('content process unknown', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref, der_extension('2.5.29.17', True, der_tlv(0x30, der_tlv(0x82, b'example.test')))])),
         ('keyUsage repeated', process_certificate_with('content process repeated', [END_ENTITY, DIGITAL_SIGNATURE, DIGITAL_SIGNATURE, chain_ref])),
         ('the device certificate, offered as a process certificate', device_certificate),
+        # The verifier's outer walk doesn't recurse into tbsCertificate, so this passes it and reaches the rules intact;
+        # the rules refuse it by its name's shape, before any recursive parse (bam.protocol#200, the #195 reviews).
+        ('an issuer nested in SEQUENCEs to the part limit',
+         nested_to_fit(lambda value: process_certificate_with('content process nested issuer', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref], issuer=value),
+                       CONTENT_PART_MAX)),
     ]
 
     write('content-signature.json', {
@@ -1303,7 +1300,8 @@ def content_signature(context):
         'processCertificatesRefused': {
             'note': 'Process certificates for the certificate rules (socialkeyinfrastructure.io#77, '
                     'spec/account-key-chain.md "chainRef"): each differs from signer.processCertificateBase64 in the one way '
-                    'named (the last is the device certificate itself, in the process certificate\'s place), and a verifier refuses each. '
+                    'named (one is the device certificate itself, in the process certificate\'s place; the last carries an issuer nested to the '
+                    '65 536-byte part limit, which the verifier\'s outer walk passes to the rules intact), and a verifier refuses each. '
                     'Their refusal codes are the certificate verifier\'s.',
             'certificates': [{'name': name, 'certificateBase64': b64(data)} for name, data in certificate_cases],
         },
