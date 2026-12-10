@@ -30,13 +30,14 @@ public class AnonymousAccessRoundtripShould : UnitTestMenuContainer
         mockAccessLevelProvider.GetAccessLevel(Arg.Any<IBamServerContext>()).Returns(BamAccess.Read);
 
         BamServerOptions options = new BamServerOptions();
-        options.UseNameBasedPort = true;
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);
         BamServerInfo info = server.GetInfo();
         Message.PrintLine($"Server info: {info.ToJson(true)}", ConsoleColor.Cyan);
         await server.StartAsync();
+        server.ThrowIfStartFailed();
 
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();
         EccPublicKey clientPublicKey = clientKeyPair.GetEccPublicKey();
@@ -164,12 +165,13 @@ public class AnonymousAccessRoundtripShould : UnitTestMenuContainer
         mockAccessLevelProvider.GetAccessLevel(Arg.Any<IBamServerContext>()).Returns(BamAccess.Read);
 
         BamServerOptions options = new BamServerOptions();
-        options.UseNameBasedPort = true;
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);
         BamServerInfo info = server.GetInfo();
         await server.StartAsync();
+        server.ThrowIfStartFailed();
 
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();
         EccPublicKey clientPublicKey = clientKeyPair.GetEccPublicKey();
