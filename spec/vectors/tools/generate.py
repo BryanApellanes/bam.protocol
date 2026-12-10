@@ -913,8 +913,24 @@ def der_oid(dotted):
 
 
 def der_name(common_name):
-    attribute = der_tlv(0x30, der_oid('2.5.4.3') + der_tlv(0x0C, common_name.encode('utf-8')))
+    """A Name with one commonName. bytes are taken as the AttributeValue itself, for refused vectors."""
+    value = common_name if isinstance(common_name, bytes) else der_tlv(0x0C, common_name.encode('utf-8'))
+    attribute = der_tlv(0x30, der_oid('2.5.4.3') + value)
     return der_tlv(0x30, der_tlv(0x31, attribute))
+
+
+def nested_to_fit(build, limit):
+    """The largest build(value) no longer than limit, where value is NULL nested in SEQUENCEs as deep as fits."""
+    base = len(build(der_tlv(0x05, b'')))
+    nested = der_tlv(0x05, b'')
+    while base + len(der_tlv(0x30, nested)) - 2 + 16 <= limit:
+        nested = der_tlv(0x30, nested)
+    built = build(nested)
+    while len(built) > limit:
+        count = nested[1] & 0x7F if nested[1] & 0x80 else 0
+        nested = nested[2 + count:]
+        built = build(nested)
+    return built
 
 
 def der_time(unix_seconds):
@@ -1130,6 +1146,14 @@ def content_signature(context):
         ('the device certificate with an indefinite outer length', text, with_parts(process_certificate, indefinite(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
         ('the device certificate with a byte after it', text, with_parts(process_certificate, device_certificate + b'\x00'), 'CertificateRefused', 'MalformedCertificate'),
         ('the device certificate in PEM', text, with_parts(process_certificate, pem(device_certificate)), 'CertificateRefused', 'MalformedCertificate'),
+        # The outer walk doesn't recurse into tbsCertificate, so these pass it; the platform loader must refuse or keep
+        # the deep issuer value opaque, and nothing may crash (bam.protocol#200, the #195 reviews).
+        ('a process certificate whose issuer value is nested in SEQUENCEs to the part limit', text,
+         with_parts(nested_to_fit(lambda value: process_certificate_with('content process nested issuer', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref],
+                                                                          issuer=value), CONTENT_PART_MAX)), 'PROCESS_NESTED'),
+        ('a device certificate whose issuer value is nested in SEQUENCEs to the part limit', text,
+         with_parts(process_certificate, nested_to_fit(lambda value: certificate('content device nested issuer', value, device_name, device_from, device_to,
+                                                                                  device, [chain_ref], device), CONTENT_PART_MAX)), 'CertificateRefused', 'DEVICE_NESTED'),
     ]
 
     sha = hashlib.sha256(text).hexdigest()
