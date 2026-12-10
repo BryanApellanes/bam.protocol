@@ -6,15 +6,14 @@ using Bam.Server;
 namespace Bam.Protocol.Tests;
 
 /// <summary>
-/// Gives an integration test's <see cref="BamServer"/> ports the OS reports free, and fails the test at once when the
-/// server's HTTP or TCP listener didn't start (bam.protocol#193).
+/// Gives an integration test's <see cref="BamServer"/> ports the OS reports free (bam.protocol#193). A listener that
+/// still doesn't bind faults <see cref="BamServer.StartAsync"/>, naming it (bam.protocol#205).
 /// </summary>
 /// <remarks>
 /// A port derived from the server's random name (<see cref="BamServerOptions.UseNameBasedPort"/>) can collide with a
-/// port in use or one Windows reserves (the excluded port ranges Hyper-V and WinNAT hold), and
-/// <see cref="BamServer.Start"/> records a listener that failed to start in
-/// <see cref="BamServer.LastExceptionMessage"/> rather than throwing. The client then saw "connection refused" later,
-/// far from the cause.
+/// port in use or one Windows reserves (the excluded port ranges Hyper-V and WinNAT hold). Before bam.protocol#205,
+/// <see cref="BamServer.Start"/> recorded such a failure instead of throwing, and the client saw "connection refused"
+/// later, far from the cause.
 /// </remarks>
 internal static class TestServerPorts
 {
@@ -47,23 +46,12 @@ internal static class TestServerPorts
         return options;
     }
 
-    /// <summary>
-    /// Stops the server and throws when it recorded an exception while starting its HTTP or TCP listener.
-    /// </summary>
-    /// <remarks>
-    /// A failed UDP bind is not detected yet: <see cref="BamServer.Start"/> binds the UDP client inside a background
-    /// task, so the failure never reaches <see cref="BamServer.LastExceptionMessage"/>. bam.protocol#205 moves that
-    /// bind into <see cref="BamServer.Start"/>.
-    /// </remarks>
-    /// <param name="server">The started server.</param>
-    /// <exception cref="InvalidOperationException">The server's HTTP or TCP listener didn't start.</exception>
-    public static void ThrowIfStartFailed(this BamServer server)
+    /// <summary>Sets <paramref name="builder"/> to a free HTTP port, a free TCP port and a free UDP port.</summary>
+    /// <param name="builder">The server builder.</param>
+    /// <returns>The same builder, for chaining.</returns>
+    public static BamServerBuilder UseFreePorts(this BamServerBuilder builder)
     {
-        if (!string.IsNullOrEmpty(server.LastExceptionMessage))
-        {
-            string message = server.LastExceptionMessage;
-            server.TryStop();
-            throw new InvalidOperationException($"The test server didn't start: {message}");
-        }
+        BamServerOptions free = new BamServerOptions().UseFreePorts();
+        return builder.UseNameBasedPort(false).HttpPort(free.HttpPort).TcpPort(free.TcpPort).UdpPort(free.UdpPort);
     }
 }
