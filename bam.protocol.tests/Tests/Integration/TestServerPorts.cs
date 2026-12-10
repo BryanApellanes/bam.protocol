@@ -45,4 +45,13 @@ internal static class TestServerPorts
         }
         return options;
     }
+
+    /// <summary>Sets <paramref name="builder"/> to a free HTTP port, a free TCP port and a free UDP port.</summary>
+    /// <param name="builder">The server builder.</param>
+    /// <returns>The same builder, for chaining.</returns>
+    public static BamServerBuilder UseFreePorts(this BamServerBuilder builder)
+    {
+        BamServerOptions free = new BamServerOptions().UseFreePorts();
+        return builder.UseNameBasedPort(false).HttpPort(free.HttpPort).TcpPort(free.TcpPort).UdpPort(free.UdpPort);
+    }
 }

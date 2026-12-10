@@ -74,6 +74,7 @@ public class BamServerShould : UnitTestMenuContainer
 
         When.A<BamServer>("fires start and stop events",
             () => new BamServerBuilder()
+                .UseFreePorts()
                 .OnStarting((sender, args) => startingEventRaised = true)
                 .OnStarted((sender, args) => startedEventRaised = true)
                 .OnStopping((sender, args) => stoppingEventRaised = true)
@@ -112,6 +113,7 @@ public class BamServerShould : UnitTestMenuContainer
                 .Use<BamServer>(() =>
                 {
                     return new BamServerBuilder()
+                        .UseFreePorts()
                         .OnStarting((sender, args) => startingEventRaised = true)
                         .OnStarted((sender, args) => startedEventRaised = true)
                         .OnStopping((sender, args) => stoppingEventRaised = true)
@@ -143,7 +145,7 @@ public class BamServerShould : UnitTestMenuContainer
     [ConsoleCommand("BamServer Start Session")]
     public async Task StartSession()
     {
-        BamServer server = new BamServer();
+        BamServer server = new BamServer(new BamServerOptions().UseFreePorts());
         BamServerInfo info = server.GetInfo();
         Message.PrintLine(info.ToJson(true), ConsoleColor.Cyan);
         await server.StartAsync();

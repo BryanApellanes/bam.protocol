@@ -127,6 +127,7 @@ test body
         {
             reg.For<BamServer>()
                 .Use(() => new BamServerBuilder()
+                    .UseFreePorts()
                     .OnTcpClientConnected((sender, args) => tcpClientConnected = true)
                     .Build());
         })
@@ -174,7 +175,7 @@ test body
 
         After.Setup(reg =>
         {
-            reg.For<BamServer>().Use(() => new BamServerBuilder().Build());
+            reg.For<BamServer>().Use(() => new BamServerBuilder().UseFreePorts().Build());
         })
         .When<BamServer>("sends a response back over TCP", async (server) =>
         {
@@ -237,6 +238,7 @@ test body
         {
             reg.For<BamServer>()
                 .Use(() => new BamServerBuilder()
+                    .UseFreePorts()
                     .UdpPort(udpPort)
                     .OnUdpDataReceived((sender, args) =>
                     {
@@ -374,6 +376,7 @@ test body
         {
             reg.For<BamServer>()
                 .Use(() => new BamServerBuilder()
+                    .UseFreePorts()
                     .TcpPort(tcpPort)
                     .Build());
             reg.For<BamClient>()
