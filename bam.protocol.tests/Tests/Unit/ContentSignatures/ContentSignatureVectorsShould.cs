@@ -191,14 +191,7 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
             {
                 using JsonDocument document = Load();
                 JsonElement signer = document.RootElement.GetProperty("signer");
-                string spki = signer.GetProperty("processKey").GetProperty("spkiBase64Url").GetString()!;
-                byte[] point = Convert.FromBase64String(spki.Replace('-', '+').Replace('_', '/') + new string('=', (4 - spki.Length % 4) % 4))[^64..];
-                using ECDsa processKey = ECDsa.Create(new ECParameters
-                {
-                    Curve = ECCurve.NamedCurves.nistP256,
-                    D = Convert.FromHexString(signer.GetProperty("processKey").GetProperty("privateScalarHex").GetString()!),
-                    Q = new ECPoint { X = point[..32], Y = point[32..] },
-                });
+                using ECDsa processKey = ProcessKey(signer);
                 byte[] post = Encoding.UTF8.GetBytes("Signed here in C#.\nTwo lines.");
                 ContentSignaturePayload payload = ContentSignaturePayload.For(signer.GetProperty("accountId").GetString()!, "text/plain", post, DateTimeOffset.FromUnixTimeSeconds(signer.GetProperty("processNotBefore").GetInt64() + 60));
                 byte[] envelope = ContentSigner.Sign(processKey, payload, Bytes(signer, "processCertificateBase64"), Bytes(signer, "deviceCertificateBase64"));
@@ -228,6 +221,65 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
                 because.ItsTrue($"a key the process certificate doesn't name is refused at signing ({outcome.KeyRefusal})", outcome.KeyRefusal?.Contains("not the key", StringComparison.Ordinal) == true);
                 because.ItsTrue("the rules get the process certificate the signature verified under, and its chainRef names the payload's account", outcome.RulesSawTheSigner);
                 because.ItsTrue($"a refusal from the certificate rules carries their code ({outcome.RulesRefusal} {outcome.RulesCode})", outcome.RulesRefusal == ContentSignatureRefusal.CertificateRefused && outcome.RulesCode == RefusingRules.Code);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    /// <summary>
+    /// Pins what the C# verifier does today with a process certificate whose issuer is nested to the part limit: its
+    /// outer walk passes it to the rules intact, and the platform loader keeps the issuer's value opaque on a 1 MB stack
+    /// (bam.protocol#200). bam.protocol#202 inverts the first half: once DER inside tbsCertificate is the verifier's,
+    /// this certificate is refused at step 3 as <c>BadSignature</c>, as bam.js and bam.py already do, and the vector
+    /// moves from <c>csharpOnly</c> into <c>refused</c>.
+    /// </summary>
+    [UnitTest]
+    public void PassAnIssuerNestedToThePartLimitToTheRulesIntact()
+    {
+        When.A<ContentSignatureVectorsShould>("verifies a post whose process certificate's issuer is nested to the part limit, on a 1 MB stack",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement signer = document.RootElement.GetProperty("signer");
+                byte[] certificate = Bytes(document.RootElement.GetProperty("csharpOnly"), "nestedIssuerProcessCertificateBase64");
+                using ECDsa processKey = ProcessKey(signer);
+                byte[] post = Encoding.UTF8.GetBytes("Signed under a process certificate with a deep issuer.");
+                ContentSignaturePayload payload = ContentSignaturePayload.For(signer.GetProperty("accountId").GetString()!, "text/plain", post, DateTimeOffset.FromUnixTimeSeconds(signer.GetProperty("processNotBefore").GetInt64() + 60));
+                byte[] envelope = ContentSigner.Sign(processKey, payload, certificate, Bytes(signer, "deviceCertificateBase64"));
+
+                // A recursive parse of this certificate would overflow a small stack. Run on 1 MB, the Windows default;
+                // the rules here complete synchronously, so the whole verification stays on this thread.
+                CapturingRules capturing = new CapturingRules();
+                ContentSignatureResult? reached = null;
+                ContentSignatureResult? refused = null;
+                Exception? thrown = null;
+                Thread thread = new Thread(() =>
+                {
+                    // An exception here would end the test host, not fail the test, so carry it out instead.
+                    try
+                    {
+                        reached = new ContentSignatureVerifier(new DetachedSignatureVerifier(), capturing).VerifyAsync(post, envelope).GetAwaiter().GetResult();
+                        refused = new ContentSignatureVerifier(new DetachedSignatureVerifier(), new RefusingRules()).VerifyAsync(post, envelope).GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        thrown = ex;
+                    }
+                }, 1024 * 1024);
+                thread.Start();
+                thread.Join();
+                return new NestedIssuerOutcome(certificate.Length, thrown?.ToString(), reached?.Verified == true, capturing.SameProcessCertificate, refused?.Refusal, refused?.CertificateCode);
+            })
+            .TheTest
+            .ShouldPass<NestedIssuerOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the certificate fills a part ({outcome.CertificateBytes} bytes)", outcome.CertificateBytes > 60000 && outcome.CertificateBytes <= 65536);
+                because.ItsTrue($"verifying it threw nothing ({outcome.Thrown})", outcome.Thrown is null);
+                because.ItsTrue("it passes the verifier's own steps and reaches the rules (until bam.protocol#202)", outcome.ReachedRules);
+                because.ItsTrue("with exactly the part's bytes", outcome.RulesSawTheBytes);
+                because.ItsTrue($"and the rules' refusal is the verifier's answer ({outcome.Refusal} {outcome.Code})",
+                    outcome.Refusal == ContentSignatureRefusal.CertificateRefused && outcome.Code == RefusingRules.Code);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -305,6 +357,18 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
 
     private static ContentSignatureVerifier Verifier() => new ContentSignatureVerifier(new DetachedSignatureVerifier(), new AcceptingRules());
 
+    private static ECDsa ProcessKey(JsonElement signer)
+    {
+        string spki = signer.GetProperty("processKey").GetProperty("spkiBase64Url").GetString()!;
+        byte[] point = Convert.FromBase64String(spki.Replace('-', '+').Replace('_', '/') + new string('=', (4 - spki.Length % 4) % 4))[^64..];
+        return ECDsa.Create(new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP256,
+            D = Convert.FromHexString(signer.GetProperty("processKey").GetProperty("privateScalarHex").GetString()!),
+            Q = new ECPoint { X = point[..32], Y = point[32..] },
+        });
+    }
+
     private static byte[] Bytes(JsonElement element, string property) => Convert.FromBase64String(element.GetProperty(property).GetString()!);
 
     private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "content-signature.json")));
@@ -352,6 +416,8 @@ public class ContentSignatureVectorsShould : UnitTestMenuContainer
     }
 
     private sealed record VectorOutcome(int Count, string[] Problems);
+
+    private sealed record NestedIssuerOutcome(int CertificateBytes, string? Thrown, bool ReachedRules, bool RulesSawTheBytes, ContentSignatureRefusal? Refusal, string? Code);
 
     private sealed record SignOutcome(string Detached, string? Inline, string? AppendRefusal, string? OneLineRefusal, string? PayloadRefusal, string? KeyRefusal, ContentSignatureRefusal RulesRefusal, string? RulesCode, bool LowS, bool RulesSawTheSigner);
 

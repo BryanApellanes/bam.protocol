@@ -913,8 +913,24 @@ def der_oid(dotted):
 
 
 def der_name(common_name):
-    attribute = der_tlv(0x30, der_oid('2.5.4.3') + der_tlv(0x0C, common_name.encode('utf-8')))
+    """A Name with one commonName. bytes are taken as the AttributeValue itself, for refused vectors."""
+    value = common_name if isinstance(common_name, bytes) else der_tlv(0x0C, common_name.encode('utf-8'))
+    attribute = der_tlv(0x30, der_oid('2.5.4.3') + value)
     return der_tlv(0x30, der_tlv(0x31, attribute))
+
+
+def nested_to_fit(build, limit):
+    """The largest build(value) no longer than limit, where value is NULL nested in SEQUENCEs as deep as fits."""
+    base = len(build(der_tlv(0x05, b'')))
+    nested = der_tlv(0x05, b'')
+    while base + len(der_tlv(0x30, nested)) - 2 + 16 <= limit:
+        nested = der_tlv(0x30, nested)
+    built = build(nested)
+    while len(built) > limit:
+        count = nested[1] & 0x7F if nested[1] & 0x80 else 0
+        nested = nested[2 + count:]
+        built = build(nested)
+    return built
 
 
 def der_time(unix_seconds):
@@ -1240,6 +1256,12 @@ def content_signature(context):
         ('the device certificate, offered as a process certificate', device_certificate),
     ]
 
+    # Not a conformance vector: C# today passes this to the rules, while bam.js and bam.py refuse a constructed name value
+    # at step 3. bam.protocol#202 moves DER inside tbsCertificate into the verifier, after which it is a step-3 refusal in
+    # every port and joins the refused vectors (bam.protocol#200).
+    nested_issuer = nested_to_fit(lambda value: process_certificate_with('content process nested issuer', [END_ENTITY, DIGITAL_SIGNATURE, chain_ref],
+                                                                        issuer=value), CONTENT_PART_MAX)
+
     write('content-signature.json', {
         'description': 'Content signature vectors (bam.protocol#122; spec/content-signature.md). The signer is device b of '
                        'account-key-chain.json, current at its head: the device certificate is signed by its own device key, '
@@ -1282,6 +1304,13 @@ def content_signature(context):
                     'named (the last is the device certificate itself, in the process certificate\'s place), and a verifier refuses each. '
                     'Their refusal codes are the certificate verifier\'s.',
             'certificates': [{'name': name, 'certificateBase64': b64(data)} for name, data in certificate_cases],
+        },
+        'csharpOnly': {
+            'note': 'Not conformance vectors; ports ignore this section. bam.protocol.tests uses them to pin what the C# verifier does '
+                    'today. nestedIssuerProcessCertificate is signer.processCertificateBase64 with its issuer AttributeValue nested in '
+                    'SEQUENCEs to the 65 536-byte part limit: C# passes it to the certificate rules intact without recursing, until '
+                    'bam.protocol#202 makes DER inside tbsCertificate the verifier\'s and it is refused at step 3 like the ports do.',
+            'nestedIssuerProcessCertificateBase64': b64(nested_issuer),
         },
     })
 
