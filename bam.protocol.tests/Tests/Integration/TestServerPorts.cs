@@ -7,7 +7,7 @@ namespace Bam.Protocol.Tests;
 
 /// <summary>
 /// Gives an integration test's <see cref="BamServer"/> ports the OS reports free, and fails the test at once when the
-/// server didn't start (bam.protocol#193).
+/// server's HTTP or TCP listener didn't start (bam.protocol#193).
 /// </summary>
 /// <remarks>
 /// A port derived from the server's random name (<see cref="BamServerOptions.UseNameBasedPort"/>) can collide with a
@@ -24,42 +24,46 @@ internal static class TestServerPorts
     public static BamServerOptions UseFreePorts(this BamServerOptions options)
     {
         options.UseNameBasedPort = false;
-        int httpPort = FreeTcpPort();
-        options.HttpPort = httpPort;
-        options.HttpHostBinding = new HostBinding(httpPort);
-        options.TcpPort = FreeTcpPort();
-        options.UdpPort = FreeUdpPort();
+        // Hold all three probe sockets open together so the OS can't hand the same port out twice.
+        TcpListener httpProbe = new TcpListener(IPAddress.Loopback, 0);
+        TcpListener tcpProbe = new TcpListener(IPAddress.Loopback, 0);
+        UdpClient udpProbe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        try
+        {
+            httpProbe.Start();
+            tcpProbe.Start();
+            int httpPort = ((IPEndPoint)httpProbe.LocalEndpoint).Port;
+            options.HttpPort = httpPort;
+            options.HttpHostBinding = new HostBinding(httpPort);
+            options.TcpPort = ((IPEndPoint)tcpProbe.LocalEndpoint).Port;
+            options.UdpPort = ((IPEndPoint)udpProbe.Client.LocalEndPoint!).Port;
+        }
+        finally
+        {
+            httpProbe.Stop();
+            tcpProbe.Stop();
+            udpProbe.Dispose();
+        }
         return options;
     }
 
-    /// <summary>Throws when the server recorded an exception while starting.</summary>
+    /// <summary>
+    /// Stops the server and throws when it recorded an exception while starting its HTTP or TCP listener.
+    /// </summary>
+    /// <remarks>
+    /// A failed UDP bind is not detected yet: <see cref="BamServer.Start"/> binds the UDP client inside a background
+    /// task, so the failure never reaches <see cref="BamServer.LastExceptionMessage"/>. bam.protocol#205 moves that
+    /// bind into <see cref="BamServer.Start"/>.
+    /// </remarks>
     /// <param name="server">The started server.</param>
-    /// <exception cref="InvalidOperationException">The server's listeners didn't all start.</exception>
+    /// <exception cref="InvalidOperationException">The server's HTTP or TCP listener didn't start.</exception>
     public static void ThrowIfStartFailed(this BamServer server)
     {
         if (!string.IsNullOrEmpty(server.LastExceptionMessage))
         {
-            throw new InvalidOperationException($"The test server didn't start: {server.LastExceptionMessage}");
+            string message = server.LastExceptionMessage;
+            server.TryStop();
+            throw new InvalidOperationException($"The test server didn't start: {message}");
         }
-    }
-
-    private static int FreeTcpPort()
-    {
-        TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        try
-        {
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
-        finally
-        {
-            listener.Stop();
-        }
-    }
-
-    private static int FreeUdpPort()
-    {
-        using UdpClient client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-        return ((IPEndPoint)client.Client.LocalEndPoint!).Port;
     }
 }
