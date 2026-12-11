@@ -19,6 +19,12 @@ public class CertificateManager : ICertificateManager
     protected IProfileRepository Repository { get; }
     protected CertificateAuthority CertificateAuthority { get; }
 
+    /// <summary>
+    /// Loads the certificate stored for <paramref name="actor"/>, or null when there is none.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The stored certificate doesn't hash to the hash its actor row names
+    /// (bam.protocol#206), names a hash algorithm other than <see cref="CertificateHashAlgorithm"/>, or is not one
+    /// well-formed certificate.</exception>
     public X509Certificate LoadRootCACertificate(IActor actor)
     {
         AgentCertificateData agentCert = Repository.FindAgentCertificateByHandle(actor.Handle);
@@ -33,8 +39,38 @@ public class CertificateManager : ICertificateManager
             return null!;
         }
 
+        CheckStoredHash(agentCert, certData);
         return ParseCertificate(certData.Pem);
     }
+
+    /// <summary>The hash algorithm <see cref="SaveCertificate"/> records, and the only one a load accepts.</summary>
+    public const string CertificateHashAlgorithm = "SHA256";
+
+    /// <summary>
+    /// Refuses a stored certificate whose PEM doesn't hash to the hash its actor row names, so a rewritten certificate row
+    /// is refused instead of loaded (bam.protocol#206). The size bound runs first, so an oversized row isn't hashed.
+    /// </summary>
+    private static void CheckStoredHash(AgentCertificateData agentCert, CertificateData certData)
+    {
+        if (!CertificateHashAlgorithm.Equals(agentCert.CertificateHashAlgorithm, StringComparison.OrdinalIgnoreCase)
+            || !CertificateHashAlgorithm.Equals(certData.HashAlgorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"The stored certificate's hash algorithm is not {CertificateHashAlgorithm} ({agentCert.CertificateHashAlgorithm}, {certData.HashAlgorithm}).");
+        }
+
+        if (certData.Pem is null || certData.Pem.Length > MaximumPemLength)
+        {
+            throw new InvalidOperationException(MalformedStoredCertificate);
+        }
+
+        if (!string.Equals(certData.Pem.Sha256(), agentCert.CertificateHash, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(TamperedStoredCertificate);
+        }
+    }
+
+    private const string TamperedStoredCertificate = "The stored certificate doesn't hash to the hash its actor's certificate row names.";
 
     public X509Certificate CreateRootCACertificate(IActor actor)
     {
@@ -70,7 +106,7 @@ public class CertificateManager : ICertificateManager
         {
             Pem = pem,
             Hash = hash,
-            HashAlgorithm = "SHA256",
+            HashAlgorithm = CertificateHashAlgorithm,
         };
         Repository.SaveCertificate(certData);
 
@@ -78,7 +114,7 @@ public class CertificateManager : ICertificateManager
         {
             AgentHandle = actor.Handle,
             CertificateHash = hash,
-            CertificateHashAlgorithm = "SHA256",
+            CertificateHashAlgorithm = CertificateHashAlgorithm,
         };
         Repository.SaveAgentCertificate(agentCert);
 
