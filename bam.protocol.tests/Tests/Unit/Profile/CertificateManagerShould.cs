@@ -1,3 +1,4 @@
+using Bam;
 using Bam.Data.Dynamic.Objects;
 using Bam.Data.Objects;
 using Bam.Encryption;
@@ -340,8 +341,8 @@ public class CertificateManagerShould : UnitTestMenuContainer
     private static string LoadStored(string pem)
     {
         IProfileRepository repo = Substitute.For<IProfileRepository>();
-        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = "h", CertificateHashAlgorithm = "SHA256" });
-        repo.FindCertificateByHash("h").Returns(new CertificateData { Pem = pem, Hash = "h", HashAlgorithm = "SHA256" });
+        // Stored under its real hash, so the load reaches the PEM screen (bam.protocol#206 checks the hash first).
+        StoreRows(repo, pem, pem.Sha256(), "SHA256");
         IActor actor = Substitute.For<IActor>();
         actor.Handle.Returns("stored");
         try
@@ -433,8 +434,8 @@ public class CertificateManagerShould : UnitTestMenuContainer
     private static Exception? LoadStoredFailure(string pem)
     {
         IProfileRepository repo = Substitute.For<IProfileRepository>();
-        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = "h", CertificateHashAlgorithm = "SHA256" });
-        repo.FindCertificateByHash("h").Returns(new CertificateData { Pem = pem, Hash = "h", HashAlgorithm = "SHA256" });
+        // Stored under its real hash, so the load reaches the PEM screen (bam.protocol#206 checks the hash first).
+        StoreRows(repo, pem, pem.Sha256(), "SHA256");
         IActor actor = Substitute.For<IActor>();
         actor.Handle.Returns("stored");
         try
@@ -447,6 +448,70 @@ public class CertificateManagerShould : UnitTestMenuContainer
             return exception;
         }
     }
+
+    [UnitTest]
+    public void RefuseAStoredCertificateThatDoesNotHashToItsRecordedHash()
+    {
+        // bam.protocol#206: a certificate row rewritten after it was saved is refused, not loaded.
+        When.A<CertificateManager>("loads a saved certificate, the same row with its PEM swapped for another certificate, and rows naming another hash algorithm",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                string saved = SelfSignedPem("CN=saved");
+                string swapped = SelfSignedPem("CN=swapped");
+                return new TamperOutcome(
+                    LoadRows(saved, saved.Sha256(), "SHA256", "SHA256"),
+                    LoadRows(swapped, saved.Sha256(), "SHA256", "SHA256"),
+                    LoadRows(saved, saved.Sha256().ToUpperInvariant(), "sha256", "SHA256"),
+                    LoadRows(saved, saved.Sha256(), "SHA1", "SHA256"),
+                    LoadRows(saved, saved.Sha256(), "SHA256", "MD5"));
+            })
+        .TheTest
+        .ShouldPass<TamperOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the untouched row loads ({outcome.Untouched})", outcome.Untouched == "loaded");
+            because.ItsTrue($"the row whose PEM was swapped after saving is refused ({outcome.Swapped})", outcome.Swapped == "InvalidOperationException: The stored certificate doesn't hash to the hash its actor's certificate row names.");
+            because.ItsTrue($"hex case and algorithm-name case don't matter ({outcome.CaseDiffers})", outcome.CaseDiffers == "loaded");
+            because.ItsTrue($"an actor row naming another algorithm is refused ({outcome.OtherActorAlgorithm})", outcome.OtherActorAlgorithm.StartsWith("InvalidOperationException: The stored certificate's hash algorithm", StringComparison.Ordinal));
+            because.ItsTrue($"a certificate row naming another algorithm is refused ({outcome.OtherCertificateAlgorithm})", outcome.OtherCertificateAlgorithm.StartsWith("InvalidOperationException: The stored certificate's hash algorithm", StringComparison.Ordinal));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static string SelfSignedPem(string subject)
+    {
+        using System.Security.Cryptography.RSA key = System.Security.Cryptography.RSA.Create(2048);
+        System.Security.Cryptography.X509Certificates.CertificateRequest request = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            subject, key, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using System.Security.Cryptography.X509Certificates.X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return certificate.ExportCertificatePem() + "\n";
+    }
+
+    private static string LoadRows(string pem, string hash, string actorAlgorithm, string certificateAlgorithm)
+    {
+        IProfileRepository repo = Substitute.For<IProfileRepository>();
+        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = hash, CertificateHashAlgorithm = actorAlgorithm });
+        repo.FindCertificateByHash(hash).Returns(new CertificateData { Pem = pem, Hash = hash, HashAlgorithm = certificateAlgorithm });
+        IActor actor = Substitute.For<IActor>();
+        actor.Handle.Returns("stored");
+        try
+        {
+            return new CertificateManager(repo, null!).LoadRootCACertificate(actor) is null ? "null" : "loaded";
+        }
+        catch (Exception exception)
+        {
+            return $"{exception.GetType().Name}: {exception.Message}";
+        }
+    }
+
+    private static void StoreRows(IProfileRepository repo, string pem, string hash, string algorithm)
+    {
+        repo.FindAgentCertificateByHandle("stored").Returns(new AgentCertificateData { AgentHandle = "stored", CertificateHash = hash, CertificateHashAlgorithm = algorithm });
+        repo.FindCertificateByHash(hash).Returns(new CertificateData { Pem = pem, Hash = hash, HashAlgorithm = algorithm });
+    }
+
+    private sealed record TamperOutcome(string Untouched, string Swapped, string CaseDiffers, string OtherActorAlgorithm, string OtherCertificateAlgorithm);
 
     private sealed record WrapOutcome(bool PassesScreen, string Thrown, string Inner);
 
