@@ -1,4 +1,6 @@
 using System.Text;
+using Bam.Encryption;
+using Bam.Protocol.Data;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Server;
 using Bam.Test;
