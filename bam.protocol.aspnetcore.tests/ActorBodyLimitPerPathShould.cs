@@ -37,7 +37,7 @@ public partial class ActorBodyLimitShould
                 await PostToAsync(client, "/echo", new byte[EchoCap + 1], chunked: false),
                 await PostToAsync(client, "/register", Named(RegisterCap - 64), chunked: true),
                 await PostToAsync(client, "/register", Named(RegisterCap * 2), chunked: true),
-                await PostToAsync(client, "/actor/token", new byte[RegisterCap * 2], chunked: true))).GetAwaiter().GetResult())
+                await PostToAsync(client, "/actor/token", Named(RegisterCap * 2), chunked: true))).GetAwaiter().GetResult())
             .TheTest
             .ShouldPass<PerPathOutcome>((because, outcome) =>
             {
@@ -97,6 +97,8 @@ public partial class ActorBodyLimitShould
         }
     }
 
+    /// <summary>A JSON object of exactly <paramref name="length"/> bytes. JSON, not zeros: a reader refuses zeros at the
+    /// first byte, so it would never read far enough to reach the cap.</summary>
     private static byte[] Named(int length)
     {
         return Encoding.UTF8.GetBytes("{\"Name\":\"" + new string('a', length - 11) + "\"}");
