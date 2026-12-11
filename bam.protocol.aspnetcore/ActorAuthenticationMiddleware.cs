@@ -194,7 +194,9 @@ public sealed class ActorAuthenticationMiddleware
     /// <returns>The server limit to set.</returns>
     /// <remarks>
     /// A host that pins the per-request limit itself, before this middleware or instead of it, needs the same room for
-    /// chunked bodies: a limit of exactly the cap refuses chunked bodies some way under it.
+    /// chunked bodies: a limit of exactly the cap refuses chunked bodies some way under it. A host that caps bodies per
+    /// path wants <see cref="RequestBodyLimit.BoundAsync"/>, which sets this limit and also bounds the body at exactly
+    /// the cap (bam.protocol#216).
     /// </remarks>
     public static long ServerLimitFor(long maxRequestBodyBytes, long? declaredLength)
     {
@@ -235,36 +237,15 @@ public sealed class ActorAuthenticationMiddleware
     /// <summary>The least framing room a body with no declared length gets over the cap (<see cref="ServerLimitFor"/>).</summary>
     public const long ChunkedFramingFloor = 64 * 1024;
 
-    /// <summary>
-    /// Runs the rest of the pipeline, then answers 413 if the body turned out to be over the limit and nothing has been
-    /// written yet. The flag on <paramref name="body"/> is what counts: minimal-API body binding catches the 413
-    /// exception (it is an <see cref="IOException"/>) and answers 400, so the exception alone can't be relied on. A
-    /// raw reader that lets it propagate is caught here too.
-    /// </summary>
-    private async Task NextAsync(HttpContext context, BoundedRequestBodyStream body)
+    /// <summary>Runs the rest of the pipeline under the body bound (<see cref="RequestBodyLimit.RunBoundedAsync"/>).</summary>
+    private Task NextAsync(HttpContext context, BoundedRequestBodyStream body)
     {
-        try
-        {
-            await _next(context).ConfigureAwait(false);
-        }
-        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge && !context.Response.HasStarted)
-        {
-            await RejectTooLargeAsync(context).ConfigureAwait(false);
-            return;
-        }
-
-        if (body.LimitExceeded && !context.Response.HasStarted)
-        {
-            await RejectTooLargeAsync(context).ConfigureAwait(false);
-        }
+        return RequestBodyLimit.RunBoundedAsync(context, body, _next);
     }
 
-    private static async Task RejectTooLargeAsync(HttpContext context)
+    private static Task RejectTooLargeAsync(HttpContext context)
     {
-        context.Response.Clear();
-        context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
-        context.Response.ContentType = "text/plain";
-        await context.Response.WriteAsync(BodyTooLargeMessage).ConfigureAwait(false);
+        return RequestBodyLimit.RejectTooLargeAsync(context);
     }
 
     private static async Task RejectAsync(HttpContext context, string reason)
