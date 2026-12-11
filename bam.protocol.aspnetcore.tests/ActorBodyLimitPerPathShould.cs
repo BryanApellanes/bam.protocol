@@ -16,7 +16,8 @@ using Microsoft.Extensions.Logging;
 namespace Bam.Protocol.AspNetCore.Tests;
 
 /// <summary>
-/// <see cref="RequestBodyLimit.BoundAsync"/> on a real Kestrel host that caps bodies per path (bam.protocol#216).
+/// <see cref="RequestBodyLimit.BoundAsync"/> on a real Kestrel host that caps bodies per path (bam.protocol#216), once
+/// with no actor authentication behind it and once ahead of it.
 /// </summary>
 public partial class ActorBodyLimitShould
 {
@@ -25,11 +26,27 @@ public partial class ActorBodyLimitShould
     private const int RegisterCap = 4 * 1024;
 
     [UnitTest]
-    public void BoundEachPathAtItsOwnCapThroughRequestBodyLimit()
+    public void BoundEachPathAtItsOwnCapWithNoActorAuthenticationBehindIt()
     {
-        When.A<ActorAuthenticationOptions>("posts chunked and sized bodies around a 16 KiB echo cap and a 4 KiB typed-binding cap, set per path ahead of actor authentication with a 64 KiB cap",
-            () => new ActorAuthenticationOptions { MaxRequestBodyBytes = 64 * 1024 },
-            options => PerPathHostAsync(options, async client => new PerPathOutcome(
+        // Actor authentication is off (Enabled defaults to false), so the 413s here are BoundAsync's own: this pins its
+        // run-then-413 path, the one a host using the helper instead of actor auth relies on.
+        BoundEachPath("with no actor authentication behind it", new ActorAuthenticationOptions { MaxRequestBodyBytes = 64 * 1024 });
+    }
+
+    [UnitTest]
+    public void BoundEachPathAtItsOwnCapAheadOfActorAuthentication()
+    {
+        // Actor authentication runs after the helper with a larger 64 KiB cap: it keeps the helper's lower server limit
+        // and the smaller cap wins (web's repro on the token route).
+        BoundEachPath("ahead of actor authentication with a 64 KiB cap",
+            new ActorAuthenticationOptions { Enabled = true, OpenEnrollment = true, ClientTokenAudience = Audience, MaxRequestBodyBytes = 64 * 1024 });
+    }
+
+    private static void BoundEachPath(string host, ActorAuthenticationOptions options)
+    {
+        When.A<ActorAuthenticationOptions>($"posts chunked and sized bodies around a 16 KiB echo cap and a 4 KiB typed-binding and token cap, set per path {host}",
+            () => options,
+            hostOptions => PerPathHostAsync(hostOptions, async client => new PerPathOutcome(
                 await PostToAsync(client, "/echo", new byte[EchoCap - 2], chunked: true),
                 await PostToAsync(client, "/echo", new byte[EchoCap], chunked: true),
                 await PostToAsync(client, "/echo", new byte[EchoCap + 1], chunked: true),
@@ -44,12 +61,12 @@ public partial class ActorBodyLimitShould
                 because.ItsTrue($"a chunked echo two bytes under its cap reaches the endpoint, which saw the server limit at the cap plus the chunked room ({outcome.EchoChunkedUnder})",
                     outcome.EchoChunkedUnder.Status == StatusCodes.Status200OK && outcome.EchoChunkedUnder.Body == $"read {EchoCap - 2} limit {EchoCap + ActorAuthenticationMiddleware.ChunkedFramingFloor}");
                 because.ItsTrue($"so does a chunked echo exactly at its cap ({outcome.EchoChunkedAt})", outcome.EchoChunkedAt.Status == StatusCodes.Status200OK && outcome.EchoChunkedAt.Body.StartsWith($"read {EchoCap} ", StringComparison.Ordinal));
-                because.ItsTrue($"a chunked echo one byte over its cap gets 413 ({outcome.EchoChunkedOver})", outcome.EchoChunkedOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.EchoChunkedOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
+                because.ItsTrue($"a chunked echo one byte over its cap gets 413 with the fixed body ({outcome.EchoChunkedOver})", outcome.EchoChunkedOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.EchoChunkedOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
                 because.ItsTrue($"a sized echo at its cap reaches the endpoint, with the server limit at the cap ({outcome.EchoSizedAt})", outcome.EchoSizedAt.Status == StatusCodes.Status200OK && outcome.EchoSizedAt.Body == $"read {EchoCap} limit {EchoCap}");
                 because.ItsTrue($"a sized echo one byte over gets 413 before the endpoint runs ({outcome.EchoSizedOver})", outcome.EchoSizedOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.EchoSizedOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
                 because.ItsTrue($"a typed body under its 4 KiB cap binds ({outcome.RegisterUnder})", outcome.RegisterUnder.Status == StatusCodes.Status200OK && outcome.RegisterUnder.Body.StartsWith("bound ", StringComparison.Ordinal));
-                because.ItsTrue($"a chunked typed body at twice its cap gets 413, not the binder's 400, though actor auth's cap is larger ({outcome.RegisterOver})", outcome.RegisterOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.RegisterOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
-                because.ItsTrue($"and so does a chunked actor-token body at twice its cap, through actor authentication (web's repro; {outcome.TokenOver})", outcome.TokenOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.TokenOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
+                because.ItsTrue($"a chunked typed body at twice its cap gets 413 with the fixed body, not the binder's 400 ({outcome.RegisterOver})", outcome.RegisterOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.RegisterOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
+                because.ItsTrue($"and so does a chunked actor-token body at twice its cap ({outcome.TokenOver})", outcome.TokenOver.Status == StatusCodes.Status413PayloadTooLarge && outcome.TokenOver.Body == ActorAuthenticationMiddleware.BodyTooLargeMessage);
             })
             .SoBeHappy()
             .UnlessItFailed();

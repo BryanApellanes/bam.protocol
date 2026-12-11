@@ -9,10 +9,13 @@ namespace Bam.Protocol.AspNetCore;
 /// (bam.protocol#216).
 /// </summary>
 /// <example>
+/// After <c>UseRouting</c> and before <c>UseActorAuthentication</c>:
 /// <code>
+/// app.UseRouting();
 /// app.Use((context, next) => context.Request.Path.StartsWithSegments("/actor/echo")
 ///     ? RequestBodyLimit.BoundAsync(context, 16 * 1024, next)
 ///     : next(context));
+/// app.UseActorAuthentication();
 /// </code>
 /// </example>
 public static class RequestBodyLimit
@@ -32,7 +35,9 @@ public static class RequestBodyLimit
     /// </list>
     /// </summary>
     /// <remarks>
-    /// Put it before <see cref="ActorAuthenticationMiddleware"/>: that middleware keeps the lower limit set here and
+    /// Put it after <c>UseRouting</c>, which applies a route's <c>[RequestSizeLimit]</c>, so that limit is in place first and
+    /// only ever lowered here; placed before it, a route's limit would overwrite this one (the body is still bounded at
+    /// the cap either way). Put it before <see cref="ActorAuthenticationMiddleware"/>: that middleware keeps the lower limit set here and
     /// wraps the body again at its own cap, so the smaller of the two caps wins. A cap above
     /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> still ends at the middleware's cap.
     /// </remarks>
@@ -41,7 +46,8 @@ public static class RequestBodyLimit
     /// <see cref="ActorAuthenticationOptions.MaximumRequestBodyBytesLimit"/>.</param>
     /// <param name="next">The rest of the pipeline.</param>
     /// <returns>A task that completes when the request has been answered.</returns>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBodyBytes"/> is out of range.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBodyBytes"/> is out of range. Thrown at the call,
+    /// not as a faulted task, on the first request to reach it: check a configured cap at start-up.</exception>
     public static Task BoundAsync(HttpContext context, long maxBodyBytes, RequestDelegate next)
     {
         ArgumentNullException.ThrowIfNull(context);
