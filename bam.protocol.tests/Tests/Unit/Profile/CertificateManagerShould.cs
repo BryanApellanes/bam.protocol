@@ -338,6 +338,62 @@ public class CertificateManagerShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void SayWhichRuleRefusedCertificatePem()
+    {
+        // bam.protocol#208: ReadCertificateDer reports why it refused, checking length, then shape, then nesting.
+        When.A<CertificateManager>("reads null, empty, over-long, over-long and deep, wrong-label, wrong-label and deep, prefixed, doubled, bad-base64, deep, shallow and real certificate PEM",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                byte[] shallow = NestedSequences(3);
+                string real = SelfSignedPem("CN=read");
+                return new RefusalOutcome(
+                    Refusal(null),
+                    Refusal(string.Empty),
+                    Refusal(new string(' ', CertificateManager.MaximumPemLength) + Pem("CERTIFICATE", shallow)),
+                    Refusal(Pem("CERTIFICATE", NestedSequences(20_000))),
+                    Refusal(Pem("PRIVATE KEY", shallow)),
+                    Refusal(Pem("PRIVATE KEY", NestedSequences(1_000))),
+                    Refusal("junk\n" + Pem("CERTIFICATE", shallow)),
+                    Refusal(Pem("CERTIFICATE", shallow) + Pem("CERTIFICATE", shallow)),
+                    Refusal("-----BEGIN CERTIFICATE-----\nMA@=\n-----END CERTIFICATE-----\n"),
+                    Refusal(Pem("CERTIFICATE", NestedSequences(1_000))),
+                    Refusal(Pem("CERTIFICATE", shallow)),
+                    CertificateManager.ReadCertificateDer(Pem("CERTIFICATE", shallow), out byte[]? shallowDer) == CertificatePemRefusal.None && shallowDer is not null && shallowDer.AsSpan().SequenceEqual(shallow),
+                    Refusal(real),
+                    CertificateManager.CertificateDer(real) is not null);
+            })
+        .TheTest
+        .ShouldPass<RefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"null is not one certificate block ({outcome.Null})", outcome.Null == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"empty is not one certificate block ({outcome.Empty})", outcome.Empty == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"PEM over the size bound is too long ({outcome.TooLong})", outcome.TooLong == "TooLong, no DER");
+            because.ItsTrue($"deep PEM over the size bound is too long, not nesting ({outcome.TooLongAndDeep})", outcome.TooLongAndDeep == "TooLong, no DER");
+            because.ItsTrue($"another label is not one certificate block ({outcome.WrongLabel})", outcome.WrongLabel == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"another label holding deep nesting is a shape refusal, not nesting ({outcome.WrongLabelAndDeep})", outcome.WrongLabelAndDeep == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"text before the block is not one certificate block ({outcome.Prefixed})", outcome.Prefixed == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"two blocks are not one certificate block ({outcome.Two})", outcome.Two == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"bad base64 is not one certificate block ({outcome.BadBase64})", outcome.BadBase64 == "NotOneCertificateBlock, no DER");
+            because.ItsTrue($"1,000 levels are refused for nesting ({outcome.Deep})", outcome.Deep == "Nesting, no DER");
+            because.ItsTrue($"shallow DER is read ({outcome.Shallow})", outcome.Shallow == "None, DER");
+            because.ItsTrue("the DER read is the DER written", outcome.ShallowDerMatches);
+            because.ItsTrue($"a real certificate is read ({outcome.Real})", outcome.Real == "None, DER");
+            because.ItsTrue("CertificateDer still returns a real certificate's DER", outcome.CertificateDerReadsReal);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static string Refusal(string? pem)
+    {
+        CertificatePemRefusal refusal = CertificateManager.ReadCertificateDer(pem, out byte[]? der);
+        return $"{refusal}, {(der is null ? "no DER" : "DER")}";
+    }
+
+    private sealed record RefusalOutcome(string Null, string Empty, string TooLong, string TooLongAndDeep, string WrongLabel, string WrongLabelAndDeep, string Prefixed, string Two, string BadBase64, string Deep, string Shallow, bool ShallowDerMatches, string Real, bool CertificateDerReadsReal);
+
     private static string LoadStored(string pem)
     {
         IProfileRepository repo = Substitute.For<IProfileRepository>();

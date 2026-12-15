@@ -197,34 +197,61 @@ public class CertificateManager : ICertificateManager
     /// <summary>
     /// The DER of <paramref name="pem"/> when it is exactly one <c>CERTIFICATE</c> block, at most
     /// <see cref="MaximumPemLength"/> characters, whose DER is one element nested within
-    /// <see cref="DerNesting.DefaultMaximumDepth"/>; otherwise null.
+    /// <see cref="DerNesting.DefaultMaximumDepth"/>; otherwise null. <see cref="ReadCertificateDer"/> says why.
     /// </summary>
     /// <param name="pem">The PEM text.</param>
     /// <returns>The certificate's DER, or null.</returns>
     public static byte[]? CertificateDer(string? pem)
     {
-        if (string.IsNullOrEmpty(pem) || pem.Length > MaximumPemLength)
+        return ReadCertificateDer(pem, out byte[]? der) == CertificatePemRefusal.None ? der : null;
+    }
+
+    /// <summary>
+    /// Reads the DER of <paramref name="pem"/> under the same rules as <see cref="CertificateDer"/>, and says which
+    /// rule refused it (bam.protocol#208). The rules are checked in order: length, then shape, then nesting, so a
+    /// block that is the wrong shape is reported as such whatever it nests.
+    /// </summary>
+    /// <param name="pem">The PEM text.</param>
+    /// <param name="der">The certificate's DER when the result is <see cref="CertificatePemRefusal.None"/>; otherwise
+    /// null.</param>
+    /// <returns><see cref="CertificatePemRefusal.None"/>, or the first rule <paramref name="pem"/> broke.</returns>
+    public static CertificatePemRefusal ReadCertificateDer(string? pem, out byte[]? der)
+    {
+        der = null;
+        if (string.IsNullOrEmpty(pem))
         {
-            return null;
+            return CertificatePemRefusal.NotOneCertificateBlock;
         }
 
+        if (pem.Length > MaximumPemLength)
+        {
+            return CertificatePemRefusal.TooLong;
+        }
+
+        // TryFind finds only RFC 7468 blocks, whose base64 is well formed; a block with bad base64 is not found.
         if (!PemEncoding.TryFind(pem, out PemFields fields))
         {
-            return null;
+            return CertificatePemRefusal.NotOneCertificateBlock;
         }
 
         ReadOnlySpan<char> text = pem.AsSpan();
         if (!text[fields.Label].SequenceEqual("CERTIFICATE") || !text[..fields.Location.Start].IsWhiteSpace() || !text[fields.Location.End..].IsWhiteSpace())
         {
-            return null;
+            return CertificatePemRefusal.NotOneCertificateBlock;
         }
 
-        byte[] der = new byte[fields.DecodedDataLength];
-        if (!Convert.TryFromBase64Chars(text[fields.Base64Data], der, out int written) || written != der.Length)
+        byte[] decoded = new byte[fields.DecodedDataLength];
+        if (!Convert.TryFromBase64Chars(text[fields.Base64Data], decoded, out int written) || written != decoded.Length)
         {
-            return null;
+            return CertificatePemRefusal.NotOneCertificateBlock;
         }
 
-        return DerNesting.IsWithin(der) ? der : null;
+        if (!DerNesting.IsWithin(decoded))
+        {
+            return CertificatePemRefusal.Nesting;
+        }
+
+        der = decoded;
+        return CertificatePemRefusal.None;
     }
 }
