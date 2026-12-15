@@ -338,6 +338,83 @@ public class CertificateManagerShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void SayWhichRuleRefusedCertificatePem()
+    {
+        // bam.protocol#208: ReadCertificateDer reports why it refused, checking length, then shape, then one complete DER
+        // element, then nesting.
+        When.A<CertificateManager>("reads null, empty, over-long, over-long and deep, wrong-label, wrong-label and deep, prefixed, doubled, bad-base64, a real certificate missing a line, an empty block, a non-DER block, a trailing byte, deep, shallow and real certificate PEM",
+            () => new CertificateManager(Substitute.For<IProfileRepository>(), null!),
+            _ =>
+            {
+                byte[] shallow = NestedSequences(3);
+                string real = SelfSignedPem("CN=read");
+                return new RefusalOutcome(
+                    Read(null),
+                    Read(string.Empty),
+                    Read(new string(' ', CertificateManager.MaximumPemLength) + Pem("CERTIFICATE", shallow)),
+                    Read(Pem("CERTIFICATE", NestedSequences(20_000))),
+                    Read(Pem("PRIVATE KEY", shallow)),
+                    Read(Pem("PRIVATE KEY", NestedSequences(1_000))),
+                    Read("junk\n" + Pem("CERTIFICATE", shallow)),
+                    Read(Pem("CERTIFICATE", shallow) + Pem("CERTIFICATE", shallow)),
+                    Read("-----BEGIN CERTIFICATE-----\nMA@=\n-----END CERTIFICATE-----\n"),
+                    Read(WithoutSecondBase64Line(real)),
+                    Read("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"),
+                    Read(Pem("CERTIFICATE", System.Text.Encoding.ASCII.GetBytes("hello"))),
+                    Read(Pem("CERTIFICATE", shallow.Append((byte)0x00).ToArray())),
+                    Read(Pem("CERTIFICATE", NestedSequences(1_000))),
+                    Read(Pem("CERTIFICATE", shallow)),
+                    CertificateManager.ReadCertificateDer(Pem("CERTIFICATE", shallow), out byte[]? shallowDer) == CertificatePemRefusal.None && shallowDer is not null && shallowDer.AsSpan().SequenceEqual(shallow),
+                    Read(real),
+                    CertificateManager.CertificateDer(real) is not null);
+            })
+        .TheTest
+        .ShouldPass<RefusalOutcome>((because, outcome) =>
+        {
+            PemRead notOneBlock = new PemRead(CertificatePemRefusal.NotOneCertificateBlock, false);
+            PemRead notDer = new PemRead(CertificatePemRefusal.NotDer, false);
+            because.ItsTrue($"null is not one certificate block ({outcome.Null})", outcome.Null == notOneBlock);
+            because.ItsTrue($"empty is not one certificate block ({outcome.Empty})", outcome.Empty == notOneBlock);
+            because.ItsTrue($"PEM over the size bound is too long ({outcome.TooLong})", outcome.TooLong == new PemRead(CertificatePemRefusal.TooLong, false));
+            because.ItsTrue($"deep PEM over the size bound is too long, not nesting ({outcome.TooLongAndDeep})", outcome.TooLongAndDeep == new PemRead(CertificatePemRefusal.TooLong, false));
+            because.ItsTrue($"another label is not one certificate block ({outcome.WrongLabel})", outcome.WrongLabel == notOneBlock);
+            because.ItsTrue($"another label holding deep nesting is a shape refusal, not nesting ({outcome.WrongLabelAndDeep})", outcome.WrongLabelAndDeep == notOneBlock);
+            because.ItsTrue($"text before the block is not one certificate block ({outcome.Prefixed})", outcome.Prefixed == notOneBlock);
+            because.ItsTrue($"two blocks are not one certificate block ({outcome.Two})", outcome.Two == notOneBlock);
+            because.ItsTrue($"bad base64 is not one certificate block ({outcome.BadBase64})", outcome.BadBase64 == notOneBlock);
+            because.ItsTrue($"a real certificate missing a base64 line is not DER, not nesting ({outcome.MissingLine})", outcome.MissingLine == notDer);
+            because.ItsTrue($"an empty block is not DER ({outcome.EmptyBlock})", outcome.EmptyBlock == notDer);
+            because.ItsTrue($"a block of non-DER bytes is not DER ({outcome.NotDerBytes})", outcome.NotDerBytes == notDer);
+            because.ItsTrue($"a trailing byte after the element is not DER ({outcome.TrailingByte})", outcome.TrailingByte == notDer);
+            because.ItsTrue($"1,000 levels are refused for nesting ({outcome.Deep})", outcome.Deep == new PemRead(CertificatePemRefusal.Nesting, false));
+            because.ItsTrue($"shallow DER is read ({outcome.Shallow})", outcome.Shallow == new PemRead(CertificatePemRefusal.None, true));
+            because.ItsTrue("the DER read is the DER written", outcome.ShallowDerMatches);
+            because.ItsTrue($"a real certificate is read ({outcome.Real})", outcome.Real == new PemRead(CertificatePemRefusal.None, true));
+            because.ItsTrue("CertificateDer still returns a real certificate's DER", outcome.CertificateDerReadsReal);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static PemRead Read(string? pem)
+    {
+        CertificatePemRefusal refusal = CertificateManager.ReadCertificateDer(pem, out byte[]? der);
+        return new PemRead(refusal, der is not null);
+    }
+
+    /// <summary>The PEM with its second base64 line removed: 64 characters, so the base64 stays well formed.</summary>
+    private static string WithoutSecondBase64Line(string pem)
+    {
+        List<string> lines = pem.Split('\n').ToList();
+        lines.RemoveAt(2);
+        return string.Join('\n', lines);
+    }
+
+    private sealed record PemRead(CertificatePemRefusal Refusal, bool HasDer);
+
+    private sealed record RefusalOutcome(PemRead Null, PemRead Empty, PemRead TooLong, PemRead TooLongAndDeep, PemRead WrongLabel, PemRead WrongLabelAndDeep, PemRead Prefixed, PemRead Two, PemRead BadBase64, PemRead MissingLine, PemRead EmptyBlock, PemRead NotDerBytes, PemRead TrailingByte, PemRead Deep, PemRead Shallow, bool ShallowDerMatches, PemRead Real, bool CertificateDerReadsReal);
+
     private static string LoadStored(string pem)
     {
         IProfileRepository repo = Substitute.For<IProfileRepository>();
