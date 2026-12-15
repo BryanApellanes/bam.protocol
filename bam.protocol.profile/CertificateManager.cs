@@ -2,6 +2,7 @@ using Bam.Encryption;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
+using System.Formats.Asn1;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using Org.BouncyCastle.X509;
@@ -208,8 +209,9 @@ public class CertificateManager : ICertificateManager
 
     /// <summary>
     /// Reads the DER of <paramref name="pem"/> under the same rules as <see cref="CertificateDer"/>, and says which
-    /// rule refused it (bam.protocol#208). The rules are checked in order: length, then shape, then nesting, so a
-    /// block that is the wrong shape is reported as such whatever it nests.
+    /// rule refused it (bam.protocol#208). The rules are checked in order: length, then shape, then whether the block
+    /// holds exactly one complete DER element, then nesting, so each input is reported under the first rule it breaks
+    /// whatever it nests.
     /// </summary>
     /// <param name="pem">The PEM text.</param>
     /// <param name="der">The certificate's DER when the result is <see cref="CertificatePemRefusal.None"/>; otherwise
@@ -244,6 +246,13 @@ public class CertificateManager : ICertificateManager
         if (!Convert.TryFromBase64Chars(text[fields.Base64Data], decoded, out int written) || written != decoded.Length)
         {
             return CertificatePemRefusal.NotOneCertificateBlock;
+        }
+
+        // One complete element and nothing after it; a truncated, empty or non-DER payload stops here rather than
+        // reading as nesting.
+        if (!AsnDecoder.TryReadEncodedValue(decoded, AsnEncodingRules.DER, out Asn1Tag _, out int _, out int _, out int consumed) || consumed != decoded.Length)
+        {
+            return CertificatePemRefusal.NotDer;
         }
 
         if (!DerNesting.IsWithin(decoded))

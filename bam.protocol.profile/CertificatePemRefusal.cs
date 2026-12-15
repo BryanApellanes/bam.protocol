@@ -17,6 +17,16 @@ public enum CertificatePemRefusal
     /// </summary>
     NotOneCertificateBlock,
 
-    /// <summary>The block's DER is not one element nested within <see cref="DerNesting.DefaultMaximumDepth"/>.</summary>
+    /// <summary>
+    /// The block's bytes are not exactly one complete DER element: empty, truncated (a length running past the data),
+    /// not DER, or followed by more bytes. Only the outer element's header and length are checked here.
+    /// </summary>
+    NotDer,
+
+    /// <summary>
+    /// The block is one DER element, but <see cref="DerNesting.IsWithin(System.ReadOnlyMemory{byte}, int)"/> refused what
+    /// is inside it: nesting deeper than <see cref="DerNesting.DefaultMaximumDepth"/>, or a malformation below the outer
+    /// element, which that check doesn't tell apart from depth.
+    /// </summary>
     Nesting,
 }
