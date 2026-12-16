@@ -30,14 +30,11 @@ public class DefaultBamResponseProvider : BamResponseProvider
         set;
     }
 
-    private BamServerInitializationContext _currentInitialization = null!;
-
     protected override IBamResponse CreateFailureResponse(BamServerInitializationContext initialization)
     {
         if (initialization.Status == InitializationStatus.Success)
         {
-            _currentInitialization = initialization;
-            return CreateResponse(initialization.ServerContext);
+            return CreateAccessResponse(initialization);
         }
 
         if (this.FailureResponseProviders.ContainsKey(initialization.ServerContext.RequestType))
@@ -54,46 +51,46 @@ public class DefaultBamResponseProvider : BamResponseProvider
     /// <summary>
     /// Creates a response for a write access request by processing the request context.
     /// </summary>
-    /// <param name="serverContext">The server context for the write request.</param>
+    /// <param name="initialization">The initialization context of the write request.</param>
     /// <returns>The write response.</returns>
-    public override IBamResponse CreateWriteResponse(IBamServerContext serverContext)
+    public override IBamResponse CreateWriteResponse(BamServerInitializationContext initialization)
     {
-        object result = RequestProcessor.ProcessRequestContext(serverContext);
-        return new BamResponse<object>(_currentInitialization, 200) { Content = result };
+        object result = RequestProcessor.ProcessRequestContext(initialization.ServerContext);
+        return new BamResponse<object>(initialization, 200) { Content = result };
     }
 
     /// <summary>
     /// Creates a response for an execute access request by processing the request context.
     /// </summary>
-    /// <param name="serverContext">The server context for the execute request.</param>
+    /// <param name="initialization">The initialization context of the execute request.</param>
     /// <returns>The execute response.</returns>
-    public override IBamResponse CreateExecuteResponse(IBamServerContext serverContext)
+    public override IBamResponse CreateExecuteResponse(BamServerInitializationContext initialization)
     {
-        object result = RequestProcessor.ProcessRequestContext(serverContext);
-        return new BamResponse<object>(_currentInitialization, 200) { Content = result };
+        object result = RequestProcessor.ProcessRequestContext(initialization.ServerContext);
+        return new BamResponse<object>(initialization, 200) { Content = result };
     }
 
     /// <summary>
     /// Creates a response for a read access request by processing the request context.
     /// </summary>
-    /// <param name="serverContext">The server context for the read request.</param>
+    /// <param name="initialization">The initialization context of the read request.</param>
     /// <returns>The read response.</returns>
-    public override IBamResponse CreateReadResponse(IBamServerContext serverContext)
+    public override IBamResponse CreateReadResponse(BamServerInitializationContext initialization)
     {
-        object result = RequestProcessor.ProcessRequestContext(serverContext);
-        return new BamResponse<object>(_currentInitialization, 200) { Content = result };
+        object result = RequestProcessor.ProcessRequestContext(initialization.ServerContext);
+        return new BamResponse<object>(initialization, 200) { Content = result };
     }
 
     /// <summary>
     /// Creates a 403 response for a denied access request.
     /// </summary>
-    /// <param name="serverContext">The server context for the denied request.</param>
+    /// <param name="initialization">The initialization context of the denied request.</param>
     /// <returns>The denied response.</returns>
-    public override IBamResponse CreateDeniedResponse(IBamServerContext serverContext)
+    public override IBamResponse CreateDeniedResponse(BamServerInitializationContext initialization)
     {
-        return new BamResponse<object>(_currentInitialization, 403)
+        return new BamResponse<object>(initialization, 403)
         {
-            Content = new { Message = "Access Denied" }
+            Content = new AccessDeniedContent("Access Denied")
         };
     }
 
