@@ -40,8 +40,12 @@ public class BamServerHttpErrorShould : UnitTestMenuContainer
                     using HttpClient client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                     HttpResponseMessage response = client.GetAsync(Prefix(options)).GetAwaiter().GetResult();
                     string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    string correlationId = CorrelationIdIn(body);
                     bool logged = logger.ReceivedCalls().Any(call => call.GetArguments().Any(argument => ReferenceEquals(argument, thrown)));
-                    return new HttpErrorOutcome((int)response.StatusCode, body, ReferenceEquals(raised, thrown), logged, server.LastExceptionMessage);
+                    bool loggedWithId = correlationId.Length > 0 && logger.ReceivedCalls().Any(call =>
+                        call.GetArguments().Any(argument => ReferenceEquals(argument, thrown))
+                        && call.GetArguments().Any(argument => Mentions(argument, correlationId)));
+                    return new HttpErrorOutcome((int)response.StatusCode, body, correlationId, ReferenceEquals(raised, thrown), logged, loggedWithId, server.LastExceptionMessage);
                 }
                 finally
                 {
@@ -53,15 +57,51 @@ public class BamServerHttpErrorShould : UnitTestMenuContainer
         {
             because.ItsTrue($"the response is a 500 ({outcome.StatusCode})", outcome.StatusCode == 500);
             because.ItsTrue($"the body doesn't carry the exception's message ({outcome.Body})", !outcome.Body.Contains("secret", StringComparison.OrdinalIgnoreCase) && !outcome.Body.Contains(Secret, StringComparison.Ordinal));
-            because.ItsTrue($"the body is the fixed text with a correlation id ({outcome.Body})",
-                outcome.Body.StartsWith("Internal server error (CorrelationId=", StringComparison.Ordinal) && outcome.Body.EndsWith(")", StringComparison.Ordinal)
-                && outcome.Body.Length > "Internal server error (CorrelationId=)".Length);
+            because.ItsTrue($"the body is the fixed text with its correlation id ({outcome.Body})", outcome.Body == BamServer.InternalErrorBody(outcome.CorrelationId));
+            because.ItsTrue($"the correlation id is 32 hex characters of randomness, not a Cuid ({outcome.CorrelationId})",
+                outcome.CorrelationId.Length == 32 && outcome.CorrelationId.All(Uri.IsHexDigit));
             because.ItsTrue("the exception is raised through RequestExceptionThrown", outcome.Raised);
-            because.ItsTrue("and logged with it", outcome.Logged);
+            because.ItsTrue("and logged", outcome.Logged);
+            because.ItsTrue("in an entry that carries the same correlation id, so a client's report finds it", outcome.LoggedWithId);
             because.ItsTrue($"LastExceptionMessage keeps the real message server-side ({outcome.LastExceptionMessage})", outcome.LastExceptionMessage == Secret);
         })
         .SoBeHappy()
         .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void MakeEachCorrelationIdFreshAndOpaque()
+    {
+        When.A<BamServer>("makes 1,000 correlation ids",
+            () => new BamServer(new BamServerOptions().UseFreePorts()),
+            (_) => Enumerable.Range(0, 1000).Select(index => BamServer.NewCorrelationId()).ToList())
+        .TheTest
+        .ShouldPass<List<string>>((because, ids) =>
+        {
+            because.ItsTrue("each is 32 lowercase hex characters", ids.All(id => id.Length == 32 && id.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))));
+            because.ItsTrue("no two are the same", ids.Distinct(StringComparer.Ordinal).Count() == ids.Count);
+            because.ItsTrue("no two share a prefix the way a clock or counter would", ids.Select(id => id.Substring(0, 8)).Distinct(StringComparer.Ordinal).Count() > 990);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static string CorrelationIdIn(string body)
+    {
+        const string start = "(CorrelationId=";
+        int at = body.IndexOf(start, StringComparison.Ordinal);
+        int end = body.LastIndexOf(')');
+        return at < 0 || end <= at ? string.Empty : body.Substring(at + start.Length, end - at - start.Length);
+    }
+
+    private static bool Mentions(object? argument, string value)
+    {
+        return argument switch
+        {
+            string text => text == value,
+            IEnumerable<object?> items => items.Any(item => item is string text && text == value),
+            _ => false,
+        };
     }
 
     private static string Prefix(BamServerOptions options)
@@ -70,5 +110,5 @@ public class BamServerHttpErrorShould : UnitTestMenuContainer
         return prefix.EndsWith("/", StringComparison.Ordinal) ? prefix : prefix + "/";
     }
 
-    private sealed record HttpErrorOutcome(int StatusCode, string Body, bool Raised, bool Logged, string? LastExceptionMessage);
+    private sealed record HttpErrorOutcome(int StatusCode, string Body, string CorrelationId, bool Raised, bool Logged, bool LoggedWithId, string? LastExceptionMessage);
 }
