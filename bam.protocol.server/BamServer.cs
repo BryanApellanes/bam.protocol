@@ -389,11 +389,23 @@ namespace Bam.Protocol.Server
         protected UdpClient UdpClient { get; set; } = null!;
         protected ILogger Logger { get; set; } = null!;
 
+        /// <summary>
+        /// The body of the 500 response an HTTP request that threw gets: fixed text and the request's correlation id,
+        /// never the exception's message, which can carry paths, connection details or internal state (bam.protocol#213).
+        /// The exception itself is logged and raised through <see cref="RequestExceptionThrown"/>.
+        /// </summary>
+        /// <param name="requestId">The request's correlation id.</param>
+        /// <returns>The response body.</returns>
+        public static string InternalErrorBody(string requestId)
+        {
+            return $"Internal server error (CorrelationId={requestId})";
+        }
+
         protected void HandleHttpRequests(HttpListenerContext listenerContext)
         {
+            string requestId = Cuid.Generate();
             try
             {
-                string requestId = Cuid.Generate();
 
                 FireEvent(HttpRequestReceived, new BamServerEventArgs() { Server = this });
                 
@@ -417,10 +429,11 @@ namespace Bam.Protocol.Server
             {
                 LastExceptionMessage = ex.Message;
                 FireEvent(RequestExceptionThrown, new ErrorEventArgs(ex));
+                Logger?.AddEntry("Error processing http request (CorrelationId={0}): {1}", ex, requestId, ex.Message);
                 try
                 {
                     listenerContext.Response.StatusCode = 500;
-                    listenerContext.Response.OutputStream.Write(Encoding.UTF8.GetBytes(ex.Message));
+                    listenerContext.Response.OutputStream.Write(Encoding.UTF8.GetBytes(InternalErrorBody(requestId)));
                     listenerContext.Response.Close();
                 }
                 catch (Exception innerEx)
