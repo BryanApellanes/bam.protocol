@@ -7,7 +7,7 @@ using Bam.Test;
 namespace Bam.Protocol.Tests;
 
 /// <summary>
-/// Pins bam.protocol#205: <see cref="BamServer.StartAsync"/> faults when a listener can't bind, closes any listener that
+/// Pins bam.protocol#205 and #212: <see cref="BamServer.StartAsync"/> faults when a listener can't bind, closes any listener that
 /// did bind, and fires <see cref="BamServer.Started"/> only when every listener bound.
 /// </summary>
 [UnitTestMenu("BamServer start should")]
@@ -197,6 +197,95 @@ public class BamServerStartShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void ServeTcpAndUdpAfterAStopAndAStart()
+    {
+        // bam.protocol#212: Stop set _stopRequested and nothing reset it, so a restarted server bound its listeners, fired
+        // Started and served nothing over TCP or UDP.
+        BamServerOptions options = new BamServerOptions().UseFreePorts();
+        When.A<BamServer>("is started, stopped and started again",
+            () => new BamServer(options),
+            (server) =>
+            {
+                ManualResetEventSlim udpReceived = new ManualResetEventSlim(false);
+                server.UdpDataReceived += (sender, args) => udpReceived.Set();
+                server.StartAsync().GetAwaiter().GetResult();
+                string first = TcpResponse(options.TcpPort);
+                server.Stop();
+                bool startedAgain = false;
+                server.Started += (sender, args) => startedAgain = true;
+                server.StartAsync().GetAwaiter().GetResult();
+                try
+                {
+                    string second = TcpResponse(options.TcpPort);
+                    udpReceived.Reset();
+                    bool udp = UdpReaches(options.UdpPort, udpReceived);
+                    return new RestartServesOutcome(first, startedAgain, second, udp);
+                }
+                finally
+                {
+                    server.Stop();
+                }
+            })
+        .TheTest
+        .ShouldPass<RestartServesOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the first start answers TCP ({Head(outcome.FirstResponse)})", outcome.FirstResponse.StartsWith("BAM/2.0", StringComparison.Ordinal));
+            because.ItsTrue("the second start fires Started", outcome.StartedAgain);
+            because.ItsTrue($"and answers TCP ({Head(outcome.SecondResponse)})", outcome.SecondResponse.StartsWith("BAM/2.0", StringComparison.Ordinal));
+            because.ItsTrue("and receives UDP", outcome.UdpReceived);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    /// <summary>Sends one BAM request over TCP and reads the response to the end, or returns what failed.</summary>
+    private static string TcpResponse(int port)
+    {
+        try
+        {
+            using TcpClient client = new TcpClient();
+            client.ReceiveTimeout = 10_000;
+            client.Connect(IPAddress.Loopback, port);
+            NetworkStream stream = client.GetStream();
+            byte[] request = System.Text.Encoding.UTF8.GetBytes("GET bam://test.com/path BAM/2.0\nContent-Type: application/json\n\ntest body\n");
+            stream.Write(request, 0, request.Length);
+            client.Client.Shutdown(SocketShutdown.Send);
+            using MemoryStream response = new MemoryStream();
+            stream.CopyTo(response);
+            return System.Text.Encoding.UTF8.GetString(response.ToArray());
+        }
+        catch (Exception ex)
+        {
+            return $"{ex.GetType().Name}: {ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// Sends a datagram until <paramref name="received"/> is set, up to five times: loopback UDP on a loaded machine can
+    /// drop one (bam.protocol#221).
+    /// </summary>
+    private static bool UdpReaches(int port, ManualResetEventSlim received)
+    {
+        byte[] datagram = System.Text.Encoding.UTF8.GetBytes("PUT bam://test.com/udp/path BAM/2.0\nContent-Type: application/json\n\nudp body\n");
+        using UdpClient sender = new UdpClient();
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            sender.Send(datagram, datagram.Length, new IPEndPoint(IPAddress.Loopback, port));
+            if (received.Wait(TimeSpan.FromSeconds(2)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string Head(string text)
+    {
+        return text.Length <= 60 ? text : text.Substring(0, 60);
+    }
+
     private static StartOutcome StartAndObserve(BamServer server, BamServerOptions options)
     {
         bool started = false;
@@ -286,6 +375,8 @@ public class BamServerStartShould : UnitTestMenuContainer
     private sealed record SharedBindingOutcome(StartOutcome Second, bool FirstStillHoldsHttp, bool FirstStillHoldsTcp);
 
     private sealed record RestartOutcome(string? Thrown, bool ListenersStillHeld);
+
+    private sealed record RestartServesOutcome(string FirstResponse, bool StartedAgain, string SecondResponse, bool UdpReceived);
 
     private sealed record RunOutcome(bool StartedFired, string? LastExceptionMessage, bool ListenersHeld, bool PortsReleased);
 }

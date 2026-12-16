@@ -16,7 +16,7 @@ namespace Bam.Protocol.Server
     /// </summary>
     public class BamServer: Loggable, IAsyncManagedServer, IConfigurable, IDisposable
     {
-        private bool _stopRequested;
+        private volatile bool _stopRequested;
         
         /// <summary>
         /// The default HTTP port.
@@ -342,8 +342,11 @@ namespace Bam.Protocol.Server
             HttpServer = httpServer!;
             TcpListener = tcpListener;
             UdpClient = udpClient;
-            Task.Run(HandleTcpRequests);
-            Task.Run(HandleUdpRequests);
+            // A server stopped and started again serves again (bam.protocol#212). Each loop is handed the listener this
+            // call bound, so a loop left over from before the stop can't pick up the new one.
+            _stopRequested = false;
+            Task.Run(() => HandleTcpRequests(tcpListener));
+            Task.Run(() => HandleUdpRequests(udpClient));
             FireEvent(Started);
         }
 
@@ -427,13 +430,27 @@ namespace Bam.Protocol.Server
             }
         }
 
-        protected void HandleUdpRequests()
+        /// <summary>
+        /// Receives datagrams on <paramref name="udpClient"/> until <see cref="Stop"/> is called or the client is closed.
+        /// </summary>
+        /// <param name="udpClient">The client one call to <see cref="Start"/> bound.</param>
+        protected void HandleUdpRequests(UdpClient udpClient)
         {
             // Start binds the client, at UdpIPAddress, before Started fires (bam.protocol#205).
             IPEndPoint groupEndpoint = new IPEndPoint(UdpIPAddress, UdpPort);
-            while (UdpClient != null && !_stopRequested)
+            while (!_stopRequested)
             {
-                byte[] data = UdpClient.Receive(ref groupEndpoint);
+                byte[] data;
+                try
+                {
+                    data = udpClient.Receive(ref groupEndpoint);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException || (ex is SocketException && (_stopRequested || !ReferenceEquals(udpClient, UdpClient))))
+                {
+                    // Stop closed the client, maybe before a later Start bound another.
+                    return;
+                }
+
                 Task.Run(() =>
                 {
                     string requestId = Cuid.Generate();
@@ -452,11 +469,26 @@ namespace Bam.Protocol.Server
             }
         }
         
-        protected virtual void HandleTcpRequests()
+        /// <summary>
+        /// Accepts connections on <paramref name="tcpListener"/> until <see cref="Stop"/> is called or the listener is
+        /// stopped.
+        /// </summary>
+        /// <param name="tcpListener">The listener one call to <see cref="Start"/> bound.</param>
+        protected virtual void HandleTcpRequests(TcpListener tcpListener)
         {
-            while (TcpListener != null && !_stopRequested)
+            while (!_stopRequested)
             {
-                TcpClient client = TcpListener.AcceptTcpClient();
+                TcpClient client;
+                try
+                {
+                    client = tcpListener.AcceptTcpClient();
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException || ex is InvalidOperationException || (ex is SocketException && (_stopRequested || !ReferenceEquals(tcpListener, TcpListener))))
+                {
+                    // Stop stopped the listener, maybe before a later Start bound another.
+                    return;
+                }
+
                 Task.Run(() =>
                 {
                     string requestId = Cuid.Generate();
