@@ -17,6 +17,9 @@ namespace Bam.Protocol.Tests;
 [UnitTestMenu("TCP/UDP transport should", "tcpudp")]
 public class TcpUdpTransportShould : UnitTestMenuContainer
 {
+    /// <summary>How long a UDP test waits for its datagram before failing with a clear message (bam.protocol#221).</summary>
+    private static readonly TimeSpan DatagramWait = TimeSpan.FromSeconds(10);
+
     public TcpUdpTransportShould(ServiceRegistry serviceRegistry) : base(serviceRegistry)
     {
     }
@@ -233,14 +236,13 @@ test body
         // The event is raised on a pool thread after the receive, so the test waits on it rather than sleeping
         // (bam.protocol#221, bam.protocol#48).
         TaskCompletionSource<byte[]> received = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        int udpPort = GetAvailableUdpPort();
 
         After.Setup(reg =>
         {
             reg.For<BamServer>()
                 .Use(() => new BamServerBuilder()
+                    // UseFreePorts probes the UDP port with a UDP bind; the old override with a TCP-probed port is gone.
                     .UseFreePorts()
-                    .UdpPort(udpPort)
                     .OnUdpDataReceived((sender, args) => received.TrySetResult(args.UdpData ?? Array.Empty<byte>()))
                     .Build());
         })
@@ -498,9 +500,9 @@ test body
             {
                 Task<byte[]?> receive = ReceiveOne(listener);
                 IBamClientRequest request = client.CreateUdpRequest("/secure/udp", "secure udp payload");
-                client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
+                IBamClientResponse response = client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
                 byte[]? data = receive.GetAwaiter().GetResult();
-                return new UdpSendOutcome("UDP_SENT", data is not null, data is null ? string.Empty : Encoding.UTF8.GetString(data));
+                return new UdpSendOutcome(response.Content, data is not null, data is null ? string.Empty : Encoding.UTF8.GetString(data));
             }
             finally
             {
@@ -510,6 +512,7 @@ test body
         .TheTest
         .ShouldPass<UdpSendOutcome>((because, outcome) =>
         {
+            because.ItsTrue($"response indicates UDP_SENT ({outcome.ResponseContent})", outcome.ResponseContent == "UDP_SENT");
             because.ItsTrue($"a datagram arrived within {DatagramWait.TotalSeconds} s", outcome.Received);
             because.ItsTrue("has session ID header", outcome.Raw.Contains($"{Headers.SessionId}:", StringComparison.Ordinal));
             because.ItsTrue("has body signature header", outcome.Raw.Contains($"{Headers.BodySignature}:", StringComparison.Ordinal));
@@ -521,9 +524,6 @@ test body
         .SoBeHappy()
         .UnlessItFailed();
     }
-
-    /// <summary>How long a UDP test waits for its datagram before failing with a clear message.</summary>
-    private static readonly TimeSpan DatagramWait = TimeSpan.FromSeconds(10);
 
     /// <summary>A listener bound on loopback to a port the OS chose, so no other process can already hold it.</summary>
     private static UdpClient LoopbackListener()
@@ -561,16 +561,6 @@ test body
         {
             return null;
         }
-    }
-
-    /// <summary>
-    /// A UDP port that was free when probed with a UDP bind. <see cref="GetAvailablePort"/> probes TCP, which says nothing
-    /// about the same number for UDP.
-    /// </summary>
-    private static int GetAvailableUdpPort()
-    {
-        using UdpClient probe = LoopbackListener();
-        return PortOf(probe);
     }
 
     private static int GetAvailablePort()
