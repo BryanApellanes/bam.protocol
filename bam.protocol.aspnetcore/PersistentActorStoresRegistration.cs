@@ -146,9 +146,11 @@ public static class PersistentActorStoresRegistration
     /// check and the nonce store all come from it, so the ASP.NET endpoints and the middleware share one set of stores.
     /// </summary>
     /// <param name="services">The host's service collection.</param>
-    /// <param name="actorStores">The composed registry.</param>
+    /// <param name="actorStores">The composed registry, dedicated to actor authentication: it is claimed for it, and a
+    /// registry already claimed for passkey accounts is refused.</param>
     /// <returns><paramref name="services"/>.</returns>
-    /// <exception cref="InvalidOperationException"><paramref name="actorStores"/> wasn't composed by <see cref="AddPersistentActorStores"/>.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="actorStores"/> wasn't composed by <see cref="AddPersistentActorStores"/>,
+    /// or it is already used for passkey accounts (<see cref="ActorStoresClaim"/>).</exception>
     public static IServiceCollection AddActorAuthentication(this IServiceCollection services, ServiceRegistry actorStores)
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -157,6 +159,11 @@ public static class PersistentActorStoresRegistration
         {
             throw new InvalidOperationException("The registry must be composed by AddPersistentActorStores before it is bridged into the service collection.");
         }
+
+        // Claimed before anything is copied: a registry already turned into passkey accounts is refused here, and
+        // PasskeyAccountStore.Create refuses this one from now on, whichever order a host calls them in
+        // (bam.useraccounts#46).
+        ActorStoresClaim.Claim(actorStores, ActorStoresUse.ActorAuthentication);
 
         ActorAuthenticationOptions options = actorStores.Get<ActorAuthenticationOptions>();
         services.AddSingleton(actorStores.Get<IPublicKeySetResolver>());

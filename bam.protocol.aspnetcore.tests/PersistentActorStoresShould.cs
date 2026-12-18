@@ -395,6 +395,63 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void ClaimTheRegistryItBridgesAndRefuseOneUsedForAccounts()
+    {
+        When.A<StoresScenario>("bridges a registry twice, then a registry already claimed for passkey accounts",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    ServiceRegistry bridged = Compose(Path.Combine(dataRoot, "bridged"));
+                    ActorStoresUse? beforeBridge = ActorStoresClaim.ClaimedUse(bridged);
+                    new ServiceCollection().AddActorAuthentication(bridged);
+                    ActorStoresUse? afterBridge = ActorStoresClaim.ClaimedUse(bridged);
+                    bool secondBridgeAllowed;
+                    try
+                    {
+                        new ServiceCollection().AddActorAuthentication(bridged);
+                        secondBridgeAllowed = true;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        secondBridgeAllowed = false;
+                    }
+
+                    ServiceRegistry accounts = Compose(Path.Combine(dataRoot, "accounts"));
+                    ActorStoresClaim.Claim(accounts, ActorStoresUse.PasskeyAccounts);
+                    ServiceCollection services = new ServiceCollection();
+                    string refusal = string.Empty;
+                    try
+                    {
+                        services.AddActorAuthentication(accounts);
+                    }
+                    catch (InvalidOperationException refused)
+                    {
+                        refusal = refused.Message;
+                    }
+                    return new ClaimOutcome(beforeBridge, afterBridge, secondBridgeAllowed, refusal, services.Count, ActorStoresClaim.ClaimedUse(accounts));
+                }
+                finally
+                {
+                    Remove(dataRoot);
+                }
+            })
+            .TheTest
+            .ShouldPass<ClaimOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a composed registry starts unclaimed ({outcome.BeforeBridge})", outcome.BeforeBridge is null);
+                because.ItsTrue($"bridging claims it for actor authentication ({outcome.AfterBridge})", outcome.AfterBridge == ActorStoresUse.ActorAuthentication);
+                because.ItsTrue("bridging it again is allowed", outcome.SecondBridgeAllowed);
+                because.ItsTrue($"a registry used for passkey accounts is refused ({outcome.Refusal})", outcome.Refusal.Contains("passkey accounts", StringComparison.Ordinal));
+                because.ItsTrue($"before anything is copied into the service collection ({outcome.ServicesAfterRefusal})", outcome.ServicesAfterRefusal == 0);
+                because.ItsTrue("and it stays claimed for passkey accounts", outcome.AccountsUse == ActorStoresUse.PasskeyAccounts);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static string ServerNameRefusal(string dataRoot, string serverName)
     {
         try
@@ -629,6 +686,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     private sealed record AllowlistOutcome(bool Refused, string Message);
 
     private sealed record ServerNameOutcome(string Colon, string Lookalike, bool DataRootUntouched, string Valid);
+
+    private sealed record ClaimOutcome(ActorStoresUse? BeforeBridge, ActorStoresUse? AfterBridge, bool SecondBridgeAllowed, string Refusal, int ServicesAfterRefusal, ActorStoresUse? AccountsUse);
 
     private sealed record HostChoiceOutcome(bool HostAdmissionKept, bool HalfKeyRefused, bool NonceStoreKept, bool AdmissionBridged);
 }
