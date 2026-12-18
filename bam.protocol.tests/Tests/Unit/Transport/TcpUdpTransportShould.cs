@@ -17,6 +17,9 @@ namespace Bam.Protocol.Tests;
 [UnitTestMenu("TCP/UDP transport should", "tcpudp")]
 public class TcpUdpTransportShould : UnitTestMenuContainer
 {
+    /// <summary>How long a UDP test waits for its datagram before failing with a clear message (bam.protocol#221).</summary>
+    private static readonly TimeSpan DatagramWait = TimeSpan.FromSeconds(10);
+
     public TcpUdpTransportShould(ServiceRegistry serviceRegistry) : base(serviceRegistry)
     {
     }
@@ -230,21 +233,17 @@ test body
     [UnitTest]
     public async Task ReceiveUdpDataOnServer()
     {
-        bool udpDataReceived = false;
-        byte[]? receivedData = null;
-        int udpPort = GetAvailablePort();
+        // The event is raised on a pool thread after the receive, so the test waits on it rather than sleeping
+        // (bam.protocol#221, bam.protocol#48).
+        TaskCompletionSource<byte[]> received = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         After.Setup(reg =>
         {
             reg.For<BamServer>()
                 .Use(() => new BamServerBuilder()
+                    // UseFreePorts probes the UDP port with a UDP bind; the old override with a TCP-probed port is gone.
                     .UseFreePorts()
-                    .UdpPort(udpPort)
-                    .OnUdpDataReceived((sender, args) =>
-                    {
-                        udpDataReceived = true;
-                        receivedData = args.UdpData;
-                    })
+                    .OnUdpDataReceived((sender, args) => received.TrySetResult(args.UdpData ?? Array.Empty<byte>()))
                     .Build());
         })
         .When<BamServer>("receives UDP data and fires UdpDataReceived event", async (server) =>
@@ -252,33 +251,27 @@ test body
             BamServerInfo info = server.GetInfo();
             Message.PrintLine($"UDP test server: UdpPort={info.UdpPort}", ConsoleColor.Cyan);
 
+            // Start binds the UDP client before it returns (bam.protocol#205), so a datagram sent now is queued.
             await server.StartAsync();
-            await Task.Delay(1000);
-
             try
             {
-                UdpClient udpClient = new UdpClient();
+                using UdpClient udpClient = new UdpClient();
                 string request = "PUT bam://test.com/udp/path BAM/2.0\nContent-Type: application/json\n\nudp test body\n";
                 byte[] data = Encoding.UTF8.GetBytes(request);
                 udpClient.Send(data, data.Length, "127.0.0.1", info.UdpPort);
-                udpClient.Close();
-
-                await Task.Delay(1000);
+                byte[]? payload = await WithinDatagramWait(received.Task);
+                return new ServerReceiveOutcome(payload is not null, payload?.Length ?? 0);
             }
             finally
             {
                 server.Stop();
             }
-
-            return (object)new object?[] { udpDataReceived, receivedData != null, receivedData?.Length > 0 };
         })
         .TheTest
-        .ShouldPass(because =>
+        .ShouldPass<ServerReceiveOutcome>((because, outcome) =>
         {
-            because.TheResult
-                .As<object?[]>("UdpDataReceived event was fired", r => (bool)r[0]!)
-                .As<object?[]>("Received data is not null", r => (bool)r[1]!)
-                .As<object?[]>("Received data has content", r => (bool)r[2]!);
+            because.ItsTrue($"UdpDataReceived fired within {DatagramWait.TotalSeconds} s", outcome.Fired);
+            because.ItsTrue($"and carried the datagram ({outcome.Length} bytes)", outcome.Length > 0);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -287,9 +280,9 @@ test body
     [UnitTest]
     public void UdpRequestSendsViaHandler()
     {
-        int udpPort = GetAvailablePort();
-        byte[]? receivedData = null;
-        ManualResetEventSlim received = new ManualResetEventSlim(false);
+        // Bound before the client is made, on a port the OS chose, so nothing else can hold it (bam.protocol#48).
+        UdpClient listener = LoopbackListener();
+        int udpPort = PortOf(listener);
 
         After.Setup(reg =>
         {
@@ -302,30 +295,25 @@ test body
         })
         .When<BamClient>("sends UDP request through ReceiveResponseAsync", (client) =>
         {
-            UdpClient listener = new UdpClient(udpPort);
-            Task receiveTask = Task.Run(() =>
+            try
             {
-                IPEndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
-                receivedData = listener.Receive(ref remoteEp);
-                received.Set();
-            });
-
-            IBamClientRequest request = client.CreateUdpRequest("/udp/path", "test content");
-            IBamClientResponse response = client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
-
-            received.Wait(TimeSpan.FromSeconds(5));
-            listener.Close();
-
-            string receivedString = receivedData != null ? Encoding.UTF8.GetString(receivedData) : "";
-            return new object[] { response.Content, receivedString };
+                Task<byte[]?> receive = ReceiveOne(listener);
+                IBamClientRequest request = client.CreateUdpRequest("/udp/path", "test content");
+                IBamClientResponse response = client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
+                byte[]? data = receive.GetAwaiter().GetResult();
+                return new UdpSendOutcome(response.Content, data is not null, data is null ? string.Empty : Encoding.UTF8.GetString(data));
+            }
+            finally
+            {
+                listener.Close();
+            }
         })
         .TheTest
-        .ShouldPass(because =>
+        .ShouldPass<UdpSendOutcome>((because, outcome) =>
         {
-            because.TheResult
-                .As<object[]>("response indicates UDP_SENT", r => "UDP_SENT".Equals(r[0]))
-                .As<object[]>("server received data", r => !string.IsNullOrEmpty((string)r[1]))
-                .As<object[]>("received data contains BAM/2.0", r => ((string)r[1]).Contains("BAM/2.0"));
+            because.ItsTrue($"response indicates UDP_SENT ({outcome.ResponseContent})", outcome.ResponseContent == "UDP_SENT");
+            because.ItsTrue($"a datagram arrived within {DatagramWait.TotalSeconds} s", outcome.Received);
+            because.ItsTrue("received data contains BAM/2.0", outcome.Raw.Contains("BAM/2.0", StringComparison.Ordinal));
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -487,11 +475,10 @@ test body
     [UnitTest]
     public void UdpRequestIncludesSecurityHeaders()
     {
-        int udpPort = GetAvailablePort();
+        UdpClient listener = LoopbackListener();
+        int udpPort = PortOf(listener);
         EccPublicPrivateKeyPair clientKeyPair = new EccPublicPrivateKeyPair();
         EccPublicPrivateKeyPair serverKeyPair = new EccPublicPrivateKeyPair();
-        byte[]? receivedData = null;
-        ManualResetEventSlim received = new ManualResetEventSlim(false);
 
         After.Setup(reg =>
         {
@@ -509,36 +496,71 @@ test body
         })
         .When<BamClient>("sends UDP request with security headers when SessionState is set", (client) =>
         {
-            UdpClient listener = new UdpClient(udpPort);
-            Task receiveTask = Task.Run(() =>
+            try
             {
-                IPEndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
-                receivedData = listener.Receive(ref remoteEp);
-                received.Set();
-            });
-
-            IBamClientRequest request = client.CreateUdpRequest("/secure/udp", "secure udp payload");
-            client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
-
-            received.Wait(TimeSpan.FromSeconds(5));
-            listener.Close();
-
-            return receivedData != null ? Encoding.UTF8.GetString(receivedData) : "";
+                Task<byte[]?> receive = ReceiveOne(listener);
+                IBamClientRequest request = client.CreateUdpRequest("/secure/udp", "secure udp payload");
+                IBamClientResponse response = client.ReceiveResponseAsync(request).GetAwaiter().GetResult();
+                byte[]? data = receive.GetAwaiter().GetResult();
+                return new UdpSendOutcome(response.Content, data is not null, data is null ? string.Empty : Encoding.UTF8.GetString(data));
+            }
+            finally
+            {
+                listener.Close();
+            }
         })
         .TheTest
-        .ShouldPass(because =>
+        .ShouldPass<UdpSendOutcome>((because, outcome) =>
         {
-            because.TheResult
-                .IsNotNull()
-                .As<string>("has session ID header", raw => raw!.Contains($"{Headers.SessionId}:"))
-                .As<string>("has body signature header", raw => raw!.Contains($"{Headers.BodySignature}:"))
-                .As<string>("has nonce header", raw => raw!.Contains($"{Headers.Nonce}:"))
-                .As<string>("has nonce hash header", raw => raw!.Contains($"{Headers.NonceHash}:"))
-                .As<string>("plaintext body is not present (encrypted)", raw => !raw!.Contains("secure udp payload"));
-            Message.PrintLine($"[UDP Security Headers] Raw request:\n{because.Result}", ConsoleColor.Green);
+            because.ItsTrue($"response indicates UDP_SENT ({outcome.ResponseContent})", outcome.ResponseContent == "UDP_SENT");
+            because.ItsTrue($"a datagram arrived within {DatagramWait.TotalSeconds} s", outcome.Received);
+            because.ItsTrue("has session ID header", outcome.Raw.Contains($"{Headers.SessionId}:", StringComparison.Ordinal));
+            because.ItsTrue("has body signature header", outcome.Raw.Contains($"{Headers.BodySignature}:", StringComparison.Ordinal));
+            because.ItsTrue("has nonce header", outcome.Raw.Contains($"{Headers.Nonce}:", StringComparison.Ordinal));
+            because.ItsTrue("has nonce hash header", outcome.Raw.Contains($"{Headers.NonceHash}:", StringComparison.Ordinal));
+            because.ItsTrue("plaintext body is not present (encrypted)", !outcome.Raw.Contains("secure udp payload", StringComparison.Ordinal));
+            Message.PrintLine($"[UDP Security Headers] Raw request:\n{outcome.Raw}", ConsoleColor.Green);
         })
         .SoBeHappy()
         .UnlessItFailed();
+    }
+
+    /// <summary>A listener bound on loopback to a port the OS chose, so no other process can already hold it.</summary>
+    private static UdpClient LoopbackListener()
+    {
+        return new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+    }
+
+    private static int PortOf(UdpClient client)
+    {
+        return ((IPEndPoint)client.Client.LocalEndPoint!).Port;
+    }
+
+    /// <summary>Receives one datagram, or returns null when none arrives within <see cref="DatagramWait"/>.</summary>
+    private static async Task<byte[]?> ReceiveOne(UdpClient listener)
+    {
+        using CancellationTokenSource timeout = new CancellationTokenSource(DatagramWait);
+        try
+        {
+            UdpReceiveResult result = await listener.ReceiveAsync(timeout.Token);
+            return result.Buffer;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<byte[]?> WithinDatagramWait(Task<byte[]> received)
+    {
+        try
+        {
+            return await received.WaitAsync(DatagramWait);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
     }
 
     private static int GetAvailablePort()
@@ -549,4 +571,8 @@ test body
         listener.Stop();
         return port;
     }
+
+    private sealed record ServerReceiveOutcome(bool Fired, int Length);
+
+    private sealed record UdpSendOutcome(string ResponseContent, bool Received, string Raw);
 }
