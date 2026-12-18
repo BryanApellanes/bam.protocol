@@ -1,5 +1,7 @@
 using System.Net.Http.Json;
+using Bam.Data;
 using Bam.Data.Repositories;
+using Bam.Data.SQLite;
 using Bam.DependencyInjection;
 using Bam.Encryption;
 using Bam.Protocol.Client;
@@ -8,6 +10,7 @@ using Bam.Server;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Profile;
 using Bam.UserAccounts;
+using Bam.UserAccounts.Passkeys;
 using Bam.Test;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -452,6 +455,82 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void KeepAccountsAndActorAuthenticationOffOneRegistryInEitherOrder()
+    {
+        When.A<StoresScenario>("bridges a registry then makes it a passkey accounts store, and makes a store then bridges it",
+            (scenario) =>
+            {
+                string dataRoot = NewDataRoot();
+                try
+                {
+                    IDatabase database = AccountDatabase(dataRoot);
+                    ServiceRegistry bridged = AccountReadyStores(Path.Combine(dataRoot, "bridged"));
+                    new ServiceCollection().AddActorAuthentication(bridged);
+                    string createRefusal = string.Empty;
+                    try
+                    {
+                        PasskeyAccountStore.Create(new PasskeyAccountStoreOptions { ActorStores = bridged, AccountDatabase = database });
+                    }
+                    catch (ArgumentException refused)
+                    {
+                        createRefusal = refused.Message;
+                    }
+                    bool bridgedHasNoAccounts = !bridged.Contains<IUserAccountService>();
+
+                    ServiceRegistry accounts = PasskeyAccountStore.Create(new PasskeyAccountStoreOptions { ActorStores = AccountReadyStores(Path.Combine(dataRoot, "accounts")), AccountDatabase = database });
+                    ServiceCollection services = new ServiceCollection();
+                    string bridgeRefusal = string.Empty;
+                    try
+                    {
+                        services.AddActorAuthentication(accounts);
+                    }
+                    catch (InvalidOperationException refused)
+                    {
+                        bridgeRefusal = refused.Message;
+                    }
+                    return new EitherOrderOutcome(createRefusal, bridgedHasNoAccounts, bridgeRefusal, services.Count, accounts.Contains<IUserAccountService>());
+                }
+                finally
+                {
+                    System.Data.SQLite.SQLiteConnection.ClearAllPools();
+                    try
+                    {
+                        Remove(dataRoot);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            })
+            .TheTest
+            .ShouldPass<EitherOrderOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"Create refuses a registry already bridged into actor authentication, admission off ({outcome.CreateRefusal})", outcome.CreateRefusal.Contains("bridged into actor authentication", StringComparison.Ordinal));
+                because.ItsTrue("and binds no account services into it", outcome.BridgedHasNoAccounts);
+                because.ItsTrue($"the bridge refuses a registry Create already made into an accounts store ({outcome.BridgeRefusal})", outcome.BridgeRefusal.Contains("passkey accounts", StringComparison.Ordinal));
+                because.ItsTrue($"and copies nothing into the service collection ({outcome.ServicesAfterRefusal})", outcome.ServicesAfterRefusal == 0);
+                because.ItsTrue("while the accounts store keeps its account services", outcome.AccountsStoreIntact);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static ServiceRegistry AccountReadyStores(string dataRoot)
+    {
+        // Admission off and actor authentication off: the only shape PasskeyAccountStore.Create accepts.
+        return new ServiceRegistry().AddPersistentActorStores(
+            new ActorStoreOptions { DataRoot = dataRoot, ServerName = "host.test", AdmitConfirmedActors = false },
+            new ActorAuthenticationOptions { Enabled = false });
+    }
+
+    private static IDatabase AccountDatabase(string dataRoot)
+    {
+        string directory = Path.Combine(dataRoot, "db");
+        Directory.CreateDirectory(directory);
+        return new SQLiteDatabase(directory, "accounts");
+    }
+
     private static string ServerNameRefusal(string dataRoot, string serverName)
     {
         try
@@ -686,6 +765,8 @@ public class PersistentActorStoresShould : UnitTestMenuContainer
     private sealed record AllowlistOutcome(bool Refused, string Message);
 
     private sealed record ServerNameOutcome(string Colon, string Lookalike, bool DataRootUntouched, string Valid);
+
+    private sealed record EitherOrderOutcome(string CreateRefusal, bool BridgedHasNoAccounts, string BridgeRefusal, int ServicesAfterRefusal, bool AccountsStoreIntact);
 
     private sealed record ClaimOutcome(ActorStoresUse? BeforeBridge, ActorStoresUse? AfterBridge, bool SecondBridgeAllowed, string Refusal, int ServicesAfterRefusal, ActorStoresUse? AccountsUse);
 
