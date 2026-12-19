@@ -12,6 +12,10 @@ public class CommandResolver : Loggable, ICommandResolver
     /// </summary>
     /// <param name="request">The BAM request to resolve a command from.</param>
     /// <returns>The resolved command, or null if the content is empty or cannot be parsed.</returns>
+    /// <remarks>
+    /// The operation identifier is split by <see cref="OperationIdentifier.TryParse"/>, the parser dispatch uses, so the
+    /// type and method authorized are the ones that run, nested types included (bam.protocol#246).
+    /// </remarks>
     public ICommand ResolveCommand(IBamRequest request)
     {
         string content = request.Content;
@@ -28,11 +32,15 @@ public class CommandResolver : Loggable, ICommandResolver
                 return null!;
             }
 
-            string[] parts = invocation.OperationIdentifier.Split('+', ',');
+            if (!OperationIdentifier.TryParse(invocation.OperationIdentifier, out string typeName, out string methodName, out _))
+            {
+                return null!;
+            }
+
             return new Command
             {
-                TypeName = parts[0].Trim(),
-                MethodName = parts[1].Trim(),
+                TypeName = typeName,
+                MethodName = methodName,
                 Arguments = invocation.Arguments?.Values.Select(v => v?.ToString()!).ToArray()! ?? Array.Empty<string>()
             };
         }

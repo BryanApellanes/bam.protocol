@@ -89,37 +89,6 @@ public sealed class RegisteredTypeInvocationTargetResolver : IInvocationTargetRe
     /// <returns>True when all three parts are present and non-empty.</returns>
     public static bool TryParse(string? operationIdentifier, out string typeName, out string methodName, out string assemblyName)
     {
-        typeName = string.Empty;
-        methodName = string.Empty;
-        assemblyName = string.Empty;
-        if (string.IsNullOrWhiteSpace(operationIdentifier))
-        {
-            return false;
-        }
-
-        int firstComma = operationIdentifier.IndexOf(',');
-        if (firstComma <= 0)
-        {
-            return false;
-        }
-
-        string typeAndMethod = operationIdentifier.Substring(0, firstComma);
-        int methodSeparator = typeAndMethod.LastIndexOf('+');
-        if (methodSeparator <= 0 || methodSeparator == typeAndMethod.Length - 1)
-        {
-            return false;
-        }
-
-        string[] assemblyParts = operationIdentifier.Substring(firstComma + 1).Split(',');
-        string simpleName = assemblyParts[0].Trim();
-        if (simpleName.Length == 0)
-        {
-            return false;
-        }
-
-        typeName = typeAndMethod.Substring(0, methodSeparator).Trim();
-        methodName = typeAndMethod.Substring(methodSeparator + 1).Trim();
-        assemblyName = simpleName;
-        return typeName.Length > 0 && methodName.Length > 0;
+        return OperationIdentifier.TryParse(operationIdentifier, out typeName, out methodName, out assemblyName);
     }
 }
