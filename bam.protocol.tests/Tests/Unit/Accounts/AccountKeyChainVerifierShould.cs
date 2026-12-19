@@ -225,7 +225,8 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     AccountKeyEntryCodec.Decode(Encoding.UTF8.GetBytes(resetText.Replace("\nprotection:strongbox\n", "\nprotection:strongbox\nlevel:prod\n"))).Succeeded,
                     genesisText.Contains("\nprotection:hardware\nlevel:test\nsigner:", StringComparison.Ordinal),
                     Encode(badLevel),
-                    Throws(() => VerifierAt((ProcessModes)7)));
+                    Throws(() => VerifierAt((ProcessModes)7)),
+                    new[] { "staging", "Dev", "", " dev" }.All(name => AccountKeyEntryCodec.LevelFromName(name) is null));
             })
             .TheTest
             .ShouldPass<LevelOutcome>((because, outcome) =>
@@ -243,6 +244,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 because.ItsTrue("genesis writes level after protection", outcome.LevelAfterProtection);
                 because.ItsTrue($"a level outside dev, test and prod isn't encoded ({outcome.BadLevelEncode})", outcome.BadLevelEncode is not null);
                 because.ItsTrue("a verifier can't expect a level outside the three", outcome.BadExpectedLevelThrows);
+                because.ItsTrue("only dev, test and prod in their one spelling name a level", outcome.OnlyThreeNames);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -617,7 +619,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
     }
 
     private sealed record LevelOutcome(string AtItsOwnLevel, ProcessModes? StateLevel, string AtDev, string AtProd, string ProdAtProd, string Missing, string Unknown,
-        string OtherSpelling, string OnAddDevice, bool ResetWithLevelDecodes, bool LevelAfterProtection, string? BadLevelEncode, bool BadExpectedLevelThrows);
+        string OtherSpelling, string OnAddDevice, bool ResetWithLevelDecodes, bool LevelAfterProtection, string? BadLevelEncode, bool BadExpectedLevelThrows, bool OnlyThreeNames);
 
     private sealed record RoundTripOutcome(int Expected, int RoundTripped, bool Genesis);
 
