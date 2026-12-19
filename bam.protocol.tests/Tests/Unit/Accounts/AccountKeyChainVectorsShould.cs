@@ -42,7 +42,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                     hashesMatched += AccountKeyEnvelopeCodec.Hash(envelope) == item.GetProperty("hash").GetString() ? 1 : 0;
                 }
 
-                AccountKeyVerification verification = AccountChainBuilder.Verifier().Verify(new AccountKeyChain(envelopes));
+                AccountKeyVerification verification = VectorVerifier().Verify(new AccountKeyChain(envelopes));
                 AccountKeyState? state = (verification as AccountKeyVerification.Verified)?.State;
                 JsonElement expected = root.GetProperty("state");
                 List<string> statusMismatches = new List<string>();
@@ -70,6 +70,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                 return new ChainOutcome(envelopes.Count, payloadsMatched, hashesMatched, verification.ToString(),
                     state?.AccountId == root.GetProperty("accountId").GetString(),
                     state?.HeadSeq == expected.GetProperty("headSeq").GetInt64() && state?.HeadHash == expected.GetProperty("headHash").GetString(),
+                    state is not null && AccountKeyEntryCodec.LevelName(state.Level) == expected.GetProperty("level").GetString(),
                     devices == expectedDevices, links == expectedLinks, recoveries == expectedRecoveries, string.Join("; ", statusMismatches));
             })
             .TheTest
@@ -80,6 +81,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                 because.ItsTrue($"every envelope hashes to its vector ({outcome.HashesMatched}/{outcome.Entries})", outcome.HashesMatched == outcome.Entries);
                 because.ItsTrue("the account id is the genesis key's fingerprint", outcome.AccountMatches);
                 because.ItsTrue("the head seq and hash match", outcome.HeadMatches);
+                because.ItsTrue("the state names the chain's level", outcome.LevelMatches);
                 because.ItsTrue("the current devices match", outcome.DevicesMatch);
                 because.ItsTrue("the linked domains match", outcome.LinksMatch);
                 because.ItsTrue("the recovery passkeys match", outcome.RecoveriesMatch);
@@ -103,7 +105,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                 {
                     count++;
                     IEnumerable<byte[]> envelopes = item.GetProperty("envelopesBase64").EnumerateArray().Select(e => Convert.FromBase64String(e.GetString()!));
-                    AccountKeyVerification verification = AccountChainBuilder.Verifier().Verify(new AccountKeyChain(envelopes));
+                    AccountKeyVerification verification = VectorVerifier().Verify(new AccountKeyChain(envelopes));
                     AccountKeyVerification.Refused? refused = verification as AccountKeyVerification.Refused;
                     if (refused is null || refused.Code.ToString() != item.GetProperty("refusal").GetString() || refused.Seq != item.GetProperty("seq").GetInt64())
                     {
@@ -116,7 +118,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 17);
+                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 19);
                 because.ItsTrue($"each is refused with its code at its seq ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()
@@ -156,7 +158,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 19);
+                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 24);
                 because.ItsTrue($"none of them decodes ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()
@@ -206,7 +208,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
                 using JsonDocument document = Load();
                 JsonElement root = document.RootElement;
                 List<byte[]> envelopes = root.GetProperty("chain").EnumerateArray().Select(item => Convert.FromBase64String(item.GetProperty("envelopeBase64").GetString()!)).ToList();
-                AccountKeyState state = ((AccountKeyVerification.Verified)AccountChainBuilder.Verifier().Verify(new AccountKeyChain(envelopes))).State;
+                AccountKeyState state = ((AccountKeyVerification.Verified)VectorVerifier().Verify(new AccountKeyChain(envelopes))).State;
                 JsonElement section = root.GetProperty("chainRef");
                 List<string> wrong = new List<string>();
                 int references = 0;
@@ -401,6 +403,15 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
         return writer.Encode();
     }
 
+    /// <summary>A verifier expecting the level the vector file names (genesis's <c>level</c>; bam.protocol#235).</summary>
+    private static AccountKeyChainVerifier VectorVerifier()
+    {
+        using JsonDocument document = Load();
+        ProcessModes level = AccountKeyEntryCodec.LevelFromName(document.RootElement.GetProperty("level").GetString() ?? string.Empty)
+            ?? throw new InvalidOperationException("The vector file names no level.");
+        return AccountChainBuilder.Verifier(new AccountKeyChainOptions { ExpectedLevel = level });
+    }
+
     private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "account-key-chain.json")));
 
     private static string? NullableString(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetString();
@@ -408,7 +419,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
     private static long? NullableLong(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetInt64();
 
     private sealed record ChainOutcome(int Entries, int PayloadsMatched, int HashesMatched, string Verification, bool AccountMatches, bool HeadMatches,
-        bool DevicesMatch, bool LinksMatch, bool RecoveriesMatch, string StatusMismatches);
+        bool LevelMatches, bool DevicesMatch, bool LinksMatch, bool RecoveriesMatch, string StatusMismatches);
 
     private sealed record ListOutcome(int Count, string Wrong);
 

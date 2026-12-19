@@ -44,10 +44,10 @@ internal sealed class AccountChainBuilder
 {
     private readonly List<byte[]> _envelopes = new List<byte[]>();
 
-    public AccountChainBuilder(TestDevice genesis)
+    public AccountChainBuilder(TestDevice genesis, ProcessModes level = ProcessModes.Dev)
     {
         AccountId = genesis.Fingerprint;
-        Add(new GenesisOperation(genesis.Key), genesis.DeviceKey, genesis.Fingerprint);
+        Add(new GenesisOperation(genesis.Key, level), genesis.DeviceKey, genesis.Fingerprint);
     }
 
     public string AccountId { get; }
@@ -80,7 +80,7 @@ internal sealed class AccountChainBuilder
         return AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload, signature)).Value!;
     }
 
-    public static AccountKeyChainVerifier Verifier(AccountKeyChainOptions? options = null) => new AccountKeyChainVerifier(options ?? new AccountKeyChainOptions(), new DetachedSignatureVerifier());
+    public static AccountKeyChainVerifier Verifier(AccountKeyChainOptions? options = null) => new AccountKeyChainVerifier(options ?? new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev }, new DetachedSignatureVerifier());
 
     public static string Tag(string label) => Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(label)));
 }

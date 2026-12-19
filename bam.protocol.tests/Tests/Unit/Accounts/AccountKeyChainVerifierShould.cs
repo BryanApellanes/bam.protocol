@@ -1,3 +1,4 @@
+using System.Text;
 using System.Security.Cryptography;
 using Bam.Encryption;
 using Bam.Encryption.DeviceKeys;
@@ -53,7 +54,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     }
                 }
 
-                AccountKeyEntry genesis = new AccountKeyEntry(device.Fingerprint, 0, string.Empty, new GenesisOperation(device.Key), AccountKeySigner.Device(device.Fingerprint));
+                AccountKeyEntry genesis = new AccountKeyEntry(device.Fingerprint, 0, string.Empty, new GenesisOperation(device.Key, ProcessModes.Dev), AccountKeySigner.Device(device.Fingerprint));
                 bool genesisRoundTrips = AccountKeyEntryCodec.Decode(AccountKeyEntryCodec.Encode(genesis).Value!).Succeeded;
                 return new RoundTripOutcome(operations.Count * 2, roundTripped, genesisRoundTrips);
             })
@@ -85,7 +86,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { Name = " padded" }), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { DeviceSpki = compressed }), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { RequestSpki = device.Key.DeviceSpki }), signer)),
-                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new GenesisOperation(device.Key), signer)),
+                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new GenesisOperation(device.Key, ProcessModes.Dev), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 0, string.Empty, new UnlinkOperation(DomainTag), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new LinkOperation(DomainTag, HandleTag, "short"), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new RemoveDeviceOperation(device.Fingerprint, AccountKeyRemovalReason.Retired, 5), signer)),
@@ -193,6 +194,61 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void HoldAChainToTheLevelItsGenesisNames()
+    {
+        When.A<AccountKeyChainVerifierShould>("verifies a test chain at each level, and chains whose level is missing, unknown or written outside genesis",
+            () => this,
+            _ =>
+            {
+                using TestDevice laptop = new TestDevice("Laptop");
+                using TestDevice phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
+                AccountChainBuilder test = new AccountChainBuilder(laptop, ProcessModes.Test).Add(new AddDeviceOperation(phone.Key), laptop);
+                AccountKeyVerification atTest = VerifierAt(ProcessModes.Test).Verify(test.Chain);
+                ProcessModes? stateLevel = atTest is AccountKeyVerification.Verified verified ? verified.State.Level : null;
+
+                string genesisText = Text(test.Envelopes[0]);
+                string addText = Text(test.Envelopes[1]);
+                string resetText = Text(AccountChainBuilder.Envelope(new AccountKeyEntry(laptop.Fingerprint, 2, new string('a', 64),
+                    new ResetDevicesOperation(phone.Key, 1), AccountKeySigner.Passkey("whoiam.is", new byte[] { 1, 2, 3 })), laptop.DeviceKey));
+
+                AccountKeyEntry badLevel = new AccountKeyEntry(laptop.Fingerprint, 0, string.Empty, new GenesisOperation(laptop.Key, (ProcessModes)7), AccountKeySigner.Device(laptop.Fingerprint));
+                return new LevelOutcome(
+                    Describe(atTest),
+                    stateLevel,
+                    Describe(VerifierAt(ProcessModes.Dev).Verify(test.Chain)),
+                    Describe(VerifierAt(ProcessModes.Prod).Verify(test.Chain)),
+                    Describe(VerifierAt(ProcessModes.Prod).Verify(new AccountChainBuilder(laptop, ProcessModes.Prod).Chain)),
+                    Describe(VerifierAt(ProcessModes.Test).Verify(new AccountKeyChain(new[] { Signed(genesisText.Replace("\nlevel:test\n", "\n"), laptop) }))),
+                    Describe(VerifierAt(ProcessModes.Test).Verify(new AccountKeyChain(new[] { Signed(genesisText.Replace("\nlevel:test\n", "\nlevel:staging\n"), laptop) }))),
+                    Describe(VerifierAt(ProcessModes.Test).Verify(new AccountKeyChain(new[] { Signed(genesisText.Replace("\nlevel:test\n", "\nlevel:Test\n"), laptop) }))),
+                    Describe(VerifierAt(ProcessModes.Test).Verify(new AccountKeyChain(new[] { test.Envelopes[0], Signed(addText.Replace("\nprotection:strongbox\n", "\nprotection:strongbox\nlevel:prod\n"), laptop) }))),
+                    AccountKeyEntryCodec.Decode(Encoding.UTF8.GetBytes(resetText.Replace("\nprotection:strongbox\n", "\nprotection:strongbox\nlevel:prod\n"))).Succeeded,
+                    genesisText.Contains("\nprotection:hardware\nlevel:test\nsigner:", StringComparison.Ordinal),
+                    Encode(badLevel),
+                    Throws(() => VerifierAt((ProcessModes)7)));
+            })
+            .TheTest
+            .ShouldPass<LevelOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a test chain verifies where test chains are expected ({outcome.AtItsOwnLevel})", outcome.AtItsOwnLevel == "Verified");
+                because.ItsTrue($"and its state names its level ({outcome.StateLevel})", outcome.StateLevel == ProcessModes.Test);
+                because.ItsTrue($"it is refused at genesis where dev chains are expected ({outcome.AtDev})", outcome.AtDev == "WrongLevel@0");
+                because.ItsTrue($"and where prod chains are expected ({outcome.AtProd})", outcome.AtProd == "WrongLevel@0");
+                because.ItsTrue($"a prod chain verifies on prod ({outcome.ProdAtProd})", outcome.ProdAtProd == "Verified");
+                because.ItsTrue($"genesis without a level is malformed ({outcome.Missing})", outcome.Missing == "MalformedEntry@0");
+                because.ItsTrue($"an unknown level is malformed ({outcome.Unknown})", outcome.Unknown == "MalformedEntry@0");
+                because.ItsTrue($"a level in another spelling is malformed ({outcome.OtherSpelling})", outcome.OtherSpelling == "MalformedEntry@0");
+                because.ItsTrue($"add-device can't carry a level ({outcome.OnAddDevice})", outcome.OnAddDevice == "MalformedEntry@1");
+                because.ItsFalse("reset-devices can't carry one either, so it can't change the chain's level", outcome.ResetWithLevelDecodes);
+                because.ItsTrue("genesis writes level after protection", outcome.LevelAfterProtection);
+                because.ItsTrue($"a level outside dev, test and prod isn't encoded ({outcome.BadLevelEncode})", outcome.BadLevelEncode is not null);
+                because.ItsTrue("a verifier can't expect a level outside the three", outcome.BadExpectedLevelThrows);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseEntriesThatBreakTheDeviceRules()
     {
         When.A<AccountKeyChainVerifierShould>("verifies chains that break each device-signed rule",
@@ -289,10 +345,10 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 AccountChainBuilder three = new AccountChainBuilder(laptop)
                     .Add(new LinkOperation(DomainTag, HandleTag, Nonce), laptop)
                     .Add(new UnlinkOperation(DomainTag), laptop);
-                AccountKeyChainVerifier small = AccountChainBuilder.Verifier(new AccountKeyChainOptions { MaximumEntries = 2, MaximumEnvelopeBytes = 400 });
+                AccountKeyChainVerifier small = AccountChainBuilder.Verifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEntries = 2, MaximumEnvelopeBytes = 400 });
 
-                bool zeroEntries = Throws(() => AccountChainBuilder.Verifier(new AccountKeyChainOptions { MaximumEntries = 0 }));
-                bool hugeEnvelope = Throws(() => AccountChainBuilder.Verifier(new AccountKeyChainOptions { MaximumEnvelopeBytes = AccountKeyEnvelopeCodec.MaximumEnvelopeBytes + 1 }));
+                bool zeroEntries = Throws(() => AccountChainBuilder.Verifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEntries = 0 }));
+                bool hugeEnvelope = Throws(() => AccountChainBuilder.Verifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEnvelopeBytes = AccountKeyEnvelopeCodec.MaximumEnvelopeBytes + 1 }));
                 return new LimitsOutcome(
                     Refusal(passkey),
                     Refusal(reset),
@@ -435,6 +491,18 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
 
     private static string? Encode(AccountKeyEntry entry) => AccountKeyEntryCodec.Encode(entry).Error;
 
+    private static AccountKeyChainVerifier VerifierAt(ProcessModes level) => AccountChainBuilder.Verifier(new AccountKeyChainOptions { ExpectedLevel = level });
+
+    private static string Text(byte[] envelope) => Encoding.UTF8.GetString(AccountKeyEnvelopeCodec.Decode(envelope).Value!.Payload);
+
+    /// <summary>An envelope holding this payload text, validly signed by the device, whether or not the text is an entry.</summary>
+    private static byte[] Signed(string payloadText, TestDevice signer)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes(payloadText);
+        byte[] signature = AccountKeyDerSignature.Canonicalize(signer.DeviceKey.SignData(payload, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+        return AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload, signature)).Value!;
+    }
+
     /// <summary>The same signature with a needless leading zero on r: valid BER, not strict DER.</summary>
     private static byte[] PadFirstInteger(byte[] der)
     {
@@ -547,6 +615,9 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
         byte[] prefix = Convert.FromHexString("3039301306072a8648ce3d020106082a8648ce3d030107032200");
         return prefix.Append((byte)(2 + (point[64] & 1))).Concat(point[1..33]).ToArray();
     }
+
+    private sealed record LevelOutcome(string AtItsOwnLevel, ProcessModes? StateLevel, string AtDev, string AtProd, string ProdAtProd, string Missing, string Unknown,
+        string OtherSpelling, string OnAddDevice, bool ResetWithLevelDecodes, bool LevelAfterProtection, string? BadLevelEncode, bool BadExpectedLevelThrows);
 
     private sealed record RoundTripOutcome(int Expected, int RoundTripped, bool Genesis);
 

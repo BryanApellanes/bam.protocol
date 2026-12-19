@@ -65,7 +65,7 @@ that doesn't come back byte for byte is refused.
 
 | `op` | Fields, in order | Who may sign it |
 |---|---|---|
-| `genesis` | `device`, `request`, `name`, `protection` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
+| `genesis` | `device`, `request`, `name`, `protection`, `level` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
 | `add-device` | `device`, `request`, `name`, `protection` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
 | `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed, except that a `software` key may remove only `software` keys (D8). A recovery passkey (part C). |
 | `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key. |
@@ -81,6 +81,7 @@ that doesn't come back byte for byte is refused.
 | `request` | The request key, in the same form and different from `device`. It signs request proofs and issues process certificates, and never signs an entry (D7). |
 | `name` | A name for people: 1 to 64 Unicode scalar values (code points, not UTF-16 units or bytes), whose first and last are not Unicode White_Space: U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. It holds no U+2028 or U+2029 anywhere, as for every field (see Entries), so it can't be shown as two lines. |
 | `protection` | `software`, `hardware` or `strongbox`, as the device's store reported it. |
+| `level` | `dev`, `test` or `prod`: the deployment level the chain belongs to (bam.protocol#235; threeheadz-tracker#45, "Deployment levels"). Only `genesis` carries it. Every later entry inherits it through the hash links, so no entry can change it: `reset-devices` replaces the devices, not genesis, and keeps the level. A certificate whose `chainRef` points into the chain belongs to the same level. |
 | `fingerprint` | A device key's fingerprint. |
 | `reason` | `retired`, or `compromised` (D11). |
 | `since` | For `compromised`, the time since which the key may have been in someone else's hands. Empty for `retired`. |
@@ -135,7 +136,9 @@ For each entry, in order:
 1. **Structure.** The chain is within the host's entry limit, the envelope within its byte limit, and
    the envelope and payload decode.
 2. **Place.** `seq` is the entry's position.
-   - At seq 0, `account` is the fingerprint of the device key genesis lists.
+   - At seq 0, `account` is the fingerprint of the device key genesis lists, and genesis's `level` is the level
+     the verifier runs at, else `WrongLevel`. A host says which level it accepts, and a verifier has no default:
+     a test chain pushed to the prod key repository is refused there, and so is everything signed under it.
    - After seq 0, `account` is the same as genesis, and `prev` is the hash of the envelope before.
 3. **Signer.**
    - Genesis is signed by the key it lists.
@@ -185,6 +188,7 @@ key that is still current.
 A verified chain gives:
 - the current device keys, each with its request key, name, protection and the seq that added it;
 - the current recovery passkeys and the linked domains;
+- the level genesis names;
 - the head seq and hash;
 - `KeyStatusAt(fingerprint)` for any device or request key:
   - `Current(addedSeq)`;
@@ -281,6 +285,7 @@ The codes are:
 - `EmptyChain`, `TooManyEntries`, `EnvelopeTooLarge`, `MalformedEnvelope`, `MalformedEntry`;
 - `SeqOutOfOrder`, `WrongAccount`, `BadPrev`;
 - `SignerNotCurrent`, `RequestKeyCannotSign`, `WrongSignatureKind`, `NonCanonicalSignature`, `BadSignature`;
+- `WrongLevel`;
 - `SoftwareKeyCannotAddDevice`, `SoftwareKeyCannotRemoveHardware`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
 - `NotYetSupported`.

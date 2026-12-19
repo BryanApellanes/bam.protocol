@@ -679,8 +679,9 @@ def account_key_chain():
         return {'seq': seq, 'op': op, 'signer': signer.fingerprint(), 'fields': dict(fields), 'payload': payload,
                 'envelope': envelope, 'hash': hashlib.sha256(envelope).hexdigest()}
 
+    level = 'dev'
     steps = [
-        ('genesis', device_fields(device_a, request_a, 'Laptop', 'hardware'), device_a),
+        ('genesis', device_fields(device_a, request_a, 'Laptop', 'hardware') + [('level', level)], device_a),
         ('add-device', device_fields(device_b, request_b, 'Phone', 'strongbox'), device_a),
         ('add-recovery', [('rptag', rp_tag), ('credential', b64url(credential)), ('cosekey', b64url(cose_ec2(recovery)))], device_b),
         ('link', [('domaintag', domain_1), ('handletag', handle_1), ('nonce', nonce_1)], device_a),
@@ -708,9 +709,9 @@ def account_key_chain():
     r, s_ = low_s_sign(device_b.d, swapped)
     twin_r, twin_s = low_s_sign(device_a.d, chain[1]['payload'])
     high_s_twin = envelope_der(chain[1]['payload'], der(twin_r, N - twin_s))
-    padded_r = b'\x02' + bytes([len(b32(twin_r)) + 1]) + b'\x00' + b32(twin_r) if not b32(twin_r)[0] & 0x80 else None
-    if padded_r is None:
-        raise SystemExit('the twin r has its high bit set; pick another entry for the non-minimal DER vector')
+    # One more leading zero than the minimal encoding needs, whether or not the minimal one already has one.
+    minimal_r = der_integer(twin_r)[2:]
+    padded_r = b'\x02' + bytes([len(minimal_r) + 1]) + b'\x00' + minimal_r
     s_part = der(twin_r, twin_s)[2 + len(der_integer(twin_r)):]
     non_minimal = envelope_der(chain[1]['payload'], bytes([0x30, len(padded_r) + len(s_part)]) + padded_r + s_part)
     refused = [
@@ -743,6 +744,10 @@ def account_key_chain():
         ('unlink names a domain that is not linked', after(7, 'unlink', [('domaintag', domain_1)], device_b), 'DomainNotLinked', 7),
         ('the high-S twin of a valid signature', [chain[0]['envelope'], high_s_twin], 'NonCanonicalSignature', 1),
         ('a signature integer with a needless leading zero', [chain[0]['envelope'], non_minimal], 'NonCanonicalSignature', 1),
+        ('a test chain where a dev chain is expected', [entry(0, '', 'genesis', device_fields(device_a, request_a, 'Laptop', 'hardware') + [('level', 'test')], device_a)['envelope']],
+         'WrongLevel', 0),
+        ('a prod chain where a dev chain is expected', [entry(0, '', 'genesis', device_fields(device_a, request_a, 'Laptop', 'hardware') + [('level', 'prod')], device_a)['envelope']],
+         'WrongLevel', 0),
     ]
 
     genesis_payload = chain[0]['payload'].decode()
@@ -765,6 +770,11 @@ def account_key_chain():
         ('a name with a line separator inside it', genesis_payload.replace('\nname:Laptop\n', '\nname:Lap' + chr(0x2028) + 'top\n')),
         ('a name with a paragraph separator inside it', genesis_payload.replace('\nname:Laptop\n', '\nname:Lap' + chr(0x2029) + 'top\n')),
         ('a name of 65 code points', genesis_payload.replace('\nname:Laptop\n', '\nname:' + '\U0001F511' * 65 + '\n')),
+        ('genesis without a level', genesis_payload.replace('\nlevel:dev\n', '\n')),
+        ('an unknown level', genesis_payload.replace('\nlevel:dev\n', '\nlevel:staging\n')),
+        ('a level in upper case', genesis_payload.replace('\nlevel:dev\n', '\nlevel:Dev\n')),
+        ('an empty level', genesis_payload.replace('\nlevel:dev\n', '\nlevel:\n')),
+        ('a level on add-device', chain[1]['payload'].decode().replace('\nprotection:strongbox\n', '\nprotection:strongbox\nlevel:dev\n')),
     ]
 
     genesis_envelope = chain[0]['envelope']
@@ -823,7 +833,8 @@ def account_key_chain():
     write('account-key-chain.json', {
         'description': 'Account key chain vectors (bam.protocol#103; spec/account-key-chain.md). The chain verifies from '
                        'genesis; each entry gives its payload, envelope and hash, and the next entry carries that hash as '
-                       'prev. refusedChains are whole chains a verifier refuses, with the code and the position of the '
+                       'prev. The chain is a dev chain (genesis carries level:dev), so verify it, and every refused chain, expecting the '
+                       'level dev. refusedChains are whole chains a verifier refuses, with the code and the position of the '
                        'entry refused. The keys are test keys: each private scalar is SHA-256("bam-wire test key: <name>") '
                        'reduced into [1, n-1]. Signatures use RFC 6979 nonces and are low-S strict DER, so this file is regenerated '
                        'byte for byte. Removing a key, or marking it compromised, never undoes an entry already in the '
@@ -832,9 +843,11 @@ def account_key_chain():
         'keys': [{'name': key.name, 'privateScalarHex': b32(key.d).hex(), 'spkiBase64Url': b64url(key.spki), 'fingerprint': key.fingerprint()}
                  for key in (device_a, request_a, device_b, request_b, device_s, request_s, device_x, request_x, recovery)],
         'accountId': account,
+        'level': level,
         'chain': [{'seq': e['seq'], 'op': e['op'], 'signer': e['signer'], 'fields': e['fields'],
                    'payloadText': e['payload'].decode(), 'envelopeBase64': b64(e['envelope']), 'hash': e['hash']} for e in chain],
         'state': {
+            'level': level,
             'headSeq': len(chain) - 1,
             'headHash': chain[-1]['hash'],
             'currentDevices': [device_b.fingerprint()],
