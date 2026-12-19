@@ -99,8 +99,8 @@ public class OperationIdentifier : IOperationIdentifier
         Type? type = assembly.GetType(typeName);
         if (type is null)
         {
-            throw new OperationResolutionException(typeName, methodName, 0,
-                $"The assembly '{assemblyName}' has no type '{typeName}'.");
+            throw new OperationResolutionException(Quoted(typeName), Quoted(methodName), 0,
+                $"The assembly '{Quoted(assemblyName)}' has no type '{Quoted(typeName)}'.");
         }
 
         return FindMethod(type, methodName);
@@ -181,14 +181,14 @@ public class OperationIdentifier : IOperationIdentifier
                 .Select(SignatureOf)
                 .Distinct(StringComparer.Ordinal)
                 .Count();
-            throw new OperationResolutionException(type.FullName ?? type.Name, methodName, signatures,
-                $"'{type.FullName}.{methodName}' has {signatures} overloads. An operation identifier names a method by name alone, so it can't choose one; give each overload its own name.");
+            throw new OperationResolutionException(type.FullName ?? type.Name, Quoted(methodName), signatures,
+                $"'{type.FullName}.{Quoted(methodName)}' has {signatures} overloads. An operation identifier names a method by name alone, so it can't choose one; give each overload its own name.");
         }
 
         if (method is null)
         {
-            throw new OperationResolutionException(type.FullName ?? type.Name, methodName, 0,
-                $"'{type.FullName}' has no public method named '{methodName}'.");
+            throw new OperationResolutionException(type.FullName ?? type.Name, Quoted(methodName), 0,
+                $"'{type.FullName}' has no public method named '{Quoted(methodName)}'.");
         }
 
         return method;
