@@ -11,7 +11,7 @@ public class OperationResolutionException : BamProtocolException
     /// </summary>
     /// <param name="typeName">The full name of the type that was searched.</param>
     /// <param name="methodName">The method name that was looked up.</param>
-    /// <param name="matchCount">How many public methods have that name: 0 when none, more than 1 when overloaded.</param>
+    /// <param name="matchCount">0 when no public method has that name; when overloaded, how many distinct signatures share it.</param>
     /// <param name="message">The message.</param>
     public OperationResolutionException(string typeName, string methodName, int matchCount, string message) : base(message)
     {
@@ -31,7 +31,7 @@ public class OperationResolutionException : BamProtocolException
     public string MethodName { get; }
 
     /// <summary>
-    /// Gets how many public methods have the name: 0 when none, more than 1 when overloaded.
+    /// Gets 0 when no public method has the name; when overloaded, how many distinct signatures share it.
     /// </summary>
     public int MatchCount { get; }
 }

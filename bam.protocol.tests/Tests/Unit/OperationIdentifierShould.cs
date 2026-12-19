@@ -74,6 +74,45 @@ public class OperationIdentifierShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseAnInheritedNameThatIsOverloadedWhereItIsDeclared()
+    {
+        When.A<Type>("writes an identifier for an inherited method whose name is overloaded on the base",
+            typeof(TestStaticOverloadDerived),
+            (type) => RefusalFor(() => OperationIdentifier.For(type, "Echo")))
+        .TheTest
+        .ShouldPass<OperationResolutionException?>((because, refusal) =>
+        {
+            because.ItsTrue("it is refused, because the identifier would name the base, where Echo is ambiguous", refusal?.MatchCount == 2);
+            because.ItsTrue("the refusal names the declaring type", refusal?.TypeName == typeof(TestStaticOverloadBase).FullName);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAnAmbiguousOrMissingNameWhenBuildingARequest()
+    {
+        When.A<Type>("builds a method invocation request by type or instance and method name",
+            typeof(TestOverloadedOperations),
+            (type) => new RequestOutcome(
+                RefusalFor(() => MethodInvocationRequest.For(type, "Echo", "text")),
+                RefusalFor(() => MethodInvocationRequest.For(new TestOverloadedOperations(), "Echo", "text")),
+                RefusalFor(() => MethodInvocationRequest.For(type, "Nope")),
+                IdentifierSentFor(MethodInvocationRequest.For(type, "Single"))))
+        .TheTest
+        .ShouldPass<RequestOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("For(type, name) refuses an overloaded name", outcome.OverloadedByType?.MatchCount == 2);
+            because.ItsTrue("For(instance, name) refuses an overloaded name", outcome.OverloadedByInstance?.MatchCount == 2);
+            because.ItsTrue("For(type, name) refuses a missing name", outcome.Missing?.MatchCount == 0);
+            because.ItsTrue("a unique name still builds a request for that method",
+                outcome.SingleIdentifier.StartsWith("Bam.Protocol.Tests.TestOverloadedOperations+Single, ", StringComparison.Ordinal));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseAMissingMethodOrType()
     {
         When.A<Type>("looks up a method or type that isn't there",
@@ -127,6 +166,12 @@ public class OperationIdentifierShould : UnitTestMenuContainer
         return $"{type.FullName}+{methodName}, {type.Assembly.FullName}";
     }
 
+    private static string IdentifierSentFor(MethodInvocationRequest request)
+    {
+        request.ClientInitialize();
+        return request.OperationIdentifier;
+    }
+
     private static OperationResolutionException? RefusalFor(Action lookup)
     {
         try
@@ -160,6 +205,12 @@ public class OperationIdentifierShould : UnitTestMenuContainer
         OperationResolutionException? MissingMethodFromToMethod,
         OperationResolutionException? MissingType,
         bool Malformed);
+
+    private sealed record RequestOutcome(
+        OperationResolutionException? OverloadedByType,
+        OperationResolutionException? OverloadedByInstance,
+        OperationResolutionException? Missing,
+        string SingleIdentifier);
 
     private sealed record HidingOutcome(string Identifier, bool ResolvesToDerived);
 

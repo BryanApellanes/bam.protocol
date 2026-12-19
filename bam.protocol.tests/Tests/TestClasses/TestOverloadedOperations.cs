@@ -27,6 +27,23 @@ public class TestStaticAndGenericOverloads
 }
 
 /// <summary>
+/// Base whose Echo is overloaded by a static method. A derived type doesn't see the static through GetMethod.
+/// </summary>
+public class TestStaticOverloadBase
+{
+    public string Echo(string text) => text;
+
+    public static string Echo(int number) => number.ToString(System.Globalization.CultureInfo.InvariantCulture);
+}
+
+/// <summary>
+/// Fixture for OperationIdentifierShould: inherits Echo, which is unique here but overloaded on its declaring type.
+/// </summary>
+public class TestStaticOverloadDerived : TestStaticOverloadBase
+{
+}
+
+/// <summary>
 /// Base for <see cref="TestHidingOperations"/>.
 /// </summary>
 public class TestHidingBase
