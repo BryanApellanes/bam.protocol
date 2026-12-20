@@ -153,7 +153,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 AccountChainBuilder builder = new AccountChainBuilder(laptop)
                     .Add(new AddDeviceOperation(phone.Key), laptop)
                     .Add(new AddDeviceOperation(browser.Key), phone)
-                    .Add(new AddRecoveryOperation(DomainTag, credential, CoseKeyFor(phone.DeviceKey)), browser)
+                    .Add(new AddRecoveryOperation(DomainTag, credential, CoseKeyFor(phone.DeviceKey)), phone)
                     .Add(new LinkOperation(DomainTag, HandleTag, Nonce), browser)
                     .Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), phone)
                     .Add(new MarkCompromisedOperation(laptop.Fingerprint, 1764460800), phone)
@@ -178,7 +178,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 because.ItsTrue("the account id is the genesis key's fingerprint", outcome.AccountIsGenesis);
                 because.ItsTrue($"the head is the last entry ({outcome.HeadSeq})", outcome.HeadSeq == 8);
                 because.ItsTrue("only the phone is current", outcome.OnlyPhone);
-                because.ItsTrue("a Software key added the recovery passkey and the link", outcome.Recoveries == 1 && outcome.Links == 1);
+                because.ItsTrue("the StrongBox phone added the recovery passkey and the Software browser the link", outcome.Recoveries == 1 && outcome.Links == 1);
                 because.ItsTrue($"the laptop is removed, compromised since the earlier mark, at the retiring seq ({outcome.Laptop})",
                     outcome.Laptop is { Kind: AccountKeyStatusKind.Removed, Role: AccountKeyRole.Device, Reason: AccountKeyRemovalReason.Compromised, CompromisedSince: 1764400000, RemovedSeq: 5, AddedSeq: 0 });
                 because.ItsTrue($"its request key follows it ({outcome.LaptopRequest})",
@@ -327,7 +327,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
     [UnitTest]
     public void RefuseWhatPartCChecksAndTheStructureLimits()
     {
-        When.A<AccountKeyChainVerifierShould>("verifies a passkey-signed entry, a reset, a passkey envelope from a device, an empty chain and chains over the limits",
+        When.A<AccountKeyChainVerifierShould>("verifies a passkey entry in a DER envelope, a reset, a passkey envelope from a device, an empty chain and chains over the limits",
             () => this,
             _ =>
             {
@@ -363,8 +363,8 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<LimitsOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"a passkey signer waits for part C ({outcome.Passkey})", outcome.Passkey == "NotYetSupported@1");
-                because.ItsTrue($"so does reset-devices ({outcome.Reset})", outcome.Reset == "NotYetSupported@1");
+                because.ItsTrue($"a passkey signer's entry in a DER envelope is refused ({outcome.Passkey})", outcome.Passkey == "WrongSignatureKind@1");
+                because.ItsTrue($"reset-devices waits for part C's delays ({outcome.Reset})", outcome.Reset == "NotYetSupported@1");
                 because.ItsTrue($"a device signature in a passkey envelope is refused ({outcome.WrongKind})", outcome.WrongKind == "WrongSignatureKind@1");
                 because.ItsTrue($"an empty chain is refused ({outcome.Empty})", outcome.Empty == "EmptyChain@-1");
                 because.ItsTrue($"a chain over the entry limit is refused ({outcome.TooMany})", outcome.TooMany == "TooManyEntries@-1");

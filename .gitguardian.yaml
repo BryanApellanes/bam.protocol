@@ -13,9 +13,11 @@ version: 2
 secret:
   ignored_paths:
     - spec/vectors/account-key-chain.json
+    - spec/vectors/account-key-chain-passkeys.json
     - spec/vectors/canonical-request.json
     - spec/vectors/content-signature.json
     - spec/vectors/der-raw.json
+    - spec/vectors/key-history.json
     - spec/vectors/keys.json
     - spec/vectors/messages.json
     - spec/vectors/request-proof.json

@@ -42,14 +42,17 @@ public sealed class AccountKeyChain
 /// <summary>
 /// Verifies an account key chain from genesis and folds it into an <see cref="AccountKeyState"/>
 /// (spec/account-key-chain.md, Verifying). For each entry, in order: the envelope and payload decode; the seq is its
-/// position; the account is the genesis key's fingerprint; prev is the hash of the envelope before; the signer is a
-/// current device key (never a request key); its DER signature verifies; then <see cref="AccountKeyFolder"/> applies the
-/// operation's rules. Genesis must name the level the host expects (<see cref="AccountKeyChainOptions.ExpectedLevel"/>,
-/// bam.protocol#235). Bad input never throws: everything about the chain comes back in the result.
+/// position; the account is the genesis key's fingerprint; prev is the hash of the envelope before. Then, for a device
+/// signer: it is a current device key (never a request key), its DER signature verifies, and <see cref="AccountKeyFolder"/>
+/// applies the operation's rules. For a recovery passkey: <see cref="AccountKeyPasskeyCheck"/> checks the WebAuthn
+/// assertion against the listed recovery and the level's <see cref="IRelyingPartyPolicy"/>, and
+/// <see cref="AccountKeyPasskeyFolder"/> applies what a passkey may do. Genesis must name the level the host expects
+/// (<see cref="AccountKeyChainOptions.ExpectedLevel"/>, bam.protocol#235). Bad input never throws: everything about the
+/// chain comes back in the result.
 /// <para>
-/// This part (bam.protocol#103 part B) covers device-signed entries. Passkey-signed entries and <c>reset-devices</c> are
-/// refused with <see cref="AccountKeyRefusal.NotYetSupported"/> until their rules land (part C), as do the head and fork
-/// rules for a push against a domain's accepted chain.
+/// Delayed entries (a passkey-signed <c>add-device</c>, and <c>reset-devices</c>) are refused with
+/// <see cref="AccountKeyRefusal.NotYetSupported"/> until part C's delays land (bam.protocol#253), and the head and fork rules
+/// for a push against a domain's accepted chain arrive with bam.protocol#252.
 /// </para>
 /// </summary>
 public sealed class AccountKeyChainVerifier
@@ -59,18 +62,38 @@ public sealed class AccountKeyChainVerifier
 
     private readonly AccountKeyChainOptions _options;
     private readonly IDetachedSignatureVerifier _signatures;
+    private readonly AccountKeyPasskeyCheck _passkeys;
 
-    /// <summary>A verifier with this level and these limits.</summary>
+    /// <summary>A verifier with this level and these limits, and no relying parties: every passkey-signed entry is refused
+    /// as <see cref="AccountKeyRefusal.RpIdNotAllowed"/> (<see cref="RelyingPartyPolicy.None"/>).</summary>
     /// <param name="options">The level and limits; checked here.</param>
     /// <param name="signatures">Verifies the device keys' DER signatures.</param>
     /// <exception cref="ArgumentOutOfRangeException">The level or a limit is out of range.</exception>
     public AccountKeyChainVerifier(AccountKeyChainOptions options, IDetachedSignatureVerifier signatures)
+        : this(options, signatures, RelyingPartyPolicy.None)
+    {
+    }
+
+    /// <summary>A verifier with this level, these limits and the level's relying parties.</summary>
+    /// <param name="options">The level and limits; checked here.</param>
+    /// <param name="signatures">Verifies the device keys' and passkeys' signatures.</param>
+    /// <param name="relyingParties">The RP ids and origins a recovery passkey may sign from at this level.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The level or a limit is out of range.</exception>
+    /// <exception cref="ArgumentException">The policy is for a different level from <see cref="AccountKeyChainOptions.ExpectedLevel"/>.</exception>
+    public AccountKeyChainVerifier(AccountKeyChainOptions options, IDetachedSignatureVerifier signatures, IRelyingPartyPolicy relyingParties)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(signatures);
+        ArgumentNullException.ThrowIfNull(relyingParties);
         options.Validate();
+        if (relyingParties.Level is ProcessModes policyLevel && policyLevel != options.ExpectedLevel)
+        {
+            throw new ArgumentException($"The relying-party policy is for {AccountKeyEntryCodec.LevelName(policyLevel)}; the verifier accepts {AccountKeyEntryCodec.LevelName(options.ExpectedLevel)} chains.", nameof(relyingParties));
+        }
+
         _options = options;
         _signatures = signatures;
+        _passkeys = new AccountKeyPasskeyCheck(relyingParties, signatures);
     }
 
     /// <summary>
@@ -122,9 +145,33 @@ public sealed class AccountKeyChainVerifier
                 return refused;
             }
 
-            if (entry.Signer.IsPasskey || entry.Operation is ResetDevicesOperation)
+            if (entry.Signer.IsPasskey)
             {
-                return Refuse(AccountKeyRefusal.NotYetSupported, position, "Passkey-signed entries and reset-devices are checked by rules that aren't here yet (bam.protocol#103 part C).");
+                if (state is null)
+                {
+                    return Refuse(AccountKeyRefusal.PasskeyCannotSign, position, "Genesis is signed by the device key it lists, never by a passkey.");
+                }
+
+                AccountKeyPasskeyResult checkedPasskey = _passkeys.Check(envelope.Value, entry, state);
+                if (checkedPasskey is AccountKeyPasskeyResult.Failed failed)
+                {
+                    return Refuse(failed.Code, position, failed.Message);
+                }
+
+                AccountKeyRuleBreak? passkeyBroken = AccountKeyPasskeyFolder.Apply(state, entry, ((AccountKeyPasskeyResult.Passed)checkedPasskey).Recovery);
+                if (passkeyBroken is not null)
+                {
+                    return Refuse(passkeyBroken.Code, position, passkeyBroken.Message);
+                }
+
+                prev = AccountKeyEnvelopeCodec.Hash(encoded);
+                state.Recorded(prev);
+                continue;
+            }
+
+            if (entry.Operation is ResetDevicesOperation)
+            {
+                return Refuse(AccountKeyRefusal.NotYetSupported, position, "reset-devices is checked by part C's delay rules, which aren't here yet (bam.protocol#253).");
             }
 
             AccountDeviceKey? signer = SignerOf(entry, state, position, out refused);

@@ -789,9 +789,10 @@ def account_key_chain():
     ]
 
     salt = hashlib.sha256(b'account salt rp').digest()[:16]
-    authenticator_data = hashlib.sha256(b'whoiam.is').digest() + b'\x01' + (0).to_bytes(4, 'big')
-    client_data = b'{"type":"webauthn.get","challenge":"' + b64url(hashlib.sha256(chain[0]['payload']).digest()).encode() + b'","origin":"https://www.whoiam.is"}'
-    webauthn_signature = der(*sign(recovery.d, authenticator_data + hashlib.sha256(client_data).digest()))
+    # UP and UV set, a dev origin and a low S, as part C requires (bam.protocol#251). The payload is still the genesis.
+    authenticator_data = hashlib.sha256(b'whoiam.is').digest() + b'\x05' + (0).to_bytes(4, 'big')
+    client_data = b'{"type":"webauthn.get","challenge":"' + b64url(hashlib.sha256(chain[0]['payload']).digest()).encode() + b'","origin":"https://dev.whoiam.is","crossOrigin":false}'
+    webauthn_signature = der(*low_s_sign(recovery.d, authenticator_data + hashlib.sha256(client_data).digest()))
 
     def status(fingerprint, kind, role, added, reason=None, since=None, removed=None):
         return {'fingerprint': fingerprint, 'kind': kind, 'role': role, 'addedSeq': added, 'reason': reason,
@@ -879,8 +880,10 @@ def account_key_chain():
             'malformed': [{'name': name, 'derHex': data.hex()} for name, data in malformed_chain_refs],
         },
         'webAuthnEnvelope': {
-            'note': 'The layout of a passkey-signed envelope. Only its encoding is pinned here; its rules arrive with '
-                    'bam.protocol#103 part C.',
+            'note': 'The byte layout of a passkey-signed (kind 2) envelope, and only that. Its signature is low-S, its '
+                    'flags are UP and UV and its origin is a dev one, but its payload is the genesis above, which a '
+                    'passkey may not sign (PasskeyCannotSign). Conforming passkey-signed entries, and one refused chain '
+                    'for each rule, are in account-key-chain-passkeys.json (bam.protocol#251).',
             'payloadText': chain[0]['payload'].decode(),
             'authenticatorDataBase64': b64(authenticator_data),
             'clientDataJsonBase64': b64(client_data),
@@ -892,6 +895,196 @@ def account_key_chain():
     })
     key_history(account, level, chain, refused, device_a, request_a, device_b, device_s, device_x, request_x, entry, device_fields)
     return {'account': account, 'device': device_b, 'request': request_b, 'entry': chain[1], 'chain_ref_der': chain_ref_der}
+
+
+def account_key_chain_passkeys():
+    """Passkey-signed entries (bam.protocol#251, part C slice C1): the WebAuthn envelope's one form and what a recovery
+    passkey may sign at once. Written to its own file so the device-key chain above stays byte for byte as it was."""
+    device_p, request_p = account_key('account passkey device p'), account_key('account passkey request p')
+    device_q, request_q = account_key('account passkey device q'), account_key('account passkey request q')
+    device_w, request_w = account_key('account passkey device w'), account_key('account passkey request w')
+    recovery = account_key('account passkey recovery')
+    stranger = account_key('account passkey stranger')
+    account = device_p.fingerprint()
+    rp_id, origin, level = 'whoiam.is', 'https://dev.whoiam.is', 'dev'
+    salt = hashlib.sha256(b'account passkey salt').digest()[:16]
+    rp_tag = hmac.new(salt, rp_id.encode(), hashlib.sha256).hexdigest()
+    credential = hashlib.sha256(b'account passkey credential').digest()[:16]
+    passkey_signer = 'passkey:' + rp_id + ':' + b64url(credential)
+    since_q = 1764633600
+    up_uv = 0x05
+
+    def device_fields(device, request, name, protection):
+        return [('device', b64url(device.spki)), ('request', b64url(request.spki)), ('name', name), ('protection', protection)]
+
+    def payload_of(seq, prev, op, fields, signer_line):
+        lines = ['account:' + account, 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
+        lines += [key + ':' + value for key, value in fields]
+        lines.append('signer:' + signer_line)
+        return account_payload(lines)
+
+    def made(seq, op, fields, signer_line, payload, envelope):
+        return {'seq': seq, 'op': op, 'signer': signer_line, 'fields': dict(fields), 'payload': payload,
+                'envelope': envelope, 'hash': hashlib.sha256(envelope).hexdigest()}
+
+    def device_entry(seq, prev, op, fields, signer):
+        payload = payload_of(seq, prev, op, fields, signer.fingerprint())
+        return made(seq, op, fields, signer.fingerprint(), payload, envelope_der(payload, der(*low_s_sign(signer.d, payload))))
+
+    def client_data_json(payload, kind='webauthn.get', challenge=None, client_origin=origin, cross_origin=False, extra=b''):
+        challenge = b64url(hashlib.sha256(payload).digest()) if challenge is None else challenge
+        return (b'{"type":"' + kind.encode() + b'","challenge":"' + challenge.encode() + b'","origin":"' + client_origin.encode()
+                + b'","crossOrigin":' + (b'true' if cross_origin else b'false') + extra + b'}')
+
+    def authenticator_data(rp_hash_of=rp_id, flags=up_uv, tail=b''):
+        return hashlib.sha256(rp_hash_of.encode()).digest() + bytes([flags]) + (0).to_bytes(4, 'big') + tail
+
+    def passkey_entry(seq, prev, op, fields, signer_line=passkey_signer, key=recovery, envelope_rp_id=rp_id, envelope_salt=salt,
+                      client=None, authenticator=None, high_s=False, padded=False, der_envelope=False):
+        payload = payload_of(seq, prev, op, fields, signer_line)
+        cdj = client(payload) if client else client_data_json(payload)
+        ad = authenticator if authenticator is not None else authenticator_data()
+        if der_envelope:
+            return made(seq, op, fields, signer_line, payload, envelope_der(payload, der(*low_s_sign(key.d, payload))))
+        r, s_ = low_s_sign(key.d, ad + hashlib.sha256(cdj).digest())
+        if high_s:
+            s_ = N - s_
+        signature = der(r, s_)
+        if padded:
+            minimal_r = der_integer(r)[2:]
+            padded_r = b'\x02' + bytes([len(minimal_r) + 1]) + b'\x00' + minimal_r
+            s_part = der_integer(s_)
+            signature = bytes([0x30, len(padded_r) + len(s_part)]) + padded_r + s_part
+        return made(seq, op, fields, signer_line, payload, envelope_webauthn(payload, ad, cdj, signature, envelope_rp_id, envelope_salt))
+
+    def run(steps):
+        """Builds a chain from (kind, op, fields, extra) steps; returns the made entries."""
+        out, prev = [], ''
+        for seq, (kind, op, fields, extra) in enumerate(steps):
+            e = device_entry(seq, prev, op, fields, extra) if kind == 'device' else passkey_entry(seq, prev, op, fields, **extra)
+            out.append(e)
+            prev = e['hash']
+        return out
+
+    recovery_fields = [('rptag', rp_tag), ('credential', b64url(credential)), ('cosekey', b64url(cose_ec2(recovery)))]
+    remove_q = [('fingerprint', device_q.fingerprint()), ('reason', 'compromised'), ('since', str(since_q))]
+    prefix = [
+        ('device', 'genesis', device_fields(device_p, request_p, 'Laptop', 'hardware') + [('level', level)], device_p),
+        ('device', 'add-device', device_fields(device_q, request_q, 'Phone', 'strongbox'), device_p),
+        ('device', 'add-device', device_fields(device_w, request_w, 'Browser', 'software'), device_q),
+        ('device', 'add-recovery', recovery_fields, device_q),
+    ]
+    steps = prefix + [
+        ('passkey', 'remove-device', remove_q, {}),
+        ('passkey', 'mark-compromised', [('fingerprint', device_q.fingerprint()), ('since', str(since_q - 3600))], {}),
+    ]
+    chain = run(steps)
+
+    def after_prefix(op, fields, **extra):
+        return [e['envelope'] for e in chain[:4]] + [passkey_entry(4, chain[3]['hash'], op, fields, **extra)['envelope']]
+
+    def device_after(count, op, fields, signer):
+        return [e['envelope'] for e in chain[:count]] + [device_entry(count, chain[count - 1]['hash'], op, fields, signer)['envelope']]
+
+    # An RSA key the COSE parser accepts (2048-bit odd modulus with the top bit set, e = 65537) but a recovery can't sign with.
+    modulus = bytearray(b''.join(hashlib.sha256(b'account passkey rsa ' + bytes([i])).digest() for i in range(8)))
+    modulus[0] |= 0x80
+    modulus[-1] |= 0x01
+    rsa_cose = bytes.fromhex('a4010303390100205901 00'.replace(' ', '')) + bytes(modulus) + bytes.fromhex('2143010001')
+
+    last_device = run([
+        ('device', 'genesis', device_fields(device_p, request_p, 'Laptop', 'hardware') + [('level', level)], device_p),
+        ('device', 'add-device', device_fields(device_q, request_q, 'Phone', 'strongbox'), device_p),
+        ('device', 'add-recovery', recovery_fields, device_q),
+        ('device', 'remove-device', [('fingerprint', device_p.fingerprint()), ('reason', 'retired'), ('since', '')], device_q),
+    ])
+    last_device_refused = [e['envelope'] for e in last_device] + [
+        passkey_entry(4, last_device[3]['hash'], 'remove-device', [('fingerprint', device_q.fingerprint()), ('reason', 'retired'), ('since', '')])['envelope']]
+
+    other_salt = hashlib.sha256(b'account passkey other salt').digest()[:16]
+    other_credential_signer = 'passkey:' + rp_id + ':' + b64url(hashlib.sha256(b'account passkey other credential').digest()[:16])
+    link_fields = [('domaintag', tag('account passkey domain', 'bamapps.net')), ('handletag', tag('account passkey handle', 'ada')),
+                   ('nonce', b64url(hashlib.sha256(b'account passkey nonce').digest()[:18]))]
+
+    refused = [
+        ('the high-S twin of the passkey signature', after_prefix('remove-device', remove_q, high_s=True), 'NonCanonicalSignature', 4),
+        ('a passkey signature integer with a needless leading zero', after_prefix('remove-device', remove_q, padded=True), 'NonCanonicalSignature', 4),
+        ('a passkey signature by a key that is not the recovery', after_prefix('remove-device', remove_q, key=stranger), 'BadSignature', 4),
+        ('the challenge of another payload', after_prefix('remove-device', remove_q,
+         client=lambda payload: client_data_json(payload, challenge=b64url(hashlib.sha256(b'another payload').digest()))), 'BadAssertion', 4),
+        ('an origin the dev level does not allow', after_prefix('remove-device', remove_q,
+         client=lambda payload: client_data_json(payload, client_origin='https://www.whoiam.is')), 'OriginNotAllowed', 4),
+        ('crossOrigin true', after_prefix('remove-device', remove_q, client=lambda payload: client_data_json(payload, cross_origin=True)), 'BadAssertion', 4),
+        ('the type webauthn.create', after_prefix('remove-device', remove_q, client=lambda payload: client_data_json(payload, kind='webauthn.create')), 'BadAssertion', 4),
+        ('a repeated origin member', after_prefix('remove-device', remove_q,
+         client=lambda payload: client_data_json(payload, extra=b',"origin":"https://evil.example"')), 'BadAssertion', 4),
+        ('clientDataJSON that is not UTF-8', after_prefix('remove-device', remove_q,
+         client=lambda payload: client_data_json(payload, extra=b',"x":"\xff"')), 'BadAssertion', 4),
+        ('an rpIdHash for another RP id', after_prefix('remove-device', remove_q, authenticator=authenticator_data(rp_hash_of='bamapps.net')), 'BadAssertion', 4),
+        ('UV clear', after_prefix('remove-device', remove_q, authenticator=authenticator_data(flags=0x01)), 'BadAssertion', 4),
+        ('UP clear', after_prefix('remove-device', remove_q, authenticator=authenticator_data(flags=0x04)), 'BadAssertion', 4),
+        ('AT set on an assertion', after_prefix('remove-device', remove_q, authenticator=authenticator_data(flags=up_uv | 0x40)), 'BadAssertion', 4),
+        ('an extension block that is not a CBOR map', after_prefix('remove-device', remove_q, authenticator=authenticator_data(flags=up_uv | 0x80, tail=b'\x01')), 'BadAssertion', 4),
+        ('a salt that misses the recovery tag', after_prefix('remove-device', remove_q, envelope_salt=other_salt), 'RpTagMismatch', 4),
+        ('an envelope RP id that differs from the signer line', after_prefix('remove-device', remove_q, envelope_rp_id='bamapps.net'), 'BadAssertion', 4),
+        ('an RP id the level does not allow', after_prefix('remove-device', remove_q,
+         signer_line='passkey:example.com:' + b64url(credential), envelope_rp_id='example.com'), 'RpIdNotAllowed', 4),
+        ('a credential that is not a listed recovery', after_prefix('remove-device', remove_q, signer_line=other_credential_signer), 'UnknownRecovery', 4),
+        ('a passkey signer in a DER envelope', after_prefix('remove-device', remove_q, der_envelope=True), 'WrongSignatureKind', 4),
+        ('a passkey removes the last current device', last_device_refused, 'PasskeyCannotRemoveLastDevice', 4),
+        ('a passkey removes a key that is not current', after_prefix('remove-device', [('fingerprint', stranger.fingerprint()), ('reason', 'retired'), ('since', '')]),
+         'UnknownKey', 4),
+        ('a passkey marks a current key compromised', after_prefix('mark-compromised', [('fingerprint', device_q.fingerprint()), ('since', str(since_q))]),
+         'UnknownKey', 4),
+        ('a passkey signs link', after_prefix('link', link_fields), 'PasskeyCannotSign', 4),
+        ('a passkey signs add-recovery', after_prefix('add-recovery', [('rptag', tag('account passkey other rp', rp_id)), ('credential', b64url(credential)),
+                                                                      ('cosekey', b64url(cose_ec2(stranger)))]), 'PasskeyCannotSign', 4),
+        ('a passkey signs remove-recovery', after_prefix('remove-recovery', [('rptag', rp_tag), ('credential', b64url(credential))]), 'PasskeyCannotSign', 4),
+        ('a passkey signs add-device, a delayed entry not yet supported', after_prefix('add-device', device_fields(stranger, request_w, 'Tablet', 'hardware')),
+         'NotYetSupported', 4),
+        ('a Software key signs add-recovery', device_after(3, 'add-recovery', recovery_fields, device_w), 'SoftwareKeyCannotChangeRecovery', 3),
+        ('a Software key signs remove-recovery', device_after(4, 'remove-recovery', [('rptag', rp_tag), ('credential', b64url(credential))], device_w),
+         'SoftwareKeyCannotChangeRecovery', 4),
+        ('an RS256 recovery key', device_after(3, 'add-recovery', [('rptag', rp_tag), ('credential', b64url(credential)), ('cosekey', b64url(rsa_cose))], device_q),
+         'UnsupportedRecoveryKey', 3),
+    ]
+
+    def status(fingerprint, kind, role, added, reason=None, since=None, removed=None):
+        return {'fingerprint': fingerprint, 'kind': kind, 'role': role, 'addedSeq': added, 'reason': reason,
+                'compromisedSince': since, 'removedSeq': removed}
+
+    write('account-key-chain-passkeys.json', {
+        'description': 'Passkey-signed account key chain entries (bam.protocol#251; spec/account-key-chain.md, "Passkey-signed entries"). '
+                       'Verify the chain, and every refused chain, as a dev chain with the relying-party policy below: the '
+                       'chain verifies to the state given, and each refused chain is refused with the code and position given. '
+                       'A WebAuthn envelope has one form: its signature is low-S strict DER over authenticatorData || '
+                       'SHA-256(clientDataJSON), its challenge is base64url SHA-256 of the payload, and HMAC-SHA256(salt, RP id) '
+                       'is the listed recovery\'s rptag. The keys are test keys, as in account-key-chain.json.',
+        'relyingPartyPolicy': {'level': level, 'relyingParties': [{'rpId': rp_id, 'origins': [origin]}]},
+        'keys': [{'name': key.name, 'privateScalarHex': b32(key.d).hex(), 'spkiBase64Url': b64url(key.spki), 'fingerprint': key.fingerprint()}
+                 for key in (device_p, request_p, device_q, request_q, device_w, request_w, recovery, stranger)],
+        'recovery': {'rpId': rp_id, 'rpTag': rp_tag, 'saltHex': salt.hex(), 'credentialBase64Url': b64url(credential),
+                     'coseKeyBase64Url': b64url(cose_ec2(recovery)), 'origin': origin},
+        'accountId': account,
+        'level': level,
+        'chain': [{'seq': e['seq'], 'op': e['op'], 'signer': e['signer'], 'fields': e['fields'],
+                   'payloadText': e['payload'].decode(), 'envelopeBase64': b64(e['envelope']), 'hash': e['hash']} for e in chain],
+        'state': {
+            'level': level,
+            'headSeq': len(chain) - 1,
+            'headHash': chain[-1]['hash'],
+            'currentDevices': sorted([device_p.fingerprint(), device_w.fingerprint()]),
+            'recoveries': [{'rpTag': rp_tag, 'credentialBase64Url': b64url(credential)}],
+            'keyStatus': [
+                status(device_p.fingerprint(), 'Current', 'Device', 0),
+                status(device_q.fingerprint(), 'Removed', 'Device', 1, 'Compromised', since_q - 3600, 4),
+                status(request_q.fingerprint(), 'Removed', 'Request', 1, 'Compromised', since_q - 3600, 4),
+                status(device_w.fingerprint(), 'Current', 'Device', 2),
+            ],
+        },
+        'refusedChains': [{'name': name, 'envelopesBase64': [b64(e) for e in envelopes], 'refusal': code, 'seq': seq}
+                          for name, envelopes, code, seq in refused],
+    })
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1470,3 +1663,4 @@ if __name__ == '__main__':
     request_proofs_v2()
     messages()
     content_signature(account_key_chain())
+    account_key_chain_passkeys()
