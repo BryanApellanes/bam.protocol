@@ -428,6 +428,213 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void NeverReplayAChainThatReachesTheSeqPastCacheFor()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 7 with CacheFor shorter than RefetchAfter, then asks for seq 4 after CacheFor; and looks up twice with CacheFor zero",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { CacheFor = TimeSpan.FromSeconds(5) });
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(10));
+                AccountChainLookup later = source.LookupAsync(accountId, 4, CancellationToken.None).GetAwaiter().GetResult();
+
+                ScriptedRepository uncached = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                HttpAccountChainSource noCache = KeyHistoryFixture.Source(uncached, clock, new HttpAccountChainSourceOptions { CacheFor = TimeSpan.Zero });
+                noCache.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                noCache.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new CacheForOutcome(later, repository.Seen.Count, uncached.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<CacheForOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"past CacheFor, within RefetchAfter, a chain that reaches seq 4 isn't replayed: the reader asks and gets head 9 ({outcome.Later})", outcome.Later is AccountChainLookup.Found { FromCache: false, State.HeadSeq: 9 });
+                because.ItsTrue($"the repository was asked twice ({outcome.Requests})", outcome.Requests == 2);
+                because.ItsTrue($"with CacheFor zero every lookup asks ({outcome.UncachedRequests})", outcome.UncachedRequests == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void EndTheReplayWhenTheClockStepsBack()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 7, replays a seq 9 lookup, then the clock steps back a second",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                int beforeStep = repository.Seen.Count;
+                clock.Advance(TimeSpan.FromSeconds(-1));
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new StepBackOutcome(beforeStep, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<StepBackOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"before the step the seq 9 lookup was replayed ({outcome.BeforeStep} requests)", outcome.BeforeStep == 1);
+                because.ItsTrue($"after it the reader asks again rather than replaying for longer ({outcome.AfterStep} requests)", outcome.AfterStep == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReplayARefusalUntilRefetchAfter()
+    {
+        When.A<HttpAccountChainSourceShould>("gets another account's document, looks up again, then again after RefetchAfter",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.OtherAccountDocument()))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
+                AccountChainLookup first = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup replayed = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                int requestsWithin = repository.Seen.Count;
+                clock.Advance(new HttpAccountChainSourceOptions().RefetchAfter);
+                AccountChainLookup later = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new RefusalReplayOutcome(first, replayed, requestsWithin, later, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<RefusalReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the document is refused ({outcome.First})", outcome.First is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.WrongAccount });
+                because.ItsTrue($"the same refusal is replayed ({outcome.Replayed})", outcome.Replayed is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.WrongAccount });
+                because.ItsTrue($"without asking ({outcome.RequestsWithin} requests)", outcome.RequestsWithin == 1);
+                because.ItsTrue($"after RefetchAfter the reader asks and gets head 9 ({outcome.Later}, {outcome.RequestsAfter} requests)", outcome.Later is AccountChainLookup.Found { FromCache: false, State.HeadSeq: 9 } && outcome.RequestsAfter == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReplayAnUnavailableAnswerWithTheCachedChainOnlyWhenItReachesTheSeq()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 9, lets it age, loses the repository, then asks for seq 9 twice and seq 10",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => null);
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup asked = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup replayed = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup beyond = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                return new UnavailableReplayOutcome(asked, replayed, beyond, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<UnavailableReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the failed fetch falls back to head 9 ({outcome.Asked})", outcome.Asked is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"the replay does too ({outcome.Replayed})", outcome.Replayed is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"a seq past it is unavailable ({outcome.Beyond})", outcome.Beyond is AccountChainLookup.Unavailable);
+                because.ItsTrue($"with no request after the failed one ({outcome.Requests})", outcome.Requests == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AskEveryTimeWhenTheIntervalsAreZero()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 7 and asks for seq 9 three times with RefetchAfter zero, and looks an unknown account up three times with NotFoundFor zero",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository chains = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                HttpAccountChainSource noReplay = KeyHistoryFixture.Source(chains, clock, new HttpAccountChainSourceOptions { RefetchAfter = TimeSpan.Zero });
+                noReplay.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                for (int i = 0; i < 3; i++)
+                {
+                    noReplay.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                }
+
+                ScriptedRepository missing = new ScriptedRepository().Then(_ => KeyHistoryFixture.Status(HttpStatusCode.NotFound));
+                HttpAccountChainSource noNegative = KeyHistoryFixture.Source(missing, clock, new HttpAccountChainSourceOptions { NotFoundFor = TimeSpan.Zero });
+                for (int i = 0; i < 3; i++)
+                {
+                    noNegative.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                }
+
+                return new ZeroIntervalOutcome(chains.Seen.Count, missing.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<ZeroIntervalOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"with RefetchAfter zero each seq 9 lookup asks ({outcome.ChainRequests} requests)", outcome.ChainRequests == 4);
+                because.ItsTrue($"with NotFoundFor zero each lookup asks ({outcome.NotFoundRequests} requests)", outcome.NotFoundRequests == 3);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void PassAnUnexpectedExceptionToEveryWaiterAndAskAgainAfter()
+    {
+        When.A<HttpAccountChainSourceShould>("shares a fetch between two lookups, the handler throws InvalidOperationException, then a third lookup comes",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                GatedRepository repository = new GatedRepository();
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), new Bam.Encryption.DetachedSignatureVerifier(), new HttpAccountChainSourceOptions(), new ManualClock(Start));
+                Task<AccountChainLookup> first = source.LookupAsync(accountId, 0, CancellationToken.None);
+                repository.WaitForRequest();
+                Task<AccountChainLookup> second = source.LookupAsync(accountId, 0, CancellationToken.None);
+                repository.Fail(0, new InvalidOperationException("handler broke"));
+                bool firstThrew = Throws(first);
+                bool secondThrew = Throws(second);
+                Task<AccountChainLookup> third = source.LookupAsync(accountId, 0, CancellationToken.None);
+                repository.WaitForRequest();
+                repository.Answer(1, KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                return new FaultOutcome(firstThrew, secondThrew, third.GetAwaiter().GetResult(), repository.Arrived);
+            })
+            .TheTest
+            .ShouldPass<FaultOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the lookup that asked gets the exception", outcome.FirstThrew);
+                because.ItsTrue("so does the one that joined it", outcome.SecondThrew);
+                because.ItsTrue($"the slot is cleared and nothing is remembered, so the next lookup asks and gets head 9 ({outcome.Third}, {outcome.Requests} requests)", outcome.Third is AccountChainLookup.Found { FromCache: false, State.HeadSeq: 9 } && outcome.Requests == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static bool Throws(Task<AccountChainLookup> lookup)
+    {
+        try
+        {
+            lookup.GetAwaiter().GetResult();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    [UnitTest]
     public void RememberA404ForNotFoundFor()
     {
         When.A<HttpAccountChainSourceShould>("looks an unknown account up fifty times, then again after NotFoundFor",
@@ -793,6 +1000,18 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     private sealed record SharedFailureOutcome(AccountChainLookup Reaching, AccountChainLookup Beyond, AccountChainLookup Replayed, int Requests);
 
     private sealed record LowerBoundOutcome(AccountChainLookup WithinCacheFor, AccountChainLookup Later, AccountKeyStatus? After, int Requests);
+
+    private sealed record CacheForOutcome(AccountChainLookup Later, int Requests, int UncachedRequests);
+
+    private sealed record StepBackOutcome(int BeforeStep, int AfterStep);
+
+    private sealed record RefusalReplayOutcome(AccountChainLookup First, AccountChainLookup Replayed, int RequestsWithin, AccountChainLookup Later, int RequestsAfter);
+
+    private sealed record UnavailableReplayOutcome(AccountChainLookup Asked, AccountChainLookup Replayed, AccountChainLookup Beyond, int Requests);
+
+    private sealed record ZeroIntervalOutcome(int ChainRequests, int NotFoundRequests);
+
+    private sealed record FaultOutcome(bool FirstThrew, bool SecondThrew, AccountChainLookup Third, int Requests);
 
     private sealed record ThrottleOutcome(bool AllCached, int RequestsWithin, int RequestsAfter);
 

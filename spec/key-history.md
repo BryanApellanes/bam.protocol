@@ -141,7 +141,9 @@ chooses both the account id and the seq (bam.protocol#260):
   for the others, within the fetch timeout.
 - For a short interval after the repository answers about an account (default 15 seconds), the reader
   answers that account again without asking. A lookup for a seq past the head it was just served gets
-  that head, which the verifier finds has no entry at the seq. A lookup after an error gets the cached
+  that head, which the verifier finds has no entry at the seq. A cached chain that reaches the seq is
+  never answered this way once it is past the freshness window, so the interval never delays seeing a
+  removal. A lookup after an error gets the cached
   chain if it reaches the seq, and otherwise *unavailable*. One after a refused document gets the same
   refusal. A new entry is seen within the interval of being published.
 - After a `404`, the reader answers not found for that account without asking for a longer interval

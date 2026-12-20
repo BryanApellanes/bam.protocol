@@ -241,9 +241,11 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <summary>
     /// Answers without asking the repository when it was asked about this account within the last
     /// <see cref="HttpAccountChainSourceOptions.RefetchAfter"/> (<see cref="HttpAccountChainSourceOptions.NotFoundFor"/>
-    /// after a 404): with the chain cached now when the repository's answer was a chain, otherwise with the same answer it
-    /// gave (an unavailable answer still falls back to a cached chain that reaches the seq). Null means ask. Called under
-    /// the gate.
+    /// after a 404). After a chain, only a lookup for a seq past the cached head is replayed, with the cached chain (which
+    /// has no entry at that seq, so nothing verifies against it). A cached chain that reaches the seq only gets here once
+    /// it is older than <see cref="HttpAccountChainSourceOptions.CacheFor"/>, and then the lookup asks, so the replay never
+    /// stretches CacheFor (bam.protocol#261). After a refusal the same refusal is replayed, and after an error the cached
+    /// chain is used when it reaches the seq, as <see cref="Fallback"/> would. Null means ask. Called under the gate.
     /// </summary>
     private AccountChainLookup? Replay(string accountId, CachedChain? cached, long minimumHeadSeq, DateTimeOffset now)
     {
@@ -262,7 +264,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         return asked.Miss switch
         {
-            null => cached is null ? null : new AccountChainLookup.Found(cached.Chain, cached.State, true),
+            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? new AccountChainLookup.Found(cached.Chain, cached.State, true) : null,
             AccountChainLookup.Unavailable unavailable => cached is not null && cached.State.HeadSeq >= minimumHeadSeq
                 ? new AccountChainLookup.Found(cached.Chain, cached.State, true)
                 : unavailable,
@@ -340,7 +342,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
     /// <summary>
     /// Decides what a verified chain does to the cache, against the entry that is cached now rather than the one the
-    /// lookup started with, so overlapping lookups can't rewind it. A chain that extends the cached one (or the same
+    /// fetch started with. Fetches for one account don't overlap (they share one request), so this is defence in depth: a
+    /// later change that lets them overlap still can't rewind the cache. A chain that extends the cached one (or the same
     /// chain, on a 304) replaces it; a chain the cached one extends is answered with the cached one, which is left as
     /// it is; a chain that differs at or below either head is <see cref="AccountChainLookupRefusal.Rewound"/>.
     /// </summary>
@@ -365,8 +368,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     }
 
     /// <summary>
-    /// Answers a lookup the repository couldn't, from the chain cached now (not the one the lookup started with, which an
-    /// overlapping lookup may since have extended) when it reaches the seq asked for.
+    /// Answers a lookup the repository couldn't, from the chain cached now when it reaches the seq asked for. Reading the
+    /// cache now rather than when the fetch started is defence in depth, as in <see cref="Settle"/>.
     /// </summary>
     private AccountChainLookup Fallback(string accountId, long minimumHeadSeq, string message)
     {

@@ -186,6 +186,15 @@ internal sealed class GatedRepository : HttpMessageHandler
         }
     }
 
+    /// <summary>Fails the request that arrived in position <paramref name="index"/> with <paramref name="exception"/>.</summary>
+    internal void Fail(int index, Exception exception)
+    {
+        lock (_pending)
+        {
+            _pending[index].SetException(exception);
+        }
+    }
+
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         TaskCompletionSource<HttpResponseMessage> answer = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
