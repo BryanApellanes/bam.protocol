@@ -23,7 +23,7 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
             {
                 using Family family = new Family();
                 AccountChainBuilder held = family.Held();
-                AccountChainBuilder longer = family.Held().Add(Link("longer"), family.Laptop);
+                AccountChainBuilder longer = held.Fork(held.Envelopes.Count).Add(Link("longer"), family.Laptop);
                 AccountKeyChainPush judge = family.Judge();
                 return new LengthOutcome(
                     Describe(judge.Judge(held.Chain, held.Chain)),
