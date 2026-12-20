@@ -47,6 +47,10 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 | `SecretExchange` | Legacy secret exchange via AES-encrypted cipher (deprecated). |
 | `ISecretExchange` | Deprecated interface for AES-based secret sharing between server and client. |
 | `AccountChainRef` / `AccountChainRefCodec` | The `chainRef` X.509 extension: which account key chain entry listed a certificate's key (`spec/account-key-chain.md`, "chainRef"). `AccountKeyState.ResolveChainRef` checks one against a verified chain. |
+| `KeyHistoryDocument` / `KeyHistoryDocumentCodec` | An account's published key history at one level: the chain's envelopes plus a display projection of every key's status (`spec/key-history.md`, bam.protocol#124). |
+| `KeyHistoryProjection` | Builds a `KeyHistoryDocument` from a verified chain; `Agrees` checks a received document against the projection of its own envelopes. |
+| `HttpAccountChainSource` / `RepositoryLevel` | Reads documents from a level's key repository, re-verifies them from genesis, refuses another level, a disagreeing projection or a rewound chain, and caches by `chainRef` seq and `ETag`. Registered with `AddAccountChainSource(level)`. |
+| `IAccountKeyChainSource` | Where a verifier gets an account's chain (`Bam.Protocol.ContentSignatures`; moved from socialkeyinfrastructure.io's library). |
 | `IOidProvider` / `OidProvider` / `PenOidProvider` | OIDs under an IANA private enterprise number: `GetIdentifier(arcs)` gives `1.3.6.1.4.1.<PEN>.<arcs>`. Namespace `Bam.Protocol.Profile`. |
 | `ThreeHeadzPen` / `ThreeHeadzPenOidProvider` | The Three Headz PEN (64015) and its provider. Every bam OID is registered in `spec/oids.md`. |
 

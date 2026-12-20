@@ -425,13 +425,7 @@ public static class AccountKeyEntryCodec
             return null;
         }
 
-        DeviceKeyProtection? parsedProtection = protection switch
-        {
-            "software" => DeviceKeyProtection.Software,
-            "hardware" => DeviceKeyProtection.Hardware,
-            "strongbox" => DeviceKeyProtection.StrongBox,
-            _ => null,
-        };
+        DeviceKeyProtection? parsedProtection = ProtectionFromName(protection);
         if (parsedProtection is null)
         {
             problem = "protection is not software, hardware or strongbox.";
@@ -616,7 +610,8 @@ public static class AccountKeyEntryCodec
 
     private static bool CredentialInForm(byte[] credentialId) => credentialId.Length is > 0 and <= MaximumCredentialIdBytes;
 
-    private static string ReasonName(AccountKeyRemovalReason reason) => reason == AccountKeyRemovalReason.Compromised ? "compromised" : "retired";
+    /// <summary>The name a removal reason has on a <c>reason:</c> line, and in a key history document.</summary>
+    internal static string ReasonName(AccountKeyRemovalReason reason) => reason == AccountKeyRemovalReason.Compromised ? "compromised" : "retired";
 
     /// <summary>The name a level has on genesis's <c>level:</c> line: <c>dev</c>, <c>test</c> or <c>prod</c>.</summary>
     /// <param name="level">The level.</param>
@@ -652,12 +647,22 @@ public static class AccountKeyEntryCodec
         _ => string.Empty,
     };
 
-    private static string ProtectionName(DeviceKeyProtection protection) => protection switch
+    /// <summary>The name a protection has on a <c>protection:</c> line, and in a key history document.</summary>
+    internal static string ProtectionName(DeviceKeyProtection protection) => protection switch
     {
         DeviceKeyProtection.Software => "software",
         DeviceKeyProtection.Hardware => "hardware",
         DeviceKeyProtection.StrongBox => "strongbox",
         _ => throw new ArgumentOutOfRangeException(nameof(protection), protection, "Not a protection."),
+    };
+
+    /// <summary>The protection a <c>protection:</c> value names, in its one spelling; null for anything else.</summary>
+    internal static DeviceKeyProtection? ProtectionFromName(string name) => name switch
+    {
+        "software" => DeviceKeyProtection.Software,
+        "hardware" => DeviceKeyProtection.Hardware,
+        "strongbox" => DeviceKeyProtection.StrongBox,
+        _ => null,
     };
 
     /// <summary>Reads <c>key:value</c> lines in order, remembering the first line that isn't the one expected.</summary>
