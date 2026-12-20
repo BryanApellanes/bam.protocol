@@ -12,10 +12,11 @@ public sealed class HttpAccountChainSourceOptions
     /// <summary>
     /// How long after asking the repository about an account the source answers again without asking, when the cached
     /// chain doesn't settle the lookup on its own: a lookup for a seq past the head the repository just served gets that
-    /// head, and one after an error or a refused document gets the same answer. A cached chain that reaches the seq is
-    /// never replayed past <see cref="CacheFor"/>, so this never delays seeing a removal. It keeps a caller who names a
-    /// seq past the head from forcing one fetch per lookup (bam.protocol#260); a new entry is seen within this long of
-    /// being published.
+    /// head, and one after an error or a refused document gets the same answer. After a chain answer, a cached chain that
+    /// reaches the seq is never replayed past <see cref="CacheFor"/>. After an error, a cached chain that reaches the seq
+    /// is served for up to this long without asking, even past <see cref="CacheFor"/>, so a repository error can delay
+    /// seeing a removal by up to this long. It keeps a caller who names a seq past the head from forcing one fetch per
+    /// lookup (bam.protocol#260); a new entry is seen within this long of being published.
     /// At most <see cref="MaximumReplayInterval"/>; zero turns it off. Default 15 seconds.
     /// </summary>
     public TimeSpan RefetchAfter { get; init; } = TimeSpan.FromSeconds(15);
