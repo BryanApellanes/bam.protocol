@@ -82,6 +82,32 @@ public class SkipContentCertificateRulesShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void VerifyThroughASourceThatIgnoresTheSeq()
+    {
+        When.A<SkipContentCertificateRulesShould>("verifies the first valid vector through a source that only implements the lookup without a seq",
+            () => this,
+            _ =>
+            {
+                using JsonDocument content = LoadVectors("content-signature.json");
+                using JsonDocument chain = LoadVectors("account-key-chain.json");
+                AccountKeyChain envelopes = new AccountKeyChain(chain.RootElement.GetProperty("chain").EnumerateArray().Select(entry => Bytes(entry, "envelopeBase64")).ToList());
+                SeqlessChainSource source = new SeqlessChainSource(envelopes);
+                JsonElement vector = content.RootElement.GetProperty("valid")[0];
+                ContentSignatureResult result = Verify(new SkipContentCertificateRules(source, new NoTrustedReceipts(), new DetachedSignatureVerifier(), VectorLevelOptions()),
+                    Bytes(vector, "contentBase64"), Bytes(vector, "envelopeBase64"));
+                return new SeqlessOutcome(result.Refusal, source.Calls);
+            })
+            .TheTest
+            .ShouldPass<SeqlessOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the signature verifies ({outcome.Refusal})", outcome.Refusal == ContentSignatureRefusal.None);
+                because.ItsTrue($"the interface's default sends the rules' seq lookup to the overload without a seq, once ({outcome.Calls})", outcome.Calls == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseEachProcessCertificateTheVectorsRefuse()
     {
         When.A<SkipContentCertificateRulesShould>("checks each processCertificatesRefused vector in the process certificate's place",
@@ -833,6 +859,25 @@ public class SkipContentCertificateRulesShould : UnitTestMenuContainer
         }
     }
 
+    /// <summary>A source written before the seq overload existed: it implements only the lookup without a seq (bam.protocol#261).</summary>
+    private sealed class SeqlessChainSource : IAccountKeyChainSource
+    {
+        private readonly AccountKeyChain _chain;
+
+        public SeqlessChainSource(AccountKeyChain chain)
+        {
+            _chain = chain;
+        }
+
+        public int Calls { get; private set; }
+
+        public Task<AccountKeyChain?> FindAsync(string accountId, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult<AccountKeyChain?>(_chain);
+        }
+    }
+
     private sealed class FixedReceiptTime : IContentReceiptTimes
     {
         private readonly DateTimeOffset _time;
@@ -846,6 +891,8 @@ public class SkipContentCertificateRulesShould : UnitTestMenuContainer
     }
 
     private sealed record VectorOutcome(int Count, string[] Problems);
+
+    private sealed record SeqlessOutcome(ContentSignatureRefusal Refusal, int Calls);
 
     private sealed record ChainSourceOutcome(ContentSignatureRefusal Refusal, long[] MinimumHeadSeqs, int CallsWithoutSeq);
 
