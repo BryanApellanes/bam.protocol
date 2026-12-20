@@ -584,6 +584,14 @@
     {
       "name": "a level on add-device",
       "payloadText": "BAM-ACCOUNT-KEY-1\naccount:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837\nseq:1\nprev:29109fc76561fda00977dc882b6c6f90e435d8fdd05873525c18a7e1cf351bd6\nop:add-device\ndevice:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMdiKf1GefO1i7pPj-2AlfoHtTt87d6nTw6Wqj9wD_kuY7Z1beJjqHWNLDR7XVWCSYnRojEL-l4ZGpXVcBL6gfQ\nrequest:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFgKVGib0jttHmEtMGS5nnOj1b2uzK2GXcUiVYSFvFjuqxKygmZnmkElKcAXoiLdNJ5iAJgtQYqPFrsRVB80b3w\nname:Phone\nprotection:strongbox\nlevel:dev\nsigner:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837"
+    },
+    {
+      "name": "a level before protection",
+      "payloadText": "BAM-ACCOUNT-KEY-1\naccount:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837\nseq:0\nprev:\nop:genesis\ndevice:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE_Hr_u0pZNRBfUlWQbKL1F4CpMLcF7KLNFniygekAOahU9hVdWhViQW62DxuNFWdTINiQrQ050ILTlQVZzueMaQ\nrequest:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESD5PeGy6s08aLaEa8xl65EktWdFnTm_q50zIHJxXdiI77GISxoCoC9_L8grhRV5KrQqvGX_KKifRQnK8WDTTIA\nname:Laptop\nlevel:dev\nprotection:hardware\nsigner:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837"
+    },
+    {
+      "name": "a level written twice",
+      "payloadText": "BAM-ACCOUNT-KEY-1\naccount:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837\nseq:0\nprev:\nop:genesis\ndevice:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE_Hr_u0pZNRBfUlWQbKL1F4CpMLcF7KLNFniygekAOahU9hVdWhViQW62DxuNFWdTINiQrQ050ILTlQVZzueMaQ\nrequest:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESD5PeGy6s08aLaEa8xl65EktWdFnTm_q50zIHJxXdiI77GISxoCoC9_L8grhRV5KrQqvGX_KKifRQnK8WDTTIA\nname:Laptop\nprotection:hardware\nlevel:dev\nlevel:dev\nsigner:df49599f403100c50c563c27e66a16c7c0e763596fcc66dd9973c0863fd2a837"
     }
   ],
   "malformedEnvelopes": [

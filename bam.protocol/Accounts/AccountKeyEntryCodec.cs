@@ -639,6 +639,11 @@ public static class AccountKeyEntryCodec
         _ => null,
     };
 
+    /// <summary>Whether a level is one the codec writes: dev, test or prod. The one definition the options check too.</summary>
+    /// <param name="level">The level.</param>
+    /// <returns>True for dev, test and prod.</returns>
+    internal static bool IsLevel(ProcessModes level) => LevelNameOrEmpty(level).Length != 0;
+
     private static string LevelNameOrEmpty(ProcessModes level) => level switch
     {
         ProcessModes.Dev => "dev",

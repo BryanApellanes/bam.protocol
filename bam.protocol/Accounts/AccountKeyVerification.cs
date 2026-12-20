@@ -131,13 +131,13 @@ public sealed class AccountKeyChainOptions
     public int MaximumEnvelopeBytes { get; init; } = AccountKeyEnvelopeCodec.MaximumEnvelopeBytes;
 
     /// <summary>
-    /// Throws when a limit is out of range.
+    /// Throws when the expected level or a limit is out of range.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The level isn't dev, test or prod, a limit is below 1, or the
     /// envelope limit is above the codec's.</exception>
     public void Validate()
     {
-        if (!Enum.IsDefined(ExpectedLevel))
+        if (!AccountKeyEntryCodec.IsLevel(ExpectedLevel))
         {
             throw new ArgumentOutOfRangeException(nameof(ExpectedLevel), ExpectedLevel, "Must be dev, test or prod.");
         }

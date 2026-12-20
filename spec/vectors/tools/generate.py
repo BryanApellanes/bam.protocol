@@ -775,6 +775,8 @@ def account_key_chain():
         ('a level in upper case', genesis_payload.replace('\nlevel:dev\n', '\nlevel:Dev\n')),
         ('an empty level', genesis_payload.replace('\nlevel:dev\n', '\nlevel:\n')),
         ('a level on add-device', chain[1]['payload'].decode().replace('\nprotection:strongbox\n', '\nprotection:strongbox\nlevel:dev\n')),
+        ('a level before protection', genesis_payload.replace('\nprotection:hardware\nlevel:dev\n', '\nlevel:dev\nprotection:hardware\n')),
+        ('a level written twice', genesis_payload.replace('\nlevel:dev\n', '\nlevel:dev\nlevel:dev\n')),
     ]
 
     genesis_envelope = chain[0]['envelope']
