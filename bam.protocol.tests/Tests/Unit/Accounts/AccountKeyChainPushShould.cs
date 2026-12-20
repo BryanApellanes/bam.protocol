@@ -205,6 +205,145 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void SettleAForkTheHeldBranchOpenedByRemovingThePushedSigner()
+    {
+        When.A<AccountKeyChainPushShould>("holds the phone removing the laptop at seq 3, and gets the laptop's seq 3 with the shared passkey's settle",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder held = family.Start().Add(new RemoveDeviceOperation(family.Laptop.Fingerprint, AccountKeyRemovalReason.Compromised, Since), family.Phone);
+                AccountChainBuilder pushed = family.Start().Add(Link("owner's laptop"), family.Laptop).AddPasskey(new SettleOperation(3, family.HeldHash(held)), family.Passkey);
+                return Describe(family.Judge().Judge(held.Chain, pushed.Chain));
+            })
+            .TheTest
+            .ShouldPass<string>((because, _, result) =>
+            {
+                because.ItsTrue($"the passkey's settle is looked at before the removed laptop's conflict ({result})", result == "Settled@3");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LetTheFirstSettleWin()
+    {
+        When.A<AccountKeyChainPushShould>("holds a branch settled by one shared passkey, and gets the discarded branch settled by a second shared passkey",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                using TestRecoveryPasskey second = new TestRecoveryPasskey();
+                AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop);
+                AccountChainBuilder laptop = start.Fork(4).Add(Link("laptop"), family.Laptop);
+                AccountChainBuilder phone = start.Fork(4).Add(Link("phone"), family.Phone);
+                string laptopHash = AccountKeyEnvelopeCodec.Hash(laptop.Envelopes[4]);
+                string phoneHash = AccountKeyEnvelopeCodec.Hash(phone.Envelopes[4]);
+                AccountChainBuilder settledLaptop = laptop.Fork(5).AddPasskey(new SettleOperation(4, phoneHash), family.Passkey);
+                AccountChainBuilder settledPhone = phone.Fork(5).AddPasskey(new SettleOperation(4, laptopHash), second);
+                AccountKeyChainPush judge = family.Judge(second);
+                return new FirstSettleOutcome(
+                    Describe(judge.Judge(laptop.Chain, settledPhone.Chain)),
+                    Describe(judge.Judge(settledLaptop.Chain, settledPhone.Chain)),
+                    Describe(judge.Judge(settledPhone.Chain, settledLaptop.Chain)));
+            })
+            .TheTest
+            .ShouldPass<FirstSettleOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the second passkey settles a fork nothing settled yet ({outcome.Unsettled})", outcome.Unsettled == "Settled@4");
+                because.ItsTrue($"but not one the held branch already settled ({outcome.AgainstSettled})", outcome.AgainstSettled == "Fork@4");
+                because.ItsTrue($"whichever side settled first ({outcome.OtherWay})", outcome.OtherWay == "Fork@4");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void JudgeOnlyTheFirstSettleThatNamesTheFork()
+    {
+        When.A<AccountKeyChainPushShould>("gets a branch with forty settles by a passkey it listed itself, then one by the shared passkey",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                using TestRecoveryPasskey thief = new TestRecoveryPasskey();
+                AccountChainBuilder held = family.Held();
+                AccountChainBuilder pushed = family.Pushed().Add(thief.AddRecovery(), family.Phone);
+                for (int i = 0; i < 40; i++)
+                {
+                    pushed.AddPasskey(new SettleOperation(3, family.HeldHash(held)), thief);
+                }
+
+                pushed.AddPasskey(new SettleOperation(3, family.HeldHash(held)), family.Passkey);
+                return Describe(family.Judge(thief).Judge(held.Chain, pushed.Chain));
+            })
+            .TheTest
+            .ShouldPass<string>((because, _, result) =>
+            {
+                because.ItsTrue($"the first settle naming the fork decides it, and it doesn't qualify ({result})", result == "Fork@3");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ThrowWhenTheAcceptedChainDoesNotVerify()
+    {
+        When.A<AccountKeyChainPushShould>("judges a push against an accepted chain with a bad prev",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder broken = family.Start().Add(Link("bad prev"), family.Laptop, prev: AccountChainBuilder.Tag("not the hash"));
+                try
+                {
+                    family.Judge().Judge(broken.Chain, family.Pushed().Chain);
+                    return "no exception";
+                }
+                catch (ArgumentException exception)
+                {
+                    return exception.ParamName ?? "no param";
+                }
+            })
+            .TheTest
+            .ShouldPass<string>((because, _, result) =>
+            {
+                because.ItsTrue($"a broken accepted record is the host's to repair, so Judge throws naming it ({result})", result == "accepted");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void DecodeOnlyTheOneSpellingOfASettle()
+    {
+        When.A<AccountKeyChainPushShould>("decodes settle bytes with a fork at genesis, a padded forkseq and a hash in capitals",
+            () => this,
+            _ =>
+            {
+                string hash = AccountChainBuilder.Tag("discarded");
+                AccountKeyEntry entry = new AccountKeyEntry(AccountChainBuilder.Tag("account"), 5, AccountChainBuilder.Tag("prev"), new SettleOperation(3, hash),
+                    AccountKeySigner.Passkey("whoiam.is", new byte[] { 1, 2, 3 }));
+                string text = System.Text.Encoding.UTF8.GetString(AccountKeyEntryCodec.Encode(entry).Value!);
+                return new SpellingOutcome(
+                    Decodes(text),
+                    Decodes(text.Replace("forkseq:3\n", "forkseq:0\n", StringComparison.Ordinal)),
+                    Decodes(text.Replace("forkseq:3\n", "forkseq:03\n", StringComparison.Ordinal)),
+                    Decodes(text.Replace("discarded:" + hash, "discarded:" + hash.ToUpperInvariant(), StringComparison.Ordinal)));
+            })
+            .TheTest
+            .ShouldPass<SpellingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the encoder's own bytes decode", outcome.Original);
+                because.ItsTrue("a fork at genesis is refused on the wire", !outcome.GenesisFork);
+                because.ItsTrue("so is a forkseq with a leading zero", !outcome.Padded);
+                because.ItsTrue("and a discarded hash in capitals", !outcome.UpperHash);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void EncodeASettleEntryInItsOneForm()
     {
         When.A<AccountKeyChainPushShould>("encodes a settle entry, decodes it, and tries a fork at genesis and a hash in capitals",
@@ -234,6 +373,8 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
             .SoBeHappy()
             .UnlessItFailed();
     }
+
+    private static bool Decodes(string text) => AccountKeyEntryCodec.Decode(System.Text.Encoding.UTF8.GetBytes(text)).Succeeded;
 
     private static LinkOperation Link(string label) => new LinkOperation(AccountChainBuilder.Tag("domain " + label), AccountChainBuilder.Tag("handle " + label), "link-nonce-0000000001");
 
@@ -300,6 +441,10 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     private sealed record SettledOutcome(string Result, long HeadSeq, bool Discarded, bool Accepted, string DiscardedPushedBack);
 
     private sealed record UnsharedOutcome(string OwnPasskey, string Readded, string HeldRemoved, string WrongEntry, string BothAdded);
+
+    private sealed record FirstSettleOutcome(string Unsettled, string AgainstSettled, string OtherWay);
+
+    private sealed record SpellingOutcome(bool Original, bool GenesisFork, bool Padded, bool UpperHash);
 
     private sealed record CodecOutcome(bool Lines, bool RoundTrips, bool GenesisFork, bool UpperHash);
 }

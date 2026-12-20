@@ -81,13 +81,15 @@ public abstract record AccountKeyPushResult
 /// <list type="bullet">
 /// <item>nowhere: <see cref="AccountKeyPushResult.AlreadyHeld"/>, <see cref="AccountKeyPushResult.Extended"/> or
 /// <see cref="AccountKeyPushResult.Behind"/> by length;</item>
-/// <item>at seq f: <see cref="AccountKeyPushResult.ConflictBelowHead"/> when the pushed entry at f was signed by a device
-/// key the accepted chain removed; else <see cref="AccountKeyPushResult.Settled"/> when a later pushed entry is a
-/// <c>settle</c> naming f and the held entry's hash, signed by a recovery passkey listed before f and still listed in the
-/// accepted chain; else <see cref="AccountKeyPushResult.Fork"/>.</item>
+/// <item>at seq f, in this order: <see cref="AccountKeyPushResult.Fork"/> when the accepted chain already settles f against
+/// the pushed branch (the first settle wins); <see cref="AccountKeyPushResult.Settled"/> when the pushed chain's first
+/// <c>settle</c> naming f and the held entry's hash is signed by a recovery passkey listed before f and still listed in the
+/// accepted chain; <see cref="AccountKeyPushResult.ConflictBelowHead"/> when the pushed entry at f was signed by a device
+/// key the accepted chain removed; else <see cref="AccountKeyPushResult.Fork"/>.</item>
 /// </list>
-/// The settling passkey has to come from the shared prefix so the holder of a stolen device key can't add their own
-/// recovery on their branch and settle in its favour. Delays (bam.protocol#253) will add the receipt times this judges
+/// Listed before f is what stops the holder of a stolen device key adding their own recovery on their branch, or removing
+/// and re-adding the owner's, and settling in its favour. Still listed in the accepted chain honours a removal made on that
+/// branch after the fork. Delays (bam.protocol#253) will add the receipt times this judges
 /// pending entries by; until then a passkey <c>add-device</c> is refused by the verifier anyway.
 /// </summary>
 public sealed class AccountKeyChainPush
@@ -152,42 +154,59 @@ public sealed class AccountKeyChainPush
                     : new AccountKeyPushResult.Behind();
         }
 
+        IReadOnlyList<string> heldBranch = Branch(acceptedState, forkSeq);
+        IReadOnlyList<string> pushedBranch = Branch(pushedState, forkSeq);
+
+        // The first settle wins: once the accepted chain carries a settle that discards the pushed branch, no settle on the
+        // pushed branch rewinds it.
+        if (SettledBy(accepted, pushedState, forkSeq))
+        {
+            return new AccountKeyPushResult.Fork(forkSeq, heldBranch, pushedBranch);
+        }
+
+        // A settle is checked before ConflictBelowHead: the settling passkey was listed before the fork, which a thief holding
+        // a removed device doesn't hold, and a removal at the fork can't be told from a concurrent offline write.
+        if (SettledBy(pushed, acceptedState, forkSeq))
+        {
+            return new AccountKeyPushResult.Settled(pushedState, forkSeq, heldBranch);
+        }
+
         AccountKeyEntry forkEntry = Entry(pushed.Envelopes[(int)forkSeq]);
         if (!forkEntry.Signer.IsPasskey && acceptedState.KeyStatusAt(forkEntry.Signer.DeviceFingerprint!).Kind == AccountKeyStatusKind.Removed)
         {
             return new AccountKeyPushResult.ConflictBelowHead(forkSeq, pushedState.HashAt(forkSeq)!, forkEntry.Signer.DeviceFingerprint!);
         }
 
-        IReadOnlyList<string> heldBranch = Branch(acceptedState, forkSeq);
-        return SettledBy(pushed, acceptedState, forkSeq)
-            ? new AccountKeyPushResult.Settled(pushedState, forkSeq, heldBranch)
-            : new AccountKeyPushResult.Fork(forkSeq, heldBranch, Branch(pushedState, forkSeq));
+        return new AccountKeyPushResult.Fork(forkSeq, heldBranch, pushedBranch);
     }
 
-    private bool SettledBy(AccountKeyChain pushed, AccountKeyState acceptedState, long forkSeq)
+    /// <summary>
+    /// Whether <paramref name="carrier"/>, a chain that verified, settles the fork at <paramref name="forkSeq"/> against
+    /// <paramref name="other"/>. Only the carrier's first settle that names the fork and the other branch's entry there is
+    /// looked at, so a push costs at most one more verify of a prefix however many settles it carries.
+    /// </summary>
+    private bool SettledBy(AccountKeyChain carrier, AccountKeyState other, long forkSeq)
     {
-        string discarded = acceptedState.HashAt(forkSeq)!;
-        for (int seq = (int)forkSeq + 1; seq < pushed.Envelopes.Count; seq++)
+        string discarded = other.HashAt(forkSeq)!;
+        for (int seq = (int)forkSeq + 1; seq < carrier.Envelopes.Count; seq++)
         {
-            AccountKeyEntry entry = Entry(pushed.Envelopes[seq]);
+            AccountKeyEntry entry = Entry(carrier.Envelopes[seq]);
             if (entry.Operation is not SettleOperation settle || settle.ForkSeq != forkSeq || settle.DiscardedHash != discarded)
             {
                 continue;
             }
 
-            // The pushed chain verified, so a listed recovery with this credential id signed the settle. It counts only if
-            // that listing dates from before the fork and the accepted chain still holds the same listing.
-            AccountKeyState atSettle = ((AccountKeyVerification.Verified)_verifier.Verify(new AccountKeyChain(pushed.Envelopes.Take(seq)))).State;
+            // The carrier verified, so a listed recovery with this credential id signed the settle. It counts only if that
+            // listing dates from before the fork, which is what keeps out a passkey added on the carrier's own branch, and
+            // the other branch still holds the same listing, which honours a removal made on that branch.
+            AccountKeyState atSettle = ((AccountKeyVerification.Verified)_verifier.Verify(new AccountKeyChain(carrier.Envelopes.Take(seq)))).State;
             AccountRecoveryRecord[] signers = atSettle.Recoveries.Where(recovery => recovery.CredentialId.AsSpan().SequenceEqual(entry.Signer.CredentialId)).ToArray();
-            if (signers.Length == 1
+            return signers.Length == 1
                 && signers[0].AddedSeq < forkSeq
-                && acceptedState.Recoveries.Any(recovery => recovery.RpTag == signers[0].RpTag
+                && other.Recoveries.Any(recovery => recovery.RpTag == signers[0].RpTag
                     && recovery.AddedSeq == signers[0].AddedSeq
                     && recovery.CredentialId.AsSpan().SequenceEqual(signers[0].CredentialId)
-                    && recovery.CoseKey.AsSpan().SequenceEqual(signers[0].CoseKey)))
-            {
-                return true;
-            }
+                    && recovery.CoseKey.AsSpan().SequenceEqual(signers[0].CoseKey));
         }
 
         return false;

@@ -13,7 +13,7 @@ namespace Bam.Protocol.Tests.Unit.Accounts;
 [UnitTestMenu("Account key chain push vectors Should", Selector = "akpushv")]
 public class AccountKeyChainPushVectorsShould : UnitTestMenuContainer
 {
-    private const int Pairs = 12;
+    private const int Pairs = 14;
 
     private const int RefusedChains = 4;
 

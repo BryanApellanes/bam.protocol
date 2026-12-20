@@ -262,26 +262,36 @@ A verified chain gives:
 
 A domain that holds an accepted chain for an account judges each chain pushed to it with
 `AccountKeyChainPush.Judge(accepted, pushed)` (D4, threeheadz-tracker#45; bam.protocol#252). It never throws
-for a bad push. The pushed chain must verify from genesis on its own, else `Refused(code, seq)` with the
-verifier's code. Then, by where the two first differ:
+for a bad push. It does throw `ArgumentException` when the accepted chain itself doesn't verify, for example
+after the verifier's relying-party policy changed: the domain's own record is then broken, and a host has to
+catch that and repair the record rather than judge pushes against it. The pushed chain must verify from
+genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by where the two first differ:
 - They don't, within the shorter one: `AlreadyHeld` if they are the same length, `Extended(state, firstNewSeq)`
   if the pushed one is longer (or the domain held none, from seq 0), and `Behind` if it is shorter.
-- They first differ at seq f, which is always at or below both heads:
-  1. `ConflictBelowHead(f, envelope hash, signer)` if the pushed entry at f is signed by a device key the
-     accepted chain removed. That key was current before f on both branches, so the accepted branch
-     removed it later: whoever holds it is rewriting history.
-  2. `Settled(state, f, discarded branch)` if a later pushed entry is a `settle` naming f and the accepted
-     entry's hash at f, signed by a recovery passkey whose listing both branches share. The listing that
-     signed it was added before f, and the accepted chain still holds the same listing (same rptag,
-     credential id, key and adding seq). The holder of a stolen device key can't list their own passkey on
-     their branch, or remove and re-add the owner's, and settle in their own favour.
-  3. `Fork(f, held branch, pushed branch)` otherwise, each branch as its envelope hashes from f on.
+- They first differ at seq f, which is always at or below both heads. Checking in this order:
+  1. `Fork` if the accepted chain already settles f against the pushed branch (the rule in 2, with the two
+     chains' roles swapped). The first settle wins: a second settle, even by another passkey both branches
+     list, never rewinds a settled fork.
+  2. `Settled(state, f, discarded branch)` if the pushed chain settles f: its first `settle` entry after f that
+     names f and the accepted entry's hash at f is signed by a recovery passkey whose listing both branches
+     share. Only that first such entry is looked at, so a push carrying many settles costs one more verify of
+     a prefix, not one per settle. The listing counts when
+     - it was added before f. This is what stops the holder of a stolen device key from listing their own
+       passkey on their branch, or removing and re-adding the owner's, and settling in their own favour;
+     - and the accepted chain still holds the same listing (same rptag, credential id, key and adding seq).
+       This honours a removal of the passkey on the accepted branch after the fork. Its cost: a device key
+       that pushed its branch first can remove the passkey there and so keep it from settling that fork.
+  3. `ConflictBelowHead(f, envelope hash, signer)` if the pushed entry at f is signed by a device key the
+     accepted chain removed: whoever holds it is writing at a seq the accepted branch already settled
+     without it. A settle is checked first, because a removal at f can't be told from a concurrent offline
+     write, and a settle needs a passkey listed before f, which the holder of a removed device doesn't have.
+  4. `Fork(f, held branch, pushed branch)` otherwise, each branch as its envelope hashes from f on.
 
 The domain takes the pushed chain only on `Extended` or `Settled`. `Settled` is the one lawful rewind: the
 domain replaces its accepted chain with the pushed one. The discarded branch pushed back afterwards is a
-`Fork`, never a rewind. A reader that caches chains (`HttpAccountChainSource`, spec/key-history.md) is to
-judge each fetched chain against its cache the same way, in place of its plain rewind rule; that switch is
-the second part of bam.protocol#252.
+`Fork`, never a rewind, whatever settle it carries (rule 1). A reader that caches chains
+(`HttpAccountChainSource`, spec/key-history.md) is to judge each fetched chain against its cache the same
+way, in place of its plain rewind rule; that switch is the second part of bam.protocol#252.
 
 ### chainRef
 
