@@ -23,7 +23,27 @@ public static class AccountChainSourceRegistration
     /// <param name="options">Cache and size limits; the defaults when null.</param>
     /// <returns>The registry, for chaining.</returns>
     /// <exception cref="ArgumentException"><paramref name="level"/> or <paramref name="options"/> can't be used.</exception>
-    public static ServiceRegistry AddAccountChainSource(this ServiceRegistry registry, RepositoryLevel level, HttpAccountChainSourceOptions? options = null)
+    public static ServiceRegistry AddAccountChainSource(this ServiceRegistry registry, RepositoryLevel level, HttpAccountChainSourceOptions? options = null) =>
+        Add(registry, level, null, options);
+
+    /// <summary>
+    /// Registers an <see cref="HttpAccountChainSource"/> as <see cref="AddAccountChainSource(ServiceRegistry, RepositoryLevel, HttpAccountChainSourceOptions?)"/>
+    /// does, with a home domain it asks when the repository is down (bam.protocol#249).
+    /// </summary>
+    /// <param name="registry">The host registry.</param>
+    /// <param name="level">The level and repository to trust.</param>
+    /// <param name="homeDomain">The home domain: same level, another address.</param>
+    /// <param name="options">Cache and size limits; the defaults when null.</param>
+    /// <returns>The registry, for chaining.</returns>
+    /// <exception cref="ArgumentException"><paramref name="level"/>, <paramref name="homeDomain"/> or
+    /// <paramref name="options"/> can't be used.</exception>
+    public static ServiceRegistry AddAccountChainSource(this ServiceRegistry registry, RepositoryLevel level, RepositoryLevel homeDomain, HttpAccountChainSourceOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(homeDomain);
+        return Add(registry, level, homeDomain, options);
+    }
+
+    private static ServiceRegistry Add(ServiceRegistry registry, RepositoryLevel level, RepositoryLevel? homeDomain, HttpAccountChainSourceOptions? options)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(level);
@@ -33,7 +53,7 @@ public static class AccountChainSourceRegistration
             Timeout = Timeout.InfiniteTimeSpan,
         };
         TimeProvider time = registry.Contains<TimeProvider>() ? registry.Get<TimeProvider>() : TimeProvider.System;
-        HttpAccountChainSource source = new HttpAccountChainSource(http, level, signatures, options ?? new HttpAccountChainSourceOptions(), time);
+        HttpAccountChainSource source = new HttpAccountChainSource(http, level, homeDomain, signatures, options ?? new HttpAccountChainSourceOptions(), time);
         registry.For<RepositoryLevel>().UseSingleton(level);
         registry.For<HttpAccountChainSource>().UseSingleton(source);
         registry.For<IAccountKeyChainSource>().UseSingleton<IAccountKeyChainSource>(source);

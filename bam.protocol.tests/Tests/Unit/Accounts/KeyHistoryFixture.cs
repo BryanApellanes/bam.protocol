@@ -33,6 +33,16 @@ internal static class KeyHistoryFixture
 
     internal static RepositoryLevel DevLevel() => new RepositoryLevel(ProcessModes.Dev, Repository, Array.Empty<string>());
 
+    internal static readonly Uri Home = new Uri("https://dev.whoiam.example/");
+
+    internal static RepositoryLevel HomeLevel() => new RepositoryLevel(ProcessModes.Dev, Home, Array.Empty<string>());
+
+    internal static HttpAccountChainSource SourceWithHome(ScriptedRepository repository, ManualClock clock, HttpAccountChainSourceOptions? options = null) =>
+        new HttpAccountChainSource(new HttpClient(repository), DevLevel(), HomeLevel(), new Bam.Encryption.DetachedSignatureVerifier(), options ?? new HttpAccountChainSourceOptions(), clock);
+
+    /// <summary>Whether a request went to the home domain rather than the repository.</summary>
+    internal static bool ToHome(HttpRequestMessage request) => request.RequestUri!.Host == Home.Host;
+
     internal static HttpAccountChainSource Source(ScriptedRepository repository, ManualClock clock, HttpAccountChainSourceOptions? options = null) =>
         new HttpAccountChainSource(new HttpClient(repository), DevLevel(), new DetachedSignatureVerifier(), options ?? new HttpAccountChainSourceOptions(), clock);
 

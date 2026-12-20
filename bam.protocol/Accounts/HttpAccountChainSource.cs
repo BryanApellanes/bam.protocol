@@ -17,9 +17,13 @@ namespace Bam.Protocol.Accounts;
 /// cached chain when it reaches <c>n</c> and is younger than <see cref="HttpAccountChainSourceOptions.CacheFor"/>, and
 /// otherwise asks the repository, sending the cached <c>ETag</c>. Each fetch, body included, ends within
 /// <see cref="HttpAccountChainSourceOptions.FetchTimeout"/>. When the repository can't be reached, times out or
-/// answers with an error, a cached chain that reaches <c>n</c> is still used (it can't see a later removal;
-/// threeheadz-tracker#62 Q13); with no such chain the lookup is <see cref="AccountChainLookup.Unavailable"/>, which a
-/// verifier reads as unverified, never valid.
+/// answers with an error, the source asks the home domain when it was given one (bam.protocol#249; the design's
+/// Alternative C), under the same rules and against the same cache. When neither answers, a cached chain that reaches
+/// <c>n</c> is still used, if the repository or the home domain confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>
+/// (it can't see a later removal; threeheadz-tracker#62 Q13); with no such chain the lookup is
+/// <see cref="AccountChainLookup.Unavailable"/>, which a verifier reads as unverified, never valid. Every
+/// <see cref="AccountChainLookup.Found"/> says when the repository or the home domain last confirmed its chain, and
+/// a source that answers with an older chain than the cached one gets the cached chain only within the same limit.
 /// </para>
 /// <para>
 /// A caller can't make the source ask the repository once per lookup (bam.protocol#260). Lookups for one account share
@@ -39,6 +43,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 {
     private readonly HttpClient _http;
     private readonly RepositoryLevel _level;
+    private readonly RepositoryLevel? _homeDomain;
     private readonly HttpAccountChainSourceOptions _options;
     private readonly AccountKeyChainVerifier _verifier;
     private readonly KeyHistoryProjection _projection = new KeyHistoryProjection();
@@ -50,16 +55,34 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     private readonly LinkedList<KeyValuePair<string, Asked>> _askedOrder = new LinkedList<KeyValuePair<string, Asked>>();
     private long _cachedBytes;
 
-    /// <summary>Builds the source.</summary>
+    /// <summary>Builds a source that reads one repository.</summary>
     /// <param name="http">The client the documents are fetched with. Give it no default headers, and don't let it follow
-    /// redirects (<see cref="AccountChainSourceRegistration.AddAccountChainSource"/> builds one like that); the source
-    /// treats any redirect status as an error.</param>
+    /// redirects; the source treats any redirect status as an error.</param>
     /// <param name="level">The level and repository this source trusts. The verifier expects this level.</param>
     /// <param name="signatures">Verifies each entry's signature.</param>
     /// <param name="options">The cache, size and time limits.</param>
     /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
     /// <exception cref="ArgumentException"><paramref name="level"/> or <paramref name="options"/> can't be used.</exception>
     public HttpAccountChainSource(HttpClient http, RepositoryLevel level, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time)
+        : this(http, level, null, signatures, options, time)
+    {
+    }
+
+    /// <summary>Builds the source, with a home domain to ask when the repository is down.</summary>
+    /// <param name="http">The client the documents are fetched with. Give it no default headers, and don't let it follow
+    /// redirects (<see cref="AccountChainSourceRegistration.AddAccountChainSource"/> builds one like that); the source
+    /// treats any redirect status as an error.</param>
+    /// <param name="level">The level and repository this source trusts. The verifier expects this level.</param>
+    /// <param name="homeDomain">The account server's copy (the home domain, whoiam.is), asked only when the repository
+    /// can't be reached, times out or answers with an error; null for none. It must be at the same level, at another
+    /// address, and serve documents at <c>keys/{accountId}</c> like the repository. Its answers pass the same checks and
+    /// settle against the same cache, so it can't rewind a chain the repository served, or the other way round.</param>
+    /// <param name="signatures">Verifies each entry's signature.</param>
+    /// <param name="options">The cache, size and time limits.</param>
+    /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
+    /// <exception cref="ArgumentException"><paramref name="level"/>, <paramref name="homeDomain"/> or
+    /// <paramref name="options"/> can't be used.</exception>
+    public HttpAccountChainSource(HttpClient http, RepositoryLevel level, RepositoryLevel? homeDomain, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(level);
@@ -67,14 +90,30 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
         string? levelProblem = level.Problem();
-        string? problem = levelProblem ?? options.Problem();
-        if (problem is not null)
+        if (levelProblem is not null)
         {
-            throw new ArgumentException(problem, levelProblem is null ? nameof(options) : nameof(level));
+            throw new ArgumentException(levelProblem, nameof(level));
+        }
+
+        string? homeProblem = homeDomain is null ? null
+            : homeDomain.Problem()
+            ?? (homeDomain.Level != level.Level ? "The home domain must be at the repository's level."
+            : homeDomain.BaseUri == level.BaseUri ? "The home domain must be at another address than the repository."
+            : null);
+        if (homeProblem is not null)
+        {
+            throw new ArgumentException(homeProblem, nameof(homeDomain));
+        }
+
+        string? optionsProblem = options.Problem();
+        if (optionsProblem is not null)
+        {
+            throw new ArgumentException(optionsProblem, nameof(options));
         }
 
         _http = http;
         _level = level;
+        _homeDomain = homeDomain;
         _options = options;
         _time = time;
         _verifier = new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = level.Level, MaximumEntries = options.MaximumEntries }, signatures);
@@ -82,6 +121,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
     /// <summary>The level this source trusts.</summary>
     public RepositoryLevel Level => _level;
+
+    /// <summary>The home domain asked when the repository is down, or null.</summary>
+    public RepositoryLevel? HomeDomain => _homeDomain;
 
     /// <inheritdoc />
     /// <remarks>Null covers every lookup that isn't <see cref="AccountChainLookup.Found"/>: an unknown account, a refused
@@ -120,7 +162,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             _cache.TryGetValue(accountId, out cached);
             if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now - cached.FetchedAt < _options.CacheFor)
             {
-                return new AccountChainLookup.Found(cached.Chain, cached.State, true);
+                return FoundIn(cached);
             }
 
             if (_inFlight.TryGetValue(accountId, out Task<AccountChainLookup>? running))
@@ -181,11 +223,57 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     }
 
     /// <summary>
-    /// Asks the repository once. An unreachable or failing repository comes back as <see cref="AccountChainLookup.Unavailable"/>
-    /// whatever is cached; each caller then falls back for the seq it asked for.
+    /// Asks the repository once and, when it is down and there is a home domain, the home domain once. An answer from
+    /// neither comes back as <see cref="AccountChainLookup.Unavailable"/> whatever is cached; each caller then falls back
+    /// for the seq it asked for. A refusal from the home domain stands (it fails closed); its 404 doesn't, since only the
+    /// repository is asked to hold every account. Either source's older chain is answered with the cached one only within
+    /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/> (<see cref="Unconfirmed"/>).
     /// </summary>
     private async Task<AccountChainLookup> FetchAsync(string accountId, Uri address, CachedChain? cached)
     {
+        AccountChainLookup repository = await FetchFromAsync(_level, accountId, address, cached).ConfigureAwait(false);
+        if (repository is not AccountChainLookup.Unavailable down || _homeDomain is null)
+        {
+            return Unconfirmed(repository, $"The repository at {_level.BaseUri} served an older chain than the one held.");
+        }
+
+        AccountChainLookup home = await FetchFromAsync(_homeDomain, accountId, _homeDomain.DocumentUri(accountId), null).ConfigureAwait(false);
+        return home switch
+        {
+            AccountChainLookup.NotFound => new AccountChainLookup.Unavailable($"{down.Message} The home domain at {_homeDomain.BaseUri} has no chain for the account."),
+            AccountChainLookup.Unavailable homeDown => new AccountChainLookup.Unavailable($"{down.Message} {homeDown.Message}"),
+            _ => Unconfirmed(home, $"{down.Message} The home domain at {_homeDomain.BaseUri} served an older chain than the one held."),
+        };
+    }
+
+    /// <summary>
+    /// Holds a source's older chain to the staleness limit. When <see cref="Settle"/> answered a fetch with the cached chain
+    /// because the source served a prefix of it, nothing confirmed the cached chain: the prefix says nothing about removals
+    /// past its own head. So the cached chain stands in only while it is younger than
+    /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>, as it would for a source that couldn't answer;
+    /// past it the lookup is unavailable. Any other answer passes through. A chain this fetch stored, a 304 included,
+    /// carries this fetch's time and is never held back.
+    /// </summary>
+    private AccountChainLookup Unconfirmed(AccountChainLookup outcome, string message)
+    {
+        if (outcome is AccountChainLookup.Found found && _options.MaximumStaleFor is TimeSpan stale && _time.GetUtcNow() - found.FetchedAt >= stale)
+        {
+            // Each caller's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
+            return new AccountChainLookup.Unavailable(message);
+        }
+
+        return outcome;
+    }
+
+    /// <summary>
+    /// Asks one source once. <paramref name="revalidate"/> is the cached entry whose <c>ETag</c> goes in
+    /// <c>If-None-Match</c>, or null to send none; only the repository's <c>ETag</c>s are kept, so the home domain is never
+    /// sent one and its own isn't stored.
+    /// </summary>
+    private async Task<AccountChainLookup> FetchFromAsync(RepositoryLevel source, string accountId, Uri address, CachedChain? revalidate)
+    {
+        bool fromRepository = ReferenceEquals(source, _level);
+        CachedChain? cached = revalidate;
         DateTimeOffset now = _time.GetUtcNow();
         using CancellationTokenSource deadline = new CancellationTokenSource(_options.FetchTimeout, _time);
         using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, address);
@@ -215,7 +303,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
         {
             string why = ex is OperationCanceledException ? $"didn't answer within {_options.FetchTimeout}" : $"couldn't be reached: {ex.Message}";
-            return new AccountChainLookup.Unavailable($"The repository at {_level.BaseUri} {why}");
+            return new AccountChainLookup.Unavailable($"{(fromRepository ? "The repository" : "The home domain")} at {source.BaseUri} {why}.");
         }
 
         if (status == HttpStatusCode.NotModified && cached is not null)
@@ -231,11 +319,11 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         if (status != HttpStatusCode.OK || body is null)
         {
-            return new AccountChainLookup.Unavailable($"The repository answered {(int)status} for {address}.");
+            return new AccountChainLookup.Unavailable($"{(fromRepository ? "The repository" : "The home domain")} answered {(int)status} for {address}.");
         }
 
         AccountChainLookup checkedLookup = Check(accountId, body);
-        return checkedLookup is AccountChainLookup.Found found ? Settle(accountId, found, etag, now) : checkedLookup;
+        return checkedLookup is AccountChainLookup.Found found ? Settle(accountId, found, fromRepository ? etag : null, now) : checkedLookup;
     }
 
     /// <summary>
@@ -264,10 +352,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         return asked.Miss switch
         {
-            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? new AccountChainLookup.Found(cached.Chain, cached.State, true) : null,
-            AccountChainLookup.Unavailable unavailable => cached is not null && cached.State.HeadSeq >= minimumHeadSeq
-                ? new AccountChainLookup.Found(cached.Chain, cached.State, true)
-                : unavailable,
+            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached) : null,
+            AccountChainLookup.Unavailable unavailable => Usable(cached, minimumHeadSeq, unavailable.Message, now),
             _ => asked.Miss,
         };
     }
@@ -354,13 +440,14 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             _cache.TryGetValue(accountId, out CachedChain? current);
             if (current is null || found.State.HashAt(current.State.HeadSeq) == current.State.HeadHash)
             {
-                Store(accountId, current, new CachedChain(found.Chain, found.State, etag, now, Bytes(found.Chain)));
-                return found;
+                CachedChain entry = new CachedChain(found.Chain, found.State, etag, now, Bytes(found.Chain));
+                Store(accountId, current, entry);
+                return found with { FetchedAt = entry.FetchedAt };
             }
 
             if (current.State.HashAt(found.State.HeadSeq) == found.State.HeadHash)
             {
-                return new AccountChainLookup.Found(current.Chain, current.State, true);
+                return FoundIn(current);
             }
 
             return new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain doesn't extend the one already verified at seq {current.State.HeadSeq}.");
@@ -371,13 +458,31 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// Answers a lookup the repository couldn't, from the chain cached now when it reaches the seq asked for. Reading the
     /// cache now rather than when the fetch started is defence in depth, as in <see cref="Settle"/>.
     /// </summary>
-    private AccountChainLookup Fallback(string accountId, long minimumHeadSeq, string message)
+    private AccountChainLookup Fallback(string accountId, long minimumHeadSeq, string message) =>
+        Usable(Cached(accountId), minimumHeadSeq, message, _time.GetUtcNow());
+
+    /// <summary>
+    /// A cached chain standing in for a source that couldn't answer: used when it reaches the seq and the repository or
+    /// the home domain confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>; otherwise the lookup is
+    /// unavailable, with <paramref name="message"/> saying why.
+    /// </summary>
+    private AccountChainLookup Usable(CachedChain? cached, long minimumHeadSeq, string message, DateTimeOffset now)
     {
-        CachedChain? current = Cached(accountId);
-        return current is not null && current.State.HeadSeq >= minimumHeadSeq
-            ? new AccountChainLookup.Found(current.Chain, current.State, true)
-            : new AccountChainLookup.Unavailable(message);
+        if (cached is null || cached.State.HeadSeq < minimumHeadSeq)
+        {
+            return new AccountChainLookup.Unavailable(message);
+        }
+
+        if (_options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt >= stale)
+        {
+            return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).");
+        }
+
+        return FoundIn(cached);
     }
+
+    private static AccountChainLookup.Found FoundIn(CachedChain cached) =>
+        new AccountChainLookup.Found(cached.Chain, cached.State, true) { FetchedAt = cached.FetchedAt };
 
     private CachedChain? Cached(string accountId)
     {
