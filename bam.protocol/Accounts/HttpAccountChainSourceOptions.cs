@@ -28,6 +28,16 @@ public sealed class HttpAccountChainSourceOptions
     /// </summary>
     public TimeSpan NotFoundFor { get; init; } = TimeSpan.FromMinutes(1);
 
+    /// <summary>
+    /// The oldest a cached chain may be and still answer a lookup the repository couldn't (bam.protocol#249): past it, an
+    /// unreachable or failing repository makes the lookup <see cref="AccountChainLookup.Unavailable"/> instead, so an
+    /// outage can't keep a removed device verifying for longer than this. The age counts from when a repository last
+    /// confirmed the chain (<see cref="AccountChainLookup.Found.FetchedAt"/>). Null removes the bound, keeping a stale chain
+    /// for as long as the outage lasts (threeheadz-tracker#62 Q13); a verifier open to the public should keep one. Default
+    /// one day.
+    /// </summary>
+    public TimeSpan? MaximumStaleFor { get; init; } = TimeSpan.FromDays(1);
+
     /// <summary>The longest <see cref="RefetchAfter"/> and <see cref="NotFoundFor"/> allowed: one hour.</summary>
     public static readonly TimeSpan MaximumReplayInterval = TimeSpan.FromHours(1);
 
@@ -76,6 +86,7 @@ public sealed class HttpAccountChainSourceOptions
         : MaximumCachedBytes < SmallestCachedBytes ? "MaximumCachedBytes must be at least three quarters of MaximumDocumentBytes, so every chain the source accepts can be cached."
         : RefetchAfter < TimeSpan.Zero || RefetchAfter > MaximumReplayInterval ? "RefetchAfter must not be negative and at most an hour."
         : NotFoundFor < TimeSpan.Zero || NotFoundFor > MaximumReplayInterval ? "NotFoundFor must not be negative and at most an hour."
+        : MaximumStaleFor is TimeSpan stale && stale <= TimeSpan.Zero ? "MaximumStaleFor must be positive, or null for no bound."
         : FetchTimeout <= TimeSpan.Zero || FetchTimeout > MaximumFetchTimeout ? "FetchTimeout must be positive and at most an hour."
         : null;
 }

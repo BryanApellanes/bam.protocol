@@ -121,17 +121,27 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
   keeps the cached chain as the anchor for step 8: an honest repository keeps every chain it accepted
   (threeheadz-tracker#62 Q7), so a 404 for a chain the reader verified is a signal, not a reason to forget.
 - When the repository can't be reached, misses the fetch timeout, breaks off mid-body or answers with
-  another status (redirects included: a reader doesn't follow them), the reader uses the chain it holds now
-  (which an overlapping lookup may have extended since this one began)
-  if it reaches the seq. It can't see a removal made since then (Q13). With no such chain the answer is
-  *unavailable*, which a verifier reads as unverified, never as valid.
+  another status (redirects included: a reader doesn't follow them), it is *down*. A reader given a home
+  domain (the account server, whoiam.is: same level, another address, documents at the same
+  `keys/{accountId}` path) asks it next, without `If-None-Match`, within its own fetch timeout. The home
+  domain's document goes through the same steps, step 8 included, against the same cached chain, so neither
+  can rewind what the other served. Its refusal stands. Its `404` doesn't, because only the repository is
+  asked to hold every account: the answer is then the same as when the home domain is down. The reader
+  keeps only the repository's `ETag`s.
+- When neither answers, the reader uses the chain it holds now if it reaches the seq and a repository
+  confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
+  a host may remove the limit). It can't see a removal made since then (Q13), and the limit bounds how
+  long an outage can hide one. With no such chain the answer is *unavailable*, which a verifier reads as
+  unverified, never as valid.
+- Every chain a reader returns says when a repository last confirmed it, so a verify page can say how old
+  its key list is.
 
 The seq a verifier asks for is a lower bound only (bam.protocol#261). A chain that reaches it proves the
 signer's entry exists, but not that it is the account's current state: a later entry that removes the
 device may exist only in the repository. So reaching the seq never makes a cached chain fresh. Past the
 freshness window the reader asks again, whatever seq is asked for, and the freshness window bounds how long
-a reader can miss a removal while the repository is up. While the repository is down, the fallback above
-has no such bound yet (bam.protocol#249).
+a reader can miss a removal while the repository is up. While it is down, the staleness limit bounds it
+(bam.protocol#249).
 
 A caller can't make the reader ask the repository once per lookup, even though a verifier's caller
 chooses both the account id and the seq (bam.protocol#260):

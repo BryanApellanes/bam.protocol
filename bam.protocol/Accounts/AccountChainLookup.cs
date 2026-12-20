@@ -47,7 +47,14 @@ public abstract record AccountChainLookup
     /// <param name="Chain">The verified chain.</param>
     /// <param name="State">Its state at the head.</param>
     /// <param name="FromCache">True when it came from the cache rather than this lookup's fetch.</param>
-    public sealed record Found(AccountKeyChain Chain, AccountKeyState State, bool FromCache) : AccountChainLookup;
+    public sealed record Found(AccountKeyChain Chain, AccountKeyState State, bool FromCache) : AccountChainLookup
+    {
+        /// <summary>
+        /// When a repository last confirmed this chain (a 200 or 304 that left it cached), so a verify page can say how
+        /// old its key list is (bam.protocol#249). Default when the source doesn't track it.
+        /// </summary>
+        public DateTimeOffset FetchedAt { get; init; }
+    }
 
     /// <summary>The repository has no chain for the account.</summary>
     public sealed record NotFound : AccountChainLookup;

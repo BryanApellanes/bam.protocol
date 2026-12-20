@@ -743,6 +743,254 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void StopUsingAStaleChainPastMaximumStaleFor()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 9, loses the repository, then asks for seq 9 within and past MaximumStaleFor, and with no bound",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                HttpAccountChainSourceOptions hour = new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) };
+                ScriptedRepository repository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9))).Then(_ => null);
+                HttpAccountChainSource bounded = KeyHistoryFixture.Source(repository, clock, hour);
+                ScriptedRepository unboundedRepository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9))).Then(_ => null);
+                HttpAccountChainSource unbounded = KeyHistoryFixture.Source(unboundedRepository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = null });
+                bounded.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                unbounded.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(59) + TimeSpan.FromSeconds(50));
+                AccountChainLookup within = bounded.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                int requestsBeforeReplay = repository.Seen.Count;
+                clock.Advance(TimeSpan.FromSeconds(11));
+                AccountChainLookup replayedPast = bounded.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                bool replayAsked = repository.Seen.Count != requestsBeforeReplay;
+                clock.Advance(hour.RefetchAfter);
+                AccountChainLookup fetchedPast = bounded.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromDays(10));
+                AccountChainLookup noBound = unbounded.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new StaleBoundOutcome(within, replayedPast, replayAsked, fetchedPast, noBound);
+            })
+            .TheTest
+            .ShouldPass<StaleBoundOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"within MaximumStaleFor the stale chain stands in ({outcome.Within})", outcome.Within is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"past it, a replayed error doesn't use it ({outcome.ReplayedPast})", outcome.ReplayedPast is AccountChainLookup.Unavailable { Message: var replayed } && replayed.Contains("MaximumStaleFor") && !outcome.ReplayAsked);
+                because.ItsTrue($"nor does a fresh failed fetch ({outcome.FetchedPast})", outcome.FetchedPast is AccountChainLookup.Unavailable { Message: var fetched } && fetched.Contains("MaximumStaleFor"));
+                because.ItsTrue($"with no bound, a ten-day-old chain still stands in (Q13) ({outcome.NoBound})", outcome.NoBound is AccountChainLookup.Found { FromCache: true });
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SayWhenARepositoryLastConfirmedTheChain()
+    {
+        When.A<HttpAccountChainSourceShould>("fetches head 7, hits the cache, revalidates with a 304, gets a shorter chain, then falls back",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7), "\"h7\""))
+                    .Then(_ => KeyHistoryFixture.Status(HttpStatusCode.NotModified))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(0)))
+                    .Then(_ => null);
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
+                DateTimeOffset? Fetched(AccountChainLookup lookup) => (lookup as AccountChainLookup.Found)?.FetchedAt;
+                DateTimeOffset? fetched = Fetched(source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult());
+                clock.Advance(TimeSpan.FromMinutes(1));
+                DateTimeOffset? cacheHit = Fetched(source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult());
+                clock.Advance(TimeSpan.FromMinutes(5));
+                DateTimeOffset revalidatedAt = clock.GetUtcNow();
+                DateTimeOffset? revalidated = Fetched(source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult());
+                clock.Advance(TimeSpan.FromMinutes(6));
+                DateTimeOffset? shorter = Fetched(source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult());
+                clock.Advance(TimeSpan.FromMinutes(6));
+                DateTimeOffset? fellBack = Fetched(source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult());
+                return new FetchedAtOutcome(fetched, cacheHit, revalidated, revalidatedAt, shorter, fellBack);
+            })
+            .TheTest
+            .ShouldPass<FetchedAtOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a fetch is confirmed when it was made ({outcome.Fetched})", outcome.Fetched == Start);
+                because.ItsTrue($"a cache hit keeps that time ({outcome.CacheHit})", outcome.CacheHit == Start);
+                because.ItsTrue($"a 304 renews it ({outcome.Revalidated})", outcome.Revalidated == outcome.RevalidatedAt);
+                because.ItsTrue($"a shorter chain the repository serves doesn't, since it didn't confirm the cached one ({outcome.Shorter})", outcome.Shorter == outcome.RevalidatedAt);
+                because.ItsTrue($"and a fallback says how old its chain is ({outcome.FellBack})", outcome.FellBack == outcome.RevalidatedAt);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AskTheHomeDomainWhenTheRepositoryIsDown()
+    {
+        When.A<HttpAccountChainSourceShould>("has the repository unreachable, failing with a 503, or answering 404, with the home domain serving head 9",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository unreachable = new ScriptedRepository().Then(request => KeyHistoryFixture.ToHome(request) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9), "\"home9\"") : null);
+                AccountChainLookup viaHome = KeyHistoryFixture.SourceWithHome(unreachable, clock).LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                ScriptedRepository failing = new ScriptedRepository().Then(request => KeyHistoryFixture.ToHome(request) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)) : KeyHistoryFixture.Status(HttpStatusCode.ServiceUnavailable));
+                AccountChainLookup after503 = KeyHistoryFixture.SourceWithHome(failing, clock).LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                ScriptedRepository missing = new ScriptedRepository().Then(request => KeyHistoryFixture.ToHome(request) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)) : KeyHistoryFixture.Status(HttpStatusCode.NotFound));
+                AccountChainLookup after404 = KeyHistoryFixture.SourceWithHome(missing, clock).LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new HomeOutcome(viaHome, unreachable.Seen.Select(seen => seen.Uri.ToString()).ToList(), unreachable.Seen.Count > 1 ? unreachable.Seen[1].IfNoneMatch : null, after503, after404, missing.Seen.Count,
+                    new Uri(KeyHistoryFixture.Home, "keys/" + accountId).ToString());
+            })
+            .TheTest
+            .ShouldPass<HomeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"with the repository unreachable the home domain's head 9 is found ({outcome.ViaHome})", outcome.ViaHome is AccountChainLookup.Found { FromCache: false, State.HeadSeq: 9 });
+                because.ItsTrue($"asked after the repository, at keys/{{accountId}} under the home domain ({string.Join(", ", outcome.Asked)})", outcome.Asked.Count == 2 && outcome.Asked[1] == outcome.HomeDocument);
+                because.ItsTrue($"without If-None-Match ({outcome.HomeIfNoneMatch})", outcome.HomeIfNoneMatch == string.Empty);
+                because.ItsTrue($"a 503 from the repository also goes to the home domain ({outcome.After503})", outcome.After503 is AccountChainLookup.Found { State.HeadSeq: 9 });
+                because.ItsTrue($"but a 404 doesn't: it's an answer, not an outage ({outcome.After404}, {outcome.RequestsAfter404} request)", outcome.After404 is AccountChainLookup.NotFound && outcome.RequestsAfter404 == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void HoldTheHomeDomainToTheSameAnchorAndChecks()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 9 from the repository, loses it, then the home domain serves a fork, head 7, another account's chain, and a 404",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                Queue<HttpResponseMessage> homeAnswers = new Queue<HttpResponseMessage>(new[]
+                {
+                    KeyHistoryFixture.Json(KeyHistoryFixture.ForkedDocument()),
+                    KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)),
+                    KeyHistoryFixture.Json(KeyHistoryFixture.OtherAccountDocument()),
+                    KeyHistoryFixture.Status(HttpStatusCode.NotFound),
+                });
+                bool repositoryUp = true;
+                ScriptedRepository repository = new ScriptedRepository().Then(request =>
+                    KeyHistoryFixture.ToHome(request) ? homeAnswers.Dequeue()
+                    : repositoryUp ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)) : null);
+                HttpAccountChainSource source = KeyHistoryFixture.SourceWithHome(repository, clock);
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                repositoryUp = false;
+                TimeSpan apart = TimeSpan.FromMinutes(6);
+                clock.Advance(apart);
+                AccountChainLookup fork = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(apart);
+                AccountChainLookup older = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(apart);
+                AccountChainLookup other = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(apart);
+                AccountChainLookup homeMissing = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                return new HomeAnchorOutcome(fork, older, other, homeMissing);
+            })
+            .TheTest
+            .ShouldPass<HomeAnchorOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the home domain's fork is refused as rewound ({outcome.Fork})", outcome.Fork is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
+                because.ItsTrue($"its head 7 is answered with the repository's head 9 ({outcome.Older})", outcome.Older is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"another account's chain is refused ({outcome.Other})", outcome.Other is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.WrongAccount });
+                because.ItsTrue($"and its 404 with the repository down is unavailable, saying both ({outcome.HomeMissing})", outcome.HomeMissing is AccountChainLookup.Unavailable { Message: var message } && message.Contains("repository") && message.Contains("home domain"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepOnlyTheRepositorysETags()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 7 with the repository's ETag, gets head 9 with another ETag from the home domain during an outage, then asks the repository again",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                int repositoryCalls = 0;
+                ScriptedRepository repository = new ScriptedRepository().Then(request =>
+                {
+                    if (KeyHistoryFixture.ToHome(request))
+                    {
+                        return KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9), "\"home9\"");
+                    }
+
+                    repositoryCalls++;
+                    return repositoryCalls == 1 ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7), "\"p7\"")
+                        : repositoryCalls == 2 ? KeyHistoryFixture.Status(HttpStatusCode.ServiceUnavailable)
+                        : KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9), "\"p9\"");
+                });
+                HttpAccountChainSource source = KeyHistoryFixture.SourceWithHome(repository, clock);
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup viaHome = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                List<SeenRequest> toRepository = repository.Seen.Where(seen => seen.Uri.Host != KeyHistoryFixture.Home.Host).ToList();
+                return new ETagOutcome(viaHome, toRepository.Count > 1 ? toRepository[1].IfNoneMatch : null, toRepository.Count > 2 ? toRepository[2].IfNoneMatch : null);
+            })
+            .TheTest
+            .ShouldPass<ETagOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the home domain's head 9 extends the cache ({outcome.ViaHome})", outcome.ViaHome is AccountChainLookup.Found { State.HeadSeq: 9 });
+                because.ItsTrue($"the revalidation before the outage sent the repository's ETag ({outcome.BeforeOutage})", outcome.BeforeOutage == "\"p7\"");
+                because.ItsTrue($"after the home domain's answer the repository is sent no ETag, not the home domain's ({outcome.AfterHome})", outcome.AfterHome == string.Empty);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAHomeDomainItCannotUse()
+    {
+        When.A<HttpAccountChainSourceShould>("builds sources with home domains at another level, at the repository's address, over plain HTTP, and registers one",
+            () => this,
+            _ =>
+            {
+                RepositoryLevel dev = KeyHistoryFixture.DevLevel();
+                string? Problem(RepositoryLevel home)
+                {
+                    try
+                    {
+                        new HttpAccountChainSource(new HttpClient(), dev, home, new Bam.Encryption.DetachedSignatureVerifier(), new HttpAccountChainSourceOptions(), TimeProvider.System);
+                        return null;
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return ex.ParamName;
+                    }
+                }
+
+                ServiceRegistry registry = new ServiceRegistry();
+                registry.AddAccountChainSource(dev, KeyHistoryFixture.HomeLevel());
+                return new HomeSetupOutcome(
+                    Problem(KeyHistoryFixture.HomeLevel() with { Level = ProcessModes.Prod }),
+                    Problem(KeyHistoryFixture.HomeLevel() with { BaseUri = dev.BaseUri }),
+                    Problem(KeyHistoryFixture.HomeLevel() with { BaseUri = new Uri("http://whoiam.example/") }),
+                    Problem(KeyHistoryFixture.HomeLevel()),
+                    registry.Get<HttpAccountChainSource>().HomeDomain?.BaseUri,
+                    new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.Zero }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromSeconds(-1) }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { MaximumStaleFor = null }.Problem() is null
+                        && new HttpAccountChainSourceOptions().MaximumStaleFor == TimeSpan.FromDays(1));
+            })
+            .TheTest
+            .ShouldPass<HomeSetupOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a home domain at another level is refused ({outcome.OtherLevel})", outcome.OtherLevel == "homeDomain");
+                because.ItsTrue($"so is one at the repository's address ({outcome.SameAddress})", outcome.SameAddress == "homeDomain");
+                because.ItsTrue($"and one over plain HTTP to a public host ({outcome.PlainHttp})", outcome.PlainHttp == "homeDomain");
+                because.ItsTrue("a usable home domain is accepted", outcome.Usable is null);
+                because.ItsTrue($"the registration overload passes it through ({outcome.Registered})", outcome.Registered == KeyHistoryFixture.Home);
+                because.ItsTrue("MaximumStaleFor must be positive or null, and defaults to a day", outcome.StaleOptions);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void FailClosedOfflineWithNoCache()
     {
         When.A<HttpAccountChainSourceShould>("looks up an account while the repository is unreachable or failing",
@@ -1012,6 +1260,18 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     private sealed record ZeroIntervalOutcome(int ChainRequests, int NotFoundRequests);
 
     private sealed record FaultOutcome(bool FirstThrew, bool SecondThrew, AccountChainLookup Third, int Requests);
+
+    private sealed record StaleBoundOutcome(AccountChainLookup Within, AccountChainLookup ReplayedPast, bool ReplayAsked, AccountChainLookup FetchedPast, AccountChainLookup NoBound);
+
+    private sealed record FetchedAtOutcome(DateTimeOffset? Fetched, DateTimeOffset? CacheHit, DateTimeOffset? Revalidated, DateTimeOffset RevalidatedAt, DateTimeOffset? Shorter, DateTimeOffset? FellBack);
+
+    private sealed record HomeOutcome(AccountChainLookup ViaHome, List<string> Asked, string? HomeIfNoneMatch, AccountChainLookup After503, AccountChainLookup After404, int RequestsAfter404, string HomeDocument);
+
+    private sealed record HomeAnchorOutcome(AccountChainLookup Fork, AccountChainLookup Older, AccountChainLookup Other, AccountChainLookup HomeMissing);
+
+    private sealed record ETagOutcome(AccountChainLookup ViaHome, string? BeforeOutage, string? AfterHome);
+
+    private sealed record HomeSetupOutcome(string? OtherLevel, string? SameAddress, string? PlainHttp, string? Usable, Uri? Registered, bool StaleOptions);
 
     private sealed record ThrottleOutcome(bool AllCached, int RequestsWithin, int RequestsAfter);
 
