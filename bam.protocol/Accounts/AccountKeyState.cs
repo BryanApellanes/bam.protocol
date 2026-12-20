@@ -79,13 +79,17 @@ public sealed class AccountKeyState
     private readonly List<string> _hashes = new List<string>();
     private readonly Dictionary<long, AccountDeviceKey> _listed = new Dictionary<long, AccountDeviceKey>();
 
-    internal AccountKeyState(string accountId)
+    internal AccountKeyState(string accountId, ProcessModes level)
     {
         AccountId = accountId;
+        Level = level;
     }
 
     /// <summary>The account id: the genesis device key's fingerprint.</summary>
     public string AccountId { get; }
+
+    /// <summary>The deployment level genesis names. No later entry changes it (bam.protocol#235).</summary>
+    public ProcessModes Level { get; }
 
     /// <summary>The seq of the last entry.</summary>
     public long HeadSeq => _hashes.Count - 1;

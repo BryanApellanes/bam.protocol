@@ -44,7 +44,8 @@ public sealed class AccountKeyChain
 /// (spec/account-key-chain.md, Verifying). For each entry, in order: the envelope and payload decode; the seq is its
 /// position; the account is the genesis key's fingerprint; prev is the hash of the envelope before; the signer is a
 /// current device key (never a request key); its DER signature verifies; then <see cref="AccountKeyFolder"/> applies the
-/// operation's rules. Bad input never throws: everything about the chain comes back in the result.
+/// operation's rules. Genesis must name the level the host expects (<see cref="AccountKeyChainOptions.ExpectedLevel"/>,
+/// bam.protocol#235). Bad input never throws: everything about the chain comes back in the result.
 /// <para>
 /// This part (bam.protocol#103 part B) covers device-signed entries. Passkey-signed entries and <c>reset-devices</c> are
 /// refused with <see cref="AccountKeyRefusal.NotYetSupported"/> until their rules land (part C), as do the head and fork
@@ -59,10 +60,10 @@ public sealed class AccountKeyChainVerifier
     private readonly AccountKeyChainOptions _options;
     private readonly IDetachedSignatureVerifier _signatures;
 
-    /// <summary>A verifier with these limits.</summary>
-    /// <param name="options">The limits; checked here.</param>
+    /// <summary>A verifier with this level and these limits.</summary>
+    /// <param name="options">The level and limits; checked here.</param>
     /// <param name="signatures">Verifies the device keys' DER signatures.</param>
-    /// <exception cref="ArgumentOutOfRangeException">A limit is out of range.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The level or a limit is out of range.</exception>
     public AccountKeyChainVerifier(AccountKeyChainOptions options, IDetachedSignatureVerifier signatures)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -115,7 +116,7 @@ public sealed class AccountKeyChainVerifier
             }
 
             AccountKeyEntry entry = decoded.Value!;
-            AccountKeyVerification.Refused? refused = CheckPlace(entry, position, prev, state);
+            AccountKeyVerification.Refused? refused = CheckPlace(entry, position, prev, state, _options.ExpectedLevel);
             if (refused is not null)
             {
                 return refused;
@@ -147,7 +148,7 @@ public sealed class AccountKeyChainVerifier
                 return Refuse(AccountKeyRefusal.BadSignature, position, "The signature doesn't verify over the payload with the signer's device key.");
             }
 
-            state ??= new AccountKeyState(entry.AccountId);
+            state ??= new AccountKeyState(entry.AccountId, ((GenesisOperation)entry.Operation).Level);
             AccountKeyRuleBreak? broken = AccountKeyFolder.Apply(state, entry, signer);
             if (broken is not null)
             {
@@ -161,7 +162,7 @@ public sealed class AccountKeyChainVerifier
         return new AccountKeyVerification.Verified(state!);
     }
 
-    private static AccountKeyVerification.Refused? CheckPlace(AccountKeyEntry entry, int position, string prev, AccountKeyState? state)
+    private static AccountKeyVerification.Refused? CheckPlace(AccountKeyEntry entry, int position, string prev, AccountKeyState? state, ProcessModes expectedLevel)
     {
         if (entry.Seq != position)
         {
@@ -172,9 +173,14 @@ public sealed class AccountKeyChainVerifier
         {
             // The codec only lets genesis sit at seq 0, so this is the genesis entry.
             GenesisOperation genesis = (GenesisOperation)entry.Operation;
-            return entry.AccountId == genesis.Device.DeviceFingerprint
+            if (entry.AccountId != genesis.Device.DeviceFingerprint)
+            {
+                return Refuse(AccountKeyRefusal.WrongAccount, position, "The account id is the genesis device key's fingerprint.");
+            }
+
+            return genesis.Level == expectedLevel
                 ? null
-                : Refuse(AccountKeyRefusal.WrongAccount, position, "The account id is the genesis device key's fingerprint.");
+                : Refuse(AccountKeyRefusal.WrongLevel, position, $"The chain is a {AccountKeyEntryCodec.LevelName(genesis.Level)} chain; this host accepts {AccountKeyEntryCodec.LevelName(expectedLevel)} chains.");
         }
 
         if (entry.AccountId != state!.AccountId)

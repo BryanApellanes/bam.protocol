@@ -79,6 +79,10 @@ public enum AccountKeyRefusal
     /// <summary>A Software device key signed a <c>remove-device</c> or <c>mark-compromised</c> naming a Hardware or
     /// StrongBox key. Software keys may remove or mark only Software keys, themselves included (D8).</summary>
     SoftwareKeyCannotRemoveHardware = 23,
+
+    /// <summary>The chain's genesis names a different deployment level from the one the verifier expects
+    /// (<see cref="AccountKeyChainOptions.ExpectedLevel"/>): a test chain pushed to prod, say (bam.protocol#235).</summary>
+    WrongLevel = 24,
 }
 
 /// <summary>
@@ -110,10 +114,15 @@ public abstract record AccountKeyVerification
 }
 
 /// <summary>
-/// The limits an <see cref="AccountKeyChainVerifier"/> enforces. Checked when the verifier is built.
+/// The level and limits an <see cref="AccountKeyChainVerifier"/> enforces. Checked when the verifier is built.
 /// </summary>
 public sealed class AccountKeyChainOptions
 {
+    /// <summary>The deployment level the host runs at. A chain whose genesis names another level is refused as
+    /// <see cref="AccountKeyRefusal.WrongLevel"/>. Required, so no host verifies chains without saying which level it
+    /// accepts (bam.protocol#235).</summary>
+    public required ProcessModes ExpectedLevel { get; init; }
+
     /// <summary>The most entries a chain may have. 1024 by default; a host may lower it.</summary>
     public int MaximumEntries { get; init; } = 1024;
 
@@ -122,11 +131,17 @@ public sealed class AccountKeyChainOptions
     public int MaximumEnvelopeBytes { get; init; } = AccountKeyEnvelopeCodec.MaximumEnvelopeBytes;
 
     /// <summary>
-    /// Throws when a limit is out of range.
+    /// Throws when the expected level or a limit is out of range.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">A limit is below 1, or the envelope limit is above the codec's.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The level isn't dev, test or prod, a limit is below 1, or the
+    /// envelope limit is above the codec's.</exception>
     public void Validate()
     {
+        if (!AccountKeyEntryCodec.IsLevel(ExpectedLevel))
+        {
+            throw new ArgumentOutOfRangeException(nameof(ExpectedLevel), ExpectedLevel, "Must be dev, test or prod.");
+        }
+
         if (MaximumEntries < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(MaximumEntries), MaximumEntries, "A chain must be allowed at least one entry.");

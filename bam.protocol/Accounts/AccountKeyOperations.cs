@@ -80,9 +80,12 @@ public abstract record AccountKeyOperation
     public abstract AccountKeyOp Op { get; }
 }
 
-/// <summary><c>genesis</c>: the account's first device key. The account id is its fingerprint.</summary>
+/// <summary><c>genesis</c>: the account's first device key and the chain's deployment level. The account id is the
+/// key's fingerprint.</summary>
 /// <param name="Device">The device key.</param>
-public sealed record GenesisOperation(AccountDeviceKey Device) : AccountKeyOperation
+/// <param name="Level">The level the chain belongs to (<c>dev</c>, <c>test</c> or <c>prod</c>; bam.protocol#235). Only
+/// genesis carries it; every later entry inherits it through the hash links, and nothing changes it.</param>
+public sealed record GenesisOperation(AccountDeviceKey Device, ProcessModes Level) : AccountKeyOperation
 {
     /// <inheritdoc />
     public override AccountKeyOp Op => AccountKeyOp.Genesis;

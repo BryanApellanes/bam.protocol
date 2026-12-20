@@ -152,6 +152,9 @@ Given the content's bytes, the envelope, and the signer's account key chain:
    receipts this envelope carries: the process certificate's issuer, validity and `chainRef`; the
    device certificate; the chain from genesis; the keys' status at the head; the account the verifier
    means to trust. Their codes are the certificate verifier's and the chain verifier's.
+   - **The chain is the host's level.** The chain verifier runs at the level the host serves, so content
+     signed under a chain of another level (a test chain's keys, on prod) is refused with the chain
+     verifier's `WrongLevel` (bam.protocol#235).
    - **The chain is the payload's account's.** The chain checked is the one for the account the payload
      names, which the process certificate's `chainRef` already named. A device certificate whose
      `chainRef` names another account is `WrongAccount`.

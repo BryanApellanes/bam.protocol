@@ -198,7 +198,7 @@ public static class AccountKeyEntryCodec
         switch (operation)
         {
             case GenesisOperation genesis:
-                return DeviceLines(genesis.Device);
+                return DeviceLines(genesis.Device).Append("level:" + LevelName(genesis.Level));
             case AddDeviceOperation add:
                 return DeviceLines(add.Device);
             case RemoveDeviceOperation remove:
@@ -263,9 +263,25 @@ public static class AccountKeyEntryCodec
                         }
                     }
                 }
+                else if (op == AccountKeyOp.Genesis)
+                {
+                    string level = reader.Next("level");
+                    if (reader.Problem is null)
+                    {
+                        ProcessModes? parsedLevel = LevelFromName(level);
+                        if (parsedLevel is null)
+                        {
+                            problem = "level is not dev, test or prod.";
+                        }
+                        else
+                        {
+                            operation = new GenesisOperation(device, parsedLevel.Value);
+                        }
+                    }
+                }
                 else
                 {
-                    operation = op == AccountKeyOp.Genesis ? new GenesisOperation(device) : new AddDeviceOperation(device);
+                    operation = new AddDeviceOperation(device);
                 }
 
                 break;
@@ -480,7 +496,7 @@ public static class AccountKeyEntryCodec
 
         return entry.Operation switch
         {
-            GenesisOperation genesis => CheckDevice(genesis.Device),
+            GenesisOperation genesis => LevelNameOrEmpty(genesis.Level).Length == 0 ? "level is not dev, test or prod." : CheckDevice(genesis.Device),
             AddDeviceOperation add => CheckDevice(add.Device),
             RemoveDeviceOperation remove => !AccountKeyText.IsHex64(remove.Fingerprint)
                 ? "fingerprint must be 64 lowercase hex characters."
@@ -601,6 +617,40 @@ public static class AccountKeyEntryCodec
     private static bool CredentialInForm(byte[] credentialId) => credentialId.Length is > 0 and <= MaximumCredentialIdBytes;
 
     private static string ReasonName(AccountKeyRemovalReason reason) => reason == AccountKeyRemovalReason.Compromised ? "compromised" : "retired";
+
+    /// <summary>The name a level has on genesis's <c>level:</c> line: <c>dev</c>, <c>test</c> or <c>prod</c>.</summary>
+    /// <param name="level">The level.</param>
+    /// <returns>Its name.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> isn't one of the three.</exception>
+    public static string LevelName(ProcessModes level)
+    {
+        string name = LevelNameOrEmpty(level);
+        return name.Length != 0 ? name : throw new ArgumentOutOfRangeException(nameof(level), level, "Not a level.");
+    }
+
+    /// <summary>The level a <c>level:</c> value names, in its one spelling; null for anything else.</summary>
+    /// <param name="name">The value.</param>
+    /// <returns>The level, or null.</returns>
+    public static ProcessModes? LevelFromName(string name) => name switch
+    {
+        "dev" => ProcessModes.Dev,
+        "test" => ProcessModes.Test,
+        "prod" => ProcessModes.Prod,
+        _ => null,
+    };
+
+    /// <summary>Whether a level is one the codec writes: dev, test or prod. The one definition the options check too.</summary>
+    /// <param name="level">The level.</param>
+    /// <returns>True for dev, test and prod.</returns>
+    internal static bool IsLevel(ProcessModes level) => LevelNameOrEmpty(level).Length != 0;
+
+    private static string LevelNameOrEmpty(ProcessModes level) => level switch
+    {
+        ProcessModes.Dev => "dev",
+        ProcessModes.Test => "test",
+        ProcessModes.Prod => "prod",
+        _ => string.Empty,
+    };
 
     private static string ProtectionName(DeviceKeyProtection protection) => protection switch
     {
