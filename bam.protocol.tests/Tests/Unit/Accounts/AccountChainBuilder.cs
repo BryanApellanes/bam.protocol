@@ -1,7 +1,10 @@
 using System.Security.Cryptography;
+using System.Text;
 using Bam.Encryption;
+using Bam.Encryption.Cose;
 using Bam.Encryption.DeviceKeys;
 using Bam.Protocol.Accounts;
+using Org.BouncyCastle.Security;
 
 namespace Bam.Protocol.Tests.Unit.Accounts;
 
@@ -40,6 +43,58 @@ internal sealed class TestDevice : IDisposable
 /// Builds account key chains for the tests: each entry encoded, signed with DER ECDSA and enveloped, with seq and prev
 /// filled in from the chain so far unless a test overrides them.
 /// </summary>
+/// <summary>
+/// A recovery passkey for tests (bam.protocol#251): an ES256 key, a credential id and the salt of its recovery tag. It
+/// writes WebAuthn envelopes the way a browser and the app would, and can be told to get one part wrong.
+/// </summary>
+internal sealed class TestRecoveryPasskey : IDisposable
+{
+    public TestRecoveryPasskey(string rpId = "whoiam.is", string origin = "https://dev.whoiam.is")
+    {
+        Key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        RpId = rpId;
+        Origin = origin;
+        CredentialId = RandomNumberGenerator.GetBytes(16);
+        Salt = RandomNumberGenerator.GetBytes(16);
+        RpTag = Convert.ToHexStringLower(HMACSHA256.HashData(Salt, Encoding.ASCII.GetBytes(rpId)));
+        EccPublicKey publicKey = new EccPublicKey(PublicKeyFactory.CreateKey(Key.ExportSubjectPublicKeyInfo()));
+        CoseKey = CborWriter.Encode(Bam.Encryption.Cose.CoseKey.FromEcc(publicKey, CoseAlgorithm.ES256).ToCbor());
+    }
+
+    public ECDsa Key { get; }
+
+    public string RpId { get; }
+
+    public string Origin { get; }
+
+    public byte[] CredentialId { get; }
+
+    public byte[] Salt { get; }
+
+    public string RpTag { get; }
+
+    public byte[] CoseKey { get; }
+
+    public AccountKeySigner Signer => AccountKeySigner.Passkey(RpId, CredentialId);
+
+    public AddRecoveryOperation AddRecovery() => new AddRecoveryOperation(RpTag, CredentialId, CoseKey);
+
+    public RemoveRecoveryOperation RemoveRecovery() => new RemoveRecoveryOperation(RpTag, CredentialId);
+
+    /// <summary>A WebAuthn envelope for the entry: UP and UV set, the payload's challenge, and a low-S signature.</summary>
+    public byte[] Envelope(AccountKeyEntry entry, string? origin = null, byte flags = 0x05)
+    {
+        byte[] payload = AccountKeyEntryCodec.Encode(entry).Value ?? throw new InvalidOperationException(AccountKeyEntryCodec.Encode(entry).Error);
+        byte[] clientData = Encoding.UTF8.GetBytes("{\"type\":\"webauthn.get\",\"challenge\":\"" + TaggedPayload.ChallengeFor(payload) + "\",\"origin\":\"" + (origin ?? Origin) + "\",\"crossOrigin\":false}");
+        byte[] authenticatorData = SHA256.HashData(Encoding.ASCII.GetBytes(RpId)).Concat(new byte[] { flags, 0, 0, 0, 0 }).ToArray();
+        byte[] signed = authenticatorData.Concat(SHA256.HashData(clientData)).ToArray();
+        byte[] signature = AccountKeyDerSignature.Canonicalize(Key.SignData(signed, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+        return AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.WebAuthn(payload, authenticatorData, clientData, signature, RpId, Salt)).Value!;
+    }
+
+    public void Dispose() => Key.Dispose();
+}
+
 internal sealed class AccountChainBuilder
 {
     private readonly List<byte[]> _envelopes = new List<byte[]>();
@@ -71,6 +126,12 @@ internal sealed class AccountChainBuilder
         return this;
     }
 
+    public AccountChainBuilder AddPasskey(AccountKeyOperation operation, TestRecoveryPasskey passkey, string? origin = null, byte flags = 0x05)
+    {
+        _envelopes.Add(passkey.Envelope(Next(operation, passkey.Signer), origin, flags));
+        return this;
+    }
+
     public AccountKeyEntry Next(AccountKeyOperation operation, AccountKeySigner signer) => new AccountKeyEntry(AccountId, _envelopes.Count, Chain.NextPrev, operation, signer);
 
     public static byte[] Envelope(AccountKeyEntry entry, ECDsa signingKey)
@@ -81,6 +142,10 @@ internal sealed class AccountChainBuilder
     }
 
     public static AccountKeyChainVerifier Verifier(AccountKeyChainOptions? options = null) => new AccountKeyChainVerifier(options ?? new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev }, new DetachedSignatureVerifier());
+
+    public static AccountKeyChainVerifier PasskeyVerifier(params TestRecoveryPasskey[] passkeys)
+        => new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev }, new DetachedSignatureVerifier(),
+            RelyingPartyPolicy.For(ProcessModes.Dev, passkeys.GroupBy(passkey => passkey.RpId).Select(group => new RelyingPartyEntry(group.Key, group.Select(passkey => passkey.Origin).Distinct().ToArray()))));
 
     public static string Tag(string label) => Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(label)));
 }

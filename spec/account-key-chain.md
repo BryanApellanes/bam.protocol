@@ -9,12 +9,13 @@ This file is the wire format. Every implementation produces and reads the same b
 in [`vectors/account-key-chain.json`](vectors/account-key-chain.json) pin it, and are written by
 `vectors/tools/generate.py`, independently of the C# code.
 
-**Status:** part B of bam.protocol#103. It covers the bytes and the rules for entries signed by device
-keys. Entries signed by recovery passkeys (delays, cancels, `reset-devices`, the home RP id) and the
-rules for a push against a domain's accepted chain (`ConflictBelowHead`, `Fork`) arrive in part C.
-Until then a verifier refuses those entries with `NotYetSupported` rather than half checking them.
-Part C also has to give the WebAuthn envelope one encoding, as this part does for DER: the passkey's
-signature normalized to low S, and the rest of the assertion pinned so that no part can be re-spelled.
+**Status:** part B of bam.protocol#103, plus part C's first slice (bam.protocol#251). It covers the bytes,
+the rules for entries signed by device keys, the WebAuthn envelope's one form, and what a recovery passkey
+may sign at once: `remove-device` and `mark-compromised`. The delayed entries (a passkey-signed `add-device`,
+and `reset-devices`, with their cancels and the home RP id) arrive with bam.protocol#253, and the rules for
+a push against a domain's accepted chain (`ConflictBelowHead`, `Fork`) with bam.protocol#252. Until then a
+verifier refuses the delayed entries with `NotYetSupported` rather than half checking them. The vectors
+for passkey-signed entries are in [`vectors/account-key-chain-passkeys.json`](vectors/account-key-chain-passkeys.json).
 
 ## Entries
 
@@ -67,12 +68,12 @@ that doesn't come back byte for byte is refused.
 |---|---|---|
 | `genesis` | `device`, `request`, `name`, `protection`, `level` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
 | `add-device` | `device`, `request`, `name`, `protection` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
-| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed, except that a `software` key may remove only `software` keys (D8). A recovery passkey (part C). |
-| `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key. |
-| `remove-recovery` | `rptag`, `credential` | A current device key. |
+| `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed, except that a `software` key may remove only `software` keys (D8). A recovery passkey, unless the key is the last current device key. |
+| `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key whose protection isn't `software`. |
+| `remove-recovery` | `rptag`, `credential` | A current device key whose protection isn't `software`. |
 | `link` | `domaintag`, `handletag`, `nonce` | A current device key. |
 | `unlink` | `domaintag` | A current device key. |
-| `mark-compromised` | `fingerprint`, `since` | A current device key, except that a `software` key may mark only `software` keys (D8). A recovery passkey (part C). |
+| `mark-compromised` | `fingerprint`, `since` | A current device key, except that a `software` key may mark only `software` keys (D8). A recovery passkey. |
 | `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled` | A recovery passkey on the home domain (part C). |
 
 | Field | Form |
@@ -87,7 +88,7 @@ that doesn't come back byte for byte is refused.
 | `since` | For `compromised`, the time since which the key may have been in someone else's hands. Empty for `retired`. |
 | `rptag`, `domaintag`, `handletag` | `HMAC-SHA256(salt, value)` with a random 16-byte salt per entry (D6). The salts stay on the device and the home domain. |
 | `credential` | A passkey's credential id: 1 to 1023 bytes. |
-| `cosekey` | The passkey's public key as an encoded COSE_Key, at most 1024 bytes. |
+| `cosekey` | The passkey's public key as an encoded COSE_Key, at most 1024 bytes. A verifier accepts only ES256 on P-256 (`kty` 2, `alg` -7, `crv` 1) in `add-recovery`, else `UnsupportedRecoveryKey`, so no recovery that can never sign gets listed. |
 | `nonce` | The domain's single-use link nonce: 16 to 128 base64url characters. |
 | `cancelled` | The seq of the cancelled recovery `add-device`. |
 
@@ -115,7 +116,12 @@ parts      (each: 4-byte big-endian length, then that many bytes)
   5. the RP id in ASCII;
   6. the 16-byte salt of the passkey's recovery tag.
 
-  The challenge is `TaggedPayload.ChallengeFor(payload)`.
+  The challenge is `TaggedPayload.ChallengeFor(payload)`: base64url SHA-256 of the payload. The
+  signature is strict DER with a low S, as for kind 1; a writer canonicalizes the authenticator's
+  signature before it builds the envelope. Every other byte is signed or bound to something signed:
+  parts 1 to 3 are signed directly, part 5 is bound by the rpIdHash and the signer line, and part 6
+  by the recovery tag. So a WebAuthn envelope, too, has one encoding and one hash. Its rules are in
+  "Passkey-signed entries", below.
 
 **Limits.**
 - Every part is 1 to 65 536 bytes, and an envelope is at most 262 144 bytes.
@@ -142,10 +148,12 @@ For each entry, in order:
    - After seq 0, `account` is the same as genesis, and `prev` is the hash of the envelope before.
 3. **Signer.**
    - Genesis is signed by the key it lists.
-   - Every other entry is signed by a device key that is current at that point. A request key is
-     refused as `RequestKeyCannotSign`.
+   - Every other entry is signed by a device key that is current at that point, or by a listed
+     recovery passkey. A request key is refused as `RequestKeyCannotSign`, and a passkey signing
+     genesis as `PasskeyCannotSign`.
    - A device key's signature is DER, is in its one form (strict DER, low S), and verifies with
      SHA-256 over the payload.
+   - A recovery passkey's assertion passes the checks in "Passkey-signed entries", below.
 4. **The operation's rules.**
    - `add-device`:
      - The signer's protection isn't `software`.
@@ -163,13 +171,58 @@ For each entry, in order:
        - a `retired` key becomes `compromised` since T;
        - a key already compromised since T₀ needs T earlier than T₀.
    - D8 stops a stolen Software key, a browser profile say, from directly removing or marking compromised a
-     `hardware` or `strongbox` key. It says nothing about recovery passkeys: `add-recovery` and `remove-recovery`
-     are open to any current device key (see bam.protocol#103 part C).
-   - `add-recovery` names a passkey not already listed, and `remove-recovery` one that is listed.
+     `hardware` or `strongbox` key.
+   - `add-recovery` and `remove-recovery`, checked in this order:
+     - The signer's protection isn't `software`, else `SoftwareKeyCannotChangeRecovery` (the owner's ruling on
+       bam.protocol#103, 2026-12-08). A stolen browser profile can neither list its own recovery passkey nor
+       strip the owner's.
+     - For `add-recovery`, `cosekey` is ES256 on P-256, else `UnsupportedRecoveryKey`.
+     - `add-recovery` names a passkey not already listed, else `RecoveryAlreadyListed`; `remove-recovery` one
+       that is listed, else `UnknownRecovery`.
    - `link` names a domain not already linked, and `unlink` one that is linked.
 
 A device key may remove the last current device key, itself included. After that only a recovery
-passkey can add one (part C).
+passkey can add one (bam.protocol#253). A recovery passkey can't remove the last current device key.
+
+### Passkey-signed entries
+
+A recovery passkey signs as `passkey:<RP id>:<credential id>`. The verifier holds an
+`IRelyingPartyPolicy` for its level: the RP ids whose passkeys may sign there, and the exact origins
+each allows (the same table the level's passkey sign-in uses). A verifier built without one allows no
+RP id, so every passkey-signed entry is refused as `RpIdNotAllowed`. A policy for one level can't be
+given to a verifier for another.
+
+The assertion is checked in this order, and the first check that fails gives the code:
+1. The envelope is kind 2, else `WrongSignatureKind`.
+2. Part 5 is the signer line's RP id, else `BadAssertion`.
+3. The policy allows the RP id, else `RpIdNotAllowed`.
+4. A listed recovery passkey has the signer's credential id, else `UnknownRecovery`, and
+   `HMAC-SHA256(part 6, RP id)` in lowercase hex is its `rptag`, else `RpTagMismatch`.
+5. clientDataJSON, else `BadAssertion`:
+   - it is strict UTF-8 and one JSON object, and no object in it repeats a member (parsers disagree
+     about which copy wins, and browsers never repeat one);
+   - `type` is `webauthn.get`;
+   - `challenge` is `TaggedPayload.ChallengeFor(payload)`;
+   - `crossOrigin` is absent or false.
+
+   Then the policy allows its `origin` for the RP id, else `OriginNotAllowed`.
+6. authenticatorData, else `BadAssertion`: it parses, with nothing after its last field; its rpIdHash
+   is SHA-256 of the RP id; UP and UV are both set; AT is clear; and if ED is set, the extensions are
+   a CBOR map. The sign count is ignored: synced passkeys send 0, and the challenge already binds seq
+   and prev, so an assertion can't be replayed in another entry.
+7. The signature is strict DER with a low S, else `NonCanonicalSignature`.
+8. It verifies with ES256 over `authenticatorData || SHA-256(clientDataJSON)` under the recovery's
+   `cosekey`, else `BadSignature`.
+
+Then the operation's rules for a passkey:
+- `remove-device` names a current device key, else `UnknownKey`, that isn't the last one, else
+  `PasskeyCannotRemoveLastDevice`. It takes effect at once. D8 doesn't apply: a passkey isn't a
+  Software key.
+- `mark-compromised` follows the device-key rules without D8: it names a removed device key, else
+  `UnknownKey`, and may only tighten the removal, else `WouldLoosenRemoval`.
+- `add-device` and `reset-devices` are delayed, and refused as `NotYetSupported` until
+  bam.protocol#253.
+- `genesis`, `add-recovery`, `remove-recovery`, `link` and `unlink` are refused as `PasskeyCannotSign`.
 
 **Removal never rewrites history.** Removing a key, or marking it compromised, never undoes an entry
 already in the chain, including entries the key wrote after its `compromisedSince`. The chain stays
@@ -288,6 +341,9 @@ The codes are:
 - `WrongLevel`;
 - `SoftwareKeyCannotAddDevice`, `SoftwareKeyCannotRemoveHardware`, `KeyAlreadyListed`, `UnknownKey`, `WouldLoosenRemoval`;
 - `RecoveryAlreadyListed`, `UnknownRecovery`, `DomainAlreadyLinked`, `DomainNotLinked`;
+- `SoftwareKeyCannotChangeRecovery`, `UnsupportedRecoveryKey`;
+- `RpIdNotAllowed`, `OriginNotAllowed`, `BadAssertion`, `RpTagMismatch`;
+- `PasskeyCannotSign`, `PasskeyCannotRemoveLastDevice`;
 - `NotYetSupported`.
 
 A refusal of the whole chain (`EmptyChain`, `TooManyEntries`) reports seq -1. Every other refusal

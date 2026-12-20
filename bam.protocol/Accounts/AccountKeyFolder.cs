@@ -50,6 +50,16 @@ public static class AccountKeyFolder
             case MarkCompromisedOperation mark:
                 return MarkCompromised(state, mark, signer);
             case AddRecoveryOperation addRecovery:
+                if (signer.Protection == DeviceKeyProtection.Software)
+                {
+                    return new AccountKeyRuleBreak(AccountKeyRefusal.SoftwareKeyCannotChangeRecovery, "A Software device key can't sign add-recovery.");
+                }
+
+                if (!AccountKeyPasskeyCheck.IsSupportedRecoveryKey(addRecovery.CoseKey))
+                {
+                    return new AccountKeyRuleBreak(AccountKeyRefusal.UnsupportedRecoveryKey, "A recovery passkey's key must be ES256 on P-256.");
+                }
+
                 if (state.HasRecovery(addRecovery.RpTag, addRecovery.CredentialId))
                 {
                     return new AccountKeyRuleBreak(AccountKeyRefusal.RecoveryAlreadyListed, "add-recovery lists a passkey already listed.");
@@ -58,6 +68,11 @@ public static class AccountKeyFolder
                 state.AddRecovery(new AccountRecoveryRecord(addRecovery.RpTag, addRecovery.CredentialId, addRecovery.CoseKey, entry.Seq));
                 return null;
             case RemoveRecoveryOperation removeRecovery:
+                if (signer.Protection == DeviceKeyProtection.Software)
+                {
+                    return new AccountKeyRuleBreak(AccountKeyRefusal.SoftwareKeyCannotChangeRecovery, "A Software device key can't sign remove-recovery.");
+                }
+
                 if (!state.HasRecovery(removeRecovery.RpTag, removeRecovery.CredentialId))
                 {
                     return new AccountKeyRuleBreak(AccountKeyRefusal.UnknownRecovery, "remove-recovery names a passkey that isn't listed.");
@@ -82,7 +97,7 @@ public static class AccountKeyFolder
                 state.Unlink(unlink.DomainTag);
                 return null;
             default:
-                return new AccountKeyRuleBreak(AccountKeyRefusal.NotYetSupported, $"{AccountKeyEntryCodec.OpName(entry.Operation.Op)} is checked by the passkey rules, which aren't here yet.");
+                return new AccountKeyRuleBreak(AccountKeyRefusal.NotYetSupported, $"{AccountKeyEntryCodec.OpName(entry.Operation.Op)} is checked by part C's delay rules, which aren't here yet (bam.protocol#253).");
         }
     }
 
@@ -105,8 +120,9 @@ public static class AccountKeyFolder
     /// <summary>
     /// Whether a Software signer is reaching for a key whose device isn't Software (D8, as extended by the owner on
     /// 2026-12-03): a stolen Software key, a browser profile say, can't directly remove a Hardware or StrongBox key,
-    /// or mark one compromised. It runs after the target is found and before mark-compromised's tightening check. It
-    /// doesn't cover recovery passkeys, which any current device key may add or remove.
+    /// or mark one compromised. It runs after the target is found and before mark-compromised's tightening check.
+    /// Recovery passkeys have a stricter rule: a Software key can't add or remove one at all
+    /// (<see cref="AccountKeyRefusal.SoftwareKeyCannotChangeRecovery"/>, the owner's ruling on bam.protocol#103).
     /// </summary>
     private static bool SoftwareKeyReachesPast(AccountKeyState state, AccountDeviceKey signer, string targetFingerprint)
         => signer.Protection == DeviceKeyProtection.Software && state.ProtectionOf(targetFingerprint) != DeviceKeyProtection.Software;
@@ -124,6 +140,26 @@ public static class AccountKeyFolder
             return new AccountKeyRuleBreak(AccountKeyRefusal.SoftwareKeyCannotRemoveHardware, "A Software device key may mark only Software keys compromised (D8).");
         }
 
+        return Tighten(state, mark, status);
+    }
+
+    /// <summary>
+    /// The part of <c>mark-compromised</c> every signer shares: it names a removed device key, else
+    /// <see cref="AccountKeyRefusal.UnknownKey"/>, and may only tighten the removal, else <see cref="AccountKeyRefusal.WouldLoosenRemoval"/>.
+    /// </summary>
+    internal static AccountKeyRuleBreak? MarkCompromisedBy(AccountKeyState state, MarkCompromisedOperation mark)
+    {
+        AccountKeyStatus status = state.StatusOf(mark.Fingerprint);
+        if (status.Kind != AccountKeyStatusKind.Removed || status.Role != AccountKeyRole.Device)
+        {
+            return new AccountKeyRuleBreak(AccountKeyRefusal.UnknownKey, "mark-compromised names a key that isn't a removed device key.");
+        }
+
+        return Tighten(state, mark, status);
+    }
+
+    private static AccountKeyRuleBreak? Tighten(AccountKeyState state, MarkCompromisedOperation mark, AccountKeyStatus status)
+    {
         if (status.Reason == AccountKeyRemovalReason.Compromised && mark.Since >= status.CompromisedSince)
         {
             return new AccountKeyRuleBreak(AccountKeyRefusal.WouldLoosenRemoval, $"The key is already compromised since {status.CompromisedSince}; mark-compromised can only move that earlier.");

@@ -59,7 +59,8 @@ public enum AccountKeyRefusal
     /// <summary>An <c>add-recovery</c> lists a passkey already listed.</summary>
     RecoveryAlreadyListed = 17,
 
-    /// <summary>A <c>remove-recovery</c> names a passkey that isn't listed.</summary>
+    /// <summary>A <c>remove-recovery</c> names a passkey that isn't listed, or a passkey-signed entry's signer isn't a listed
+    /// recovery passkey.</summary>
     UnknownRecovery = 18,
 
     /// <summary>A <c>link</c> names a domain already linked.</summary>
@@ -68,8 +69,8 @@ public enum AccountKeyRefusal
     /// <summary>An <c>unlink</c> names a domain that isn't linked.</summary>
     DomainNotLinked = 20,
 
-    /// <summary>A passkey signed the entry, or it's a <c>reset-devices</c>. Their rules (delays, cancels, the home RP id)
-    /// arrive with bam.protocol#103 part C; until then such a chain is refused rather than half checked.</summary>
+    /// <summary>A passkey-signed <c>add-device</c>, or any <c>reset-devices</c>. Their rules (delays, cancels, the home RP id)
+    /// arrive with part C's delays (bam.protocol#253); until then such a chain is refused rather than half checked.</summary>
     NotYetSupported = 21,
 
     /// <summary>A device key's signature is not in its one form: strict DER with a low S
@@ -83,6 +84,33 @@ public enum AccountKeyRefusal
     /// <summary>The chain's genesis names a different deployment level from the one the verifier expects
     /// (<see cref="AccountKeyChainOptions.ExpectedLevel"/>): a test chain pushed to prod, say (bam.protocol#235).</summary>
     WrongLevel = 24,
+
+    /// <summary>A Software device key signed <c>add-recovery</c> or <c>remove-recovery</c> (the owner's ruling on
+    /// bam.protocol#103, 2026-12-08): a stolen browser profile can't add or strip recovery passkeys.</summary>
+    SoftwareKeyCannotChangeRecovery = 25,
+
+    /// <summary><c>add-recovery</c> lists a COSE key that isn't ES256 on P-256, the only kind a recovery passkey may sign with.</summary>
+    UnsupportedRecoveryKey = 26,
+
+    /// <summary>A passkey-signed entry's RP id isn't one the host's <see cref="IRelyingPartyPolicy"/> allows at this level.</summary>
+    RpIdNotAllowed = 27,
+
+    /// <summary>A passkey assertion's clientDataJSON origin isn't one the policy allows for its RP id.</summary>
+    OriginNotAllowed = 28,
+
+    /// <summary>A passkey assertion isn't in its one form: the clientDataJSON or authenticatorData is malformed, the type,
+    /// challenge or <c>crossOrigin</c> is wrong, the rpIdHash doesn't match, UP or UV is clear, or AT is set.</summary>
+    BadAssertion = 29,
+
+    /// <summary>The envelope's salt and RP id don't give the <c>rptag</c> of the listed recovery passkey with the signer's credential id.</summary>
+    RpTagMismatch = 30,
+
+    /// <summary>A recovery passkey signed an operation only a device key may sign: <c>genesis</c>, <c>add-recovery</c>,
+    /// <c>remove-recovery</c>, <c>link</c> or <c>unlink</c>.</summary>
+    PasskeyCannotSign = 31,
+
+    /// <summary>A recovery passkey tried to remove the last current device key. Only a device key may do that, itself included.</summary>
+    PasskeyCannotRemoveLastDevice = 32,
 }
 
 /// <summary>
