@@ -128,13 +128,18 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
   can rewind what the other served. Its refusal stands. Its `404` doesn't, because only the repository is
   asked to hold every account: the answer is then the same as when the home domain is down. The reader
   keeps only the repository's `ETag`s.
-- When neither answers, the reader uses the chain it holds now if it reaches the seq and a repository
-  confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
+- When neither answers, the reader uses the chain it holds now if it reaches the seq and the repository
+  or the home domain confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
   a host may remove the limit). It can't see a removal made since then (Q13), and the limit bounds how
   long an outage can hide one. With no such chain the answer is *unavailable*, which a verifier reads as
   unverified, never as valid.
-- Every chain a reader returns says when a repository last confirmed it, so a verify page can say how old
-  its key list is.
+- The same limit applies when a source answers with an older chain than the one held (a lagging
+  repository, or a home domain restored from a backup): the reader answers with the chain it holds only if
+  it was confirmed within the limit, and otherwise the answer is *unavailable*. An older chain says nothing
+  about removals past its own head, so it doesn't renew the held one. The freshness window must not be
+  longer than the staleness limit.
+- Every chain a reader returns says when the repository or the home domain last confirmed it, so a verify
+  page can say how old its key list is.
 
 The seq a verifier asks for is a lower bound only (bam.protocol#261). A chain that reaches it proves the
 signer's entry exists, but not that it is the account's current state: a later entry that removes the

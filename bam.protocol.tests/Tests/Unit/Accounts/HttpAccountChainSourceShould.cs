@@ -845,6 +845,7 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
             .ShouldPass<HomeOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"with the repository unreachable the home domain's head 9 is found ({outcome.ViaHome})", outcome.ViaHome is AccountChainLookup.Found { FromCache: false, State.HeadSeq: 9 });
+                because.ItsTrue($"dated when the home domain was asked ({(outcome.ViaHome as AccountChainLookup.Found)?.FetchedAt})", (outcome.ViaHome as AccountChainLookup.Found)?.FetchedAt == Start);
                 because.ItsTrue($"asked after the repository, at keys/{{accountId}} under the home domain ({string.Join(", ", outcome.Asked)})", outcome.Asked.Count == 2 && outcome.Asked[1] == outcome.HomeDocument);
                 because.ItsTrue($"without If-None-Match ({outcome.HomeIfNoneMatch})", outcome.HomeIfNoneMatch == string.Empty);
                 because.ItsTrue($"a 503 from the repository also goes to the home domain ({outcome.After503})", outcome.After503 is AccountChainLookup.Found { State.HeadSeq: 9 });
@@ -895,6 +896,53 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                 because.ItsTrue($"its head 7 is answered with the repository's head 9 ({outcome.Older})", outcome.Older is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
                 because.ItsTrue($"another account's chain is refused ({outcome.Other})", outcome.Other is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.WrongAccount });
                 because.ItsTrue($"and its 404 with the repository down is unavailable, saying both ({outcome.HomeMissing})", outcome.HomeMissing is AccountChainLookup.Unavailable { Message: var message } && message.Contains("repository") && message.Contains("home domain"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void HoldAnOlderChainFromEitherSourceToMaximumStaleFor()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 9 at T0, then the home domain (repository down) or the repository itself serves head 7, within and past MaximumStaleFor",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                HttpAccountChainSourceOptions hour = new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) };
+
+                ManualClock homeClock = new ManualClock(Start);
+                bool repositoryUp = true;
+                ScriptedRepository viaHome = new ScriptedRepository().Then(request =>
+                    KeyHistoryFixture.ToHome(request) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7))
+                    : repositoryUp ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)) : null);
+                HttpAccountChainSource withHome = KeyHistoryFixture.SourceWithHome(viaHome, homeClock, hour);
+                withHome.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                repositoryUp = false;
+                homeClock.Advance(TimeSpan.FromMinutes(30));
+                AccountChainLookup homeWithin = withHome.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                homeClock.Advance(TimeSpan.FromMinutes(31));
+                AccountChainLookup homePast = withHome.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+
+                ManualClock repositoryClock = new ManualClock(Start);
+                ScriptedRepository lagging = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                HttpAccountChainSource repositoryOnly = KeyHistoryFixture.Source(lagging, repositoryClock, hour);
+                repositoryOnly.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                repositoryClock.Advance(TimeSpan.FromMinutes(30));
+                AccountChainLookup repositoryWithin = repositoryOnly.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                repositoryClock.Advance(TimeSpan.FromMinutes(31));
+                AccountChainLookup repositoryPast = repositoryOnly.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new OlderChainOutcome(homeWithin, homePast, repositoryWithin, repositoryPast);
+            })
+            .TheTest
+            .ShouldPass<OlderChainOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"within the limit the home domain's head 7 is answered with head 9, still dated T0 ({outcome.HomeWithin})", outcome.HomeWithin is AccountChainLookup.Found { State.HeadSeq: 9 } found && found.FetchedAt == Start);
+                because.ItsTrue($"past it, the lookup is unavailable, saying how old the held chain is ({outcome.HomePast})", outcome.HomePast is AccountChainLookup.Unavailable { Message: var home } && home.Contains("older chain") && home.Contains("MaximumStaleFor"));
+                because.ItsTrue($"a lagging repository is held to the same limit: head 9 within it ({outcome.RepositoryWithin})", outcome.RepositoryWithin is AccountChainLookup.Found { State.HeadSeq: 9 } held && held.FetchedAt == Start);
+                because.ItsTrue($"and unavailable past it ({outcome.RepositoryPast})", outcome.RepositoryPast is AccountChainLookup.Unavailable { Message: var repository } && repository.Contains("older chain"));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -974,7 +1022,10 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                     new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.Zero }.Problem() is not null
                         && new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromSeconds(-1) }.Problem() is not null
                         && new HttpAccountChainSourceOptions { MaximumStaleFor = null }.Problem() is null
-                        && new HttpAccountChainSourceOptions().MaximumStaleFor == TimeSpan.FromDays(1));
+                        && new HttpAccountChainSourceOptions().MaximumStaleFor == TimeSpan.FromDays(1)
+                        && new HttpAccountChainSourceOptions { CacheFor = TimeSpan.FromHours(2), MaximumStaleFor = TimeSpan.FromHours(1) }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { CacheFor = TimeSpan.FromHours(1), MaximumStaleFor = TimeSpan.FromHours(1) }.Problem() is null
+                        && new HttpAccountChainSourceOptions { CacheFor = TimeSpan.FromDays(3), MaximumStaleFor = null }.Problem() is null);
             })
             .TheTest
             .ShouldPass<HomeSetupOutcome>((because, outcome) =>
@@ -984,7 +1035,7 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                 because.ItsTrue($"and one over plain HTTP to a public host ({outcome.PlainHttp})", outcome.PlainHttp == "homeDomain");
                 because.ItsTrue("a usable home domain is accepted", outcome.Usable is null);
                 because.ItsTrue($"the registration overload passes it through ({outcome.Registered})", outcome.Registered == KeyHistoryFixture.Home);
-                because.ItsTrue("MaximumStaleFor must be positive or null, and defaults to a day", outcome.StaleOptions);
+                because.ItsTrue("MaximumStaleFor must be positive or null, defaults to a day, and can't be shorter than CacheFor", outcome.StaleOptions);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -1268,6 +1319,8 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     private sealed record HomeOutcome(AccountChainLookup ViaHome, List<string> Asked, string? HomeIfNoneMatch, AccountChainLookup After503, AccountChainLookup After404, int RequestsAfter404, string HomeDocument);
 
     private sealed record HomeAnchorOutcome(AccountChainLookup Fork, AccountChainLookup Older, AccountChainLookup Other, AccountChainLookup HomeMissing);
+
+    private sealed record OlderChainOutcome(AccountChainLookup HomeWithin, AccountChainLookup HomePast, AccountChainLookup RepositoryWithin, AccountChainLookup RepositoryPast);
 
     private sealed record ETagOutcome(AccountChainLookup ViaHome, string? BeforeOutage, string? AfterHome);
 

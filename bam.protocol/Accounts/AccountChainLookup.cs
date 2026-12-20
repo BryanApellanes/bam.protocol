@@ -50,7 +50,7 @@ public abstract record AccountChainLookup
     public sealed record Found(AccountKeyChain Chain, AccountKeyState State, bool FromCache) : AccountChainLookup
     {
         /// <summary>
-        /// When a repository last confirmed this chain (a 200 or 304 that left it cached), so a verify page can say how
+        /// When the repository or the home domain last confirmed this chain (a 200 or 304 that left it cached), so a verify page can say how
         /// old its key list is (bam.protocol#249). Default when the source doesn't track it.
         /// </summary>
         public DateTimeOffset FetchedAt { get; init; }

@@ -19,10 +19,11 @@ namespace Bam.Protocol.Accounts;
 /// <see cref="HttpAccountChainSourceOptions.FetchTimeout"/>. When the repository can't be reached, times out or
 /// answers with an error, the source asks the home domain when it was given one (bam.protocol#249; the design's
 /// Alternative C), under the same rules and against the same cache. When neither answers, a cached chain that reaches
-/// <c>n</c> is still used, if a repository confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>
+/// <c>n</c> is still used, if the repository or the home domain confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>
 /// (it can't see a later removal; threeheadz-tracker#62 Q13); with no such chain the lookup is
 /// <see cref="AccountChainLookup.Unavailable"/>, which a verifier reads as unverified, never valid. Every
-/// <see cref="AccountChainLookup.Found"/> says when a repository last confirmed its chain.
+/// <see cref="AccountChainLookup.Found"/> says when the repository or the home domain last confirmed its chain, and
+/// a source that answers with an older chain than the cached one gets the cached chain only within the same limit.
 /// </para>
 /// <para>
 /// A caller can't make the source ask the repository once per lookup (bam.protocol#260). Lookups for one account share
@@ -225,14 +226,15 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// Asks the repository once and, when it is down and there is a home domain, the home domain once. An answer from
     /// neither comes back as <see cref="AccountChainLookup.Unavailable"/> whatever is cached; each caller then falls back
     /// for the seq it asked for. A refusal from the home domain stands (it fails closed); its 404 doesn't, since only the
-    /// repository is asked to hold every account.
+    /// repository is asked to hold every account. Either source's older chain is answered with the cached one only within
+    /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/> (<see cref="Unconfirmed"/>).
     /// </summary>
     private async Task<AccountChainLookup> FetchAsync(string accountId, Uri address, CachedChain? cached)
     {
         AccountChainLookup repository = await FetchFromAsync(_level, accountId, address, cached).ConfigureAwait(false);
         if (repository is not AccountChainLookup.Unavailable down || _homeDomain is null)
         {
-            return repository;
+            return Unconfirmed(repository, $"The repository at {_level.BaseUri} served an older chain than the one held.");
         }
 
         AccountChainLookup home = await FetchFromAsync(_homeDomain, accountId, _homeDomain.DocumentUri(accountId), null).ConfigureAwait(false);
@@ -240,8 +242,27 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         {
             AccountChainLookup.NotFound => new AccountChainLookup.Unavailable($"{down.Message} The home domain at {_homeDomain.BaseUri} has no chain for the account."),
             AccountChainLookup.Unavailable homeDown => new AccountChainLookup.Unavailable($"{down.Message} {homeDown.Message}"),
-            _ => home,
+            _ => Unconfirmed(home, $"{down.Message} The home domain at {_homeDomain.BaseUri} served an older chain than the one held."),
         };
+    }
+
+    /// <summary>
+    /// Holds a source's older chain to the staleness limit. When <see cref="Settle"/> answered a fetch with the cached chain
+    /// because the source served a prefix of it, nothing confirmed the cached chain: the prefix says nothing about removals
+    /// past its own head. So the cached chain stands in only while it is younger than
+    /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>, as it would for a source that couldn't answer;
+    /// past it the lookup is unavailable. Any other answer passes through. A chain this fetch stored, a 304 included,
+    /// carries this fetch's time and is never held back.
+    /// </summary>
+    private AccountChainLookup Unconfirmed(AccountChainLookup outcome, string message)
+    {
+        if (outcome is AccountChainLookup.Found found && _options.MaximumStaleFor is TimeSpan stale && _time.GetUtcNow() - found.FetchedAt >= stale)
+        {
+            // Each caller's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
+            return new AccountChainLookup.Unavailable(message);
+        }
+
+        return outcome;
     }
 
     /// <summary>
@@ -441,8 +462,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         Usable(Cached(accountId), minimumHeadSeq, message, _time.GetUtcNow());
 
     /// <summary>
-    /// A cached chain standing in for a source that couldn't answer: used when it reaches the seq and a repository
-    /// confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>; otherwise the lookup is
+    /// A cached chain standing in for a source that couldn't answer: used when it reaches the seq and the repository or
+    /// the home domain confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>; otherwise the lookup is
     /// unavailable, with <paramref name="message"/> saying why.
     /// </summary>
     private AccountChainLookup Usable(CachedChain? cached, long minimumHeadSeq, string message, DateTimeOffset now)
@@ -452,7 +473,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             return new AccountChainLookup.Unavailable(message);
         }
 
-        if (_options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt > stale)
+        if (_options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt >= stale)
         {
             return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).");
         }
