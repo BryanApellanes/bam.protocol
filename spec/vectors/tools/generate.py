@@ -789,9 +789,10 @@ def account_key_chain():
     ]
 
     salt = hashlib.sha256(b'account salt rp').digest()[:16]
-    authenticator_data = hashlib.sha256(b'whoiam.is').digest() + b'\x01' + (0).to_bytes(4, 'big')
-    client_data = b'{"type":"webauthn.get","challenge":"' + b64url(hashlib.sha256(chain[0]['payload']).digest()).encode() + b'","origin":"https://www.whoiam.is"}'
-    webauthn_signature = der(*sign(recovery.d, authenticator_data + hashlib.sha256(client_data).digest()))
+    # UP and UV set, a dev origin and a low S, as part C requires (bam.protocol#251). The payload is still the genesis.
+    authenticator_data = hashlib.sha256(b'whoiam.is').digest() + b'\x05' + (0).to_bytes(4, 'big')
+    client_data = b'{"type":"webauthn.get","challenge":"' + b64url(hashlib.sha256(chain[0]['payload']).digest()).encode() + b'","origin":"https://dev.whoiam.is","crossOrigin":false}'
+    webauthn_signature = der(*low_s_sign(recovery.d, authenticator_data + hashlib.sha256(client_data).digest()))
 
     def status(fingerprint, kind, role, added, reason=None, since=None, removed=None):
         return {'fingerprint': fingerprint, 'kind': kind, 'role': role, 'addedSeq': added, 'reason': reason,
@@ -879,8 +880,10 @@ def account_key_chain():
             'malformed': [{'name': name, 'derHex': data.hex()} for name, data in malformed_chain_refs],
         },
         'webAuthnEnvelope': {
-            'note': 'The layout of a passkey-signed envelope. Only its encoding is pinned here; its rules arrive with '
-                    'bam.protocol#103 part C.',
+            'note': 'The byte layout of a passkey-signed (kind 2) envelope, and only that. Its signature is low-S, its '
+                    'flags are UP and UV and its origin is a dev one, but its payload is the genesis above, which a '
+                    'passkey may not sign (PasskeyCannotSign). Conforming passkey-signed entries, and one refused chain '
+                    'for each rule, are in account-key-chain-passkeys.json (bam.protocol#251).',
             'payloadText': chain[0]['payload'].decode(),
             'authenticatorDataBase64': b64(authenticator_data),
             'clientDataJsonBase64': b64(client_data),

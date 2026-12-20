@@ -20,7 +20,8 @@ public static class AccountKeyPasskeyFolder
     /// <summary>Applies a passkey-signed entry.</summary>
     /// <param name="state">The state before the entry; changed only when the entry is applied.</param>
     /// <param name="entry">The entry.</param>
-    /// <param name="recovery">The recovery passkey that signed it.</param>
+    /// <param name="recovery">The recovery passkey that signed it. No C1 rule reads it yet; it stays for C2 (bam.protocol#253),
+    /// whose delays depend on which recovery signed.</param>
     /// <returns>Null when the entry was applied, or the rule it breaks (and the state is unchanged).</returns>
     public static AccountKeyRuleBreak? Apply(AccountKeyState state, AccountKeyEntry entry, AccountRecoveryRecord recovery)
     {
