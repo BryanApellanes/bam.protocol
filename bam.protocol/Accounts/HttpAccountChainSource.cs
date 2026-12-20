@@ -138,7 +138,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException)
         {
             string why = ex is OperationCanceledException ? $"didn't answer within {_options.FetchTimeout}" : $"couldn't be reached: {ex.Message}";
-            return Fallback(cached, cachedReaches, $"The repository at {_level.BaseUri} {why}");
+            return Fallback(accountId, minimumHeadSeq, $"The repository at {_level.BaseUri} {why}");
         }
 
         if (status == HttpStatusCode.NotModified && cached is not null)
@@ -154,7 +154,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         if (status != HttpStatusCode.OK || body is null)
         {
-            return Fallback(cached, cachedReaches, $"The repository answered {(int)status} for {address}.");
+            return Fallback(accountId, minimumHeadSeq, $"The repository answered {(int)status} for {address}.");
         }
 
         AccountChainLookup checkedLookup = Check(accountId, body);
@@ -227,8 +227,17 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         }
     }
 
-    private static AccountChainLookup Fallback(CachedChain? cached, bool cachedReaches, string message) =>
-        cachedReaches ? new AccountChainLookup.Found(cached!.Chain, cached.State, true) : new AccountChainLookup.Unavailable(message);
+    /// <summary>
+    /// Answers a lookup the repository couldn't, from the chain cached now (not the one the lookup started with, which an
+    /// overlapping lookup may since have extended) when it reaches the seq asked for.
+    /// </summary>
+    private AccountChainLookup Fallback(string accountId, long minimumHeadSeq, string message)
+    {
+        CachedChain? current = Cached(accountId);
+        return current is not null && current.State.HeadSeq >= minimumHeadSeq
+            ? new AccountChainLookup.Found(current.Chain, current.State, true)
+            : new AccountChainLookup.Unavailable(message);
+    }
 
     private CachedChain? Cached(string accountId)
     {
@@ -262,18 +271,23 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         return buffer.ToArray();
     }
 
-    /// <summary>Stores an entry, evicting the entries fetched longest ago until the count and byte limits hold. Called under the gate.</summary>
+    /// <summary>
+    /// Stores an entry, evicting the entries fetched longest ago until the count and byte limits hold. An entry bigger
+    /// than the byte budget isn't stored, and then the entry it would replace stays, so the account keeps its anchor.
+    /// (<see cref="HttpAccountChainSourceOptions.Problem"/> keeps the budget at least the envelope bytes a document can
+    /// carry, so this is a guard, not a path.) Called under the gate.
+    /// </summary>
     private void Store(string accountId, CachedChain? replacing, CachedChain entry)
     {
+        if (entry.Bytes > _options.MaximumCachedBytes)
+        {
+            return;
+        }
+
         if (replacing is not null)
         {
             _cache.Remove(accountId);
             _cachedBytes -= replacing.Bytes;
-        }
-
-        if (entry.Bytes > _options.MaximumCachedBytes)
-        {
-            return;
         }
 
         while (_cache.Count > 0 && (_cache.Count >= _options.MaximumCachedAccounts || _cachedBytes + entry.Bytes > _options.MaximumCachedBytes))

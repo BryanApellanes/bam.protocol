@@ -249,24 +249,112 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     }
 
     [UnitTest]
-    public void KeepTheCacheUnderItsByteBudget()
+    public void EvictTheOldestAccountWhenTheByteBudgetIsFull()
     {
-        When.A<HttpAccountChainSourceShould>("looks a chain up twice with a byte budget smaller than the chain",
+        When.A<HttpAccountChainSourceShould>("caches two accounts under a byte budget that holds either chain but not both",
+            () => this,
+            _ =>
+            {
+                string first = KeyHistoryFixture.AccountId();
+                string second = KeyHistoryFixture.OtherAccountId();
+                string firstDocument = KeyHistoryFixture.DocumentAt(0);
+                string secondDocument = KeyHistoryFixture.OtherAccountDocument();
+                HttpAccountChainSourceOptions tight = new HttpAccountChainSourceOptions { MaximumDocumentBytes = Math.Max(System.Text.Encoding.UTF8.GetByteCount(firstDocument), System.Text.Encoding.UTF8.GetByteCount(secondDocument)) };
+                tight = new HttpAccountChainSourceOptions { MaximumDocumentBytes = tight.MaximumDocumentBytes, MaximumCachedBytes = tight.SmallestCachedBytes };
+                long firstBytes = KeyHistoryFixture.EnvelopeBytes(firstDocument);
+                long secondBytes = KeyHistoryFixture.EnvelopeBytes(secondDocument);
+                bool bothDoNotFit = tight.Problem() is null && firstBytes <= tight.MaximumCachedBytes && secondBytes <= tight.MaximumCachedBytes && firstBytes + secondBytes > tight.MaximumCachedBytes;
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(firstDocument))
+                    .Then(_ => KeyHistoryFixture.Json(secondDocument))
+                    .Then(_ => KeyHistoryFixture.Json(firstDocument));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, tight);
+                source.LookupAsync(first, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(1));
+                source.LookupAsync(second, 0, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup secondAgain = source.LookupAsync(second, 0, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup firstAgain = source.LookupAsync(first, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new EvictionOutcome(bothDoNotFit, secondAgain, firstAgain, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<EvictionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the smallest budget the options allow holds either chain but not both (the test's own precondition)", outcome.Precondition);
+                because.ItsTrue($"the account cached last is still cached ({outcome.Kept})", outcome.Kept is AccountChainLookup.Found { FromCache: true });
+                because.ItsTrue($"the account cached first was evicted, so it is fetched again ({outcome.Evicted}, {outcome.Requests} requests)", outcome.Evicted is AccountChainLookup.Found { FromCache: false } && outcome.Requests == 3);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void EvictTheOldestAccountWhenTheAccountLimitIsReached()
+    {
+        When.A<HttpAccountChainSourceShould>("caches two accounts with room for one",
+            () => this,
+            _ =>
+            {
+                string first = KeyHistoryFixture.AccountId();
+                string second = KeyHistoryFixture.OtherAccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.OtherAccountDocument()))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumCachedAccounts = 1 });
+                source.LookupAsync(first, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(1));
+                source.LookupAsync(second, 0, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup secondAgain = source.LookupAsync(second, 0, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup firstAgain = source.LookupAsync(first, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new EvictionOutcome(true, secondAgain, firstAgain, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<EvictionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the account cached last is still cached ({outcome.Kept})", outcome.Kept is AccountChainLookup.Found { FromCache: true });
+                because.ItsTrue($"the account cached first was evicted, so it is fetched again ({outcome.Evicted}, {outcome.Requests} requests)", outcome.Evicted is AccountChainLookup.Found { FromCache: false, State.HeadSeq: 9 } && outcome.Requests == 3);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void FallBackToTheChainCachedNowNotTheOneTheLookupStartedWith()
+    {
+        When.A<HttpAccountChainSourceShould>("caches head 7, then overlaps a lookup that gets head 9 with one that fails",
             () => this,
             _ =>
             {
                 string accountId = KeyHistoryFixture.AccountId();
-                ScriptedRepository repository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
-                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, new ManualClock(Start), new HttpAccountChainSourceOptions { MaximumCachedBytes = 100 });
-                AccountChainLookup first = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                AccountChainLookup second = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                return new BudgetOutcome(first, second, repository.Seen.Count);
+                ManualClock clock = new ManualClock(Start);
+                GatedRepository repository = new GatedRepository();
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), new Bam.Encryption.DetachedSignatureVerifier(), new HttpAccountChainSourceOptions(), clock);
+                Task<AccountChainLookup> seed = source.LookupAsync(accountId, 0, CancellationToken.None);
+                repository.WaitForRequest();
+                repository.Answer(0, KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                seed.GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+
+                Task<AccountChainLookup> failing500 = source.LookupAsync(accountId, 0, CancellationToken.None);
+                repository.WaitForRequest();
+                Task<AccountChainLookup> failingReset = source.LookupAsync(accountId, 0, CancellationToken.None);
+                repository.WaitForRequest();
+                Task<AccountChainLookup> newer = source.LookupAsync(accountId, 9, CancellationToken.None);
+                repository.WaitForRequest();
+                repository.Answer(3, KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                AccountChainLookup stored = newer.GetAwaiter().GetResult();
+                repository.Answer(1, KeyHistoryFixture.Status(HttpStatusCode.InternalServerError));
+                repository.Answer(2, KeyHistoryFixture.Streamed(new BrokenBodyStream(false)));
+                return new FallbackOutcome(stored, failing500.GetAwaiter().GetResult(), failingReset.GetAwaiter().GetResult());
             })
             .TheTest
-            .ShouldPass<BudgetOutcome>((because, outcome) =>
+            .ShouldPass<FallbackOutcome>((because, outcome) =>
             {
-                because.ItsTrue("the chain is still returned", outcome.First is AccountChainLookup.Found { FromCache: false });
-                because.ItsTrue("but not cached, so the next lookup fetches again", outcome.Second is AccountChainLookup.Found { FromCache: false } && outcome.Requests == 2);
+                because.ItsTrue($"the overlapping lookup stores head 9 ({outcome.Stored})", outcome.Stored is AccountChainLookup.Found { State.HeadSeq: 9 });
+                because.ItsTrue($"a lookup that started at head 7 and got a 500 falls back to head 9 ({outcome.After500})", outcome.After500 is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"and so does one whose body broke off ({outcome.AfterReset})", outcome.AfterReset is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -420,7 +508,11 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                         ?? new HttpAccountChainSourceOptions { FetchTimeout = TimeSpan.Zero }.Problem()
                         ?? new HttpAccountChainSourceOptions { MaximumCachedBytes = 0 }.Problem(),
                     badAccount, constructorThrew,
-                    new HttpAccountChainSourceOptions { FetchTimeout = TimeSpan.Zero }.Problem() is not null && new HttpAccountChainSourceOptions { MaximumCachedBytes = 0 }.Problem() is not null);
+                    new HttpAccountChainSourceOptions { FetchTimeout = TimeSpan.Zero }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { FetchTimeout = TimeSpan.FromHours(2) }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { MaximumCachedBytes = 0 }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { MaximumDocumentBytes = 1000, MaximumCachedBytes = 749 }.Problem() is not null
+                        && new HttpAccountChainSourceOptions { MaximumDocumentBytes = 1000, MaximumCachedBytes = 750, FetchTimeout = TimeSpan.FromHours(1) }.Problem() is null);
             })
             .TheTest
             .ShouldPass<SetupOutcome>((because, outcome) =>
@@ -433,7 +525,7 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                 because.ItsTrue("a level that isn't dev, test or prod is refused", outcome.BadLevel is not null);
                 because.ItsTrue("a receipt domain that isn't a lowercase domain is refused", outcome.BadDomain is not null);
                 because.ItsTrue("a negative CacheFor is refused", outcome.NegativeCache is not null);
-                because.ItsTrue("a zero FetchTimeout and a zero byte budget are refused", outcome.ZeroTimeoutAndBudget);
+                because.ItsTrue("a zero or over-an-hour FetchTimeout, and a byte budget below three quarters of a document, are refused; exactly three quarters and an hour are not", outcome.ZeroTimeoutAndBudget);
                 because.ItsTrue($"an account id that isn't 64 hex digits never reaches a URL ({outcome.BadAccount})", outcome.BadAccount == "accountId");
                 because.ItsTrue($"the constructor refuses an unusable level ({outcome.ConstructorThrew})", outcome.ConstructorThrew == "level");
             })
@@ -517,7 +609,9 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
 
     private sealed record BodyOutcome(AccountChainLookup Stalled, long StallMilliseconds, AccountChainLookup Reset, AccountChainLookup WithCache);
 
-    private sealed record BudgetOutcome(AccountChainLookup First, AccountChainLookup Second, int Requests);
+    private sealed record EvictionOutcome(bool Precondition, AccountChainLookup Kept, AccountChainLookup Evicted, int Requests);
+
+    private sealed record FallbackOutcome(AccountChainLookup Stored, AccountChainLookup After500, AccountChainLookup AfterReset);
 
     private sealed record NotFoundOutcome(AccountChainLookup Missing, AccountChainLookup Forked, AccountChainLookup Older);
 

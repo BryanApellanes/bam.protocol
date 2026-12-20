@@ -90,9 +90,9 @@ likes.
 A reader (`HttpAccountChainSource`) answers "what chain does this account have?" for a verifier. It
 returns a chain only when every step passes:
 
-1. The response is at most the reader's size limit (default 4 MiB), and arrives, body included, within
-   the reader's fetch timeout (default 10 seconds). A late response counts as unreachable (see Cache).
-   Otherwise: `TooLarge`.
+1. The response is at most the reader's size limit (default 4 MiB). Otherwise: `TooLarge`. (A response that
+   doesn't arrive, body included, within the reader's fetch timeout, default 10 seconds, counts as
+   unreachable: see Cache.)
 2. The document reads under the rules above. Otherwise: `Malformed`.
 3. `level` is the reader's level. Otherwise: `WrongLevel`.
 4. `accountId` is the account asked for. Otherwise: `WrongAccount`.
@@ -121,14 +121,16 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
   keeps the cached chain as the anchor for step 8: an honest repository keeps every chain it accepted
   (threeheadz-tracker#62 Q7), so a 404 for a chain the reader verified is a signal, not a reason to forget.
 - When the repository can't be reached, misses the fetch timeout, breaks off mid-body or answers with
-  another status (redirects included: a reader doesn't follow them), the reader uses the cached chain
+  another status (redirects included: a reader doesn't follow them), the reader uses the chain it holds now
+  (which an overlapping lookup may have extended since this one began)
   if it reaches the seq. It can't see a removal made since then (Q13). With no such chain the answer is
   *unavailable*, which a verifier reads as unverified, never as valid.
 
 The freshness window bounds how long a reader can miss a removal while the repository is up.
 
-The cache is bounded by entries (default 10 000) and by envelope bytes (default 64 MiB); the entries
-fetched longest ago go first, and a chain bigger than the byte budget isn't cached. The protection in
+The cache is bounded by entries (default 10 000) and by envelope bytes (default 64 MiB, and never less than
+three quarters of the size limit, the most envelope bytes a document can carry, so every chain the reader
+accepts can be cached); the entries fetched longest ago go first. The protection in
 step 8 lasts only as long as the reader holds the chain: a restart or an eviction forgets it, and the
 next chain the repository serves is checked from genesis only. A verifier that needs the anchor to
 survive keeps its own record of verified heads.

@@ -54,6 +54,35 @@ internal static class KeyHistoryFixture
     /// <summary>A 200 whose body is the given stream, sent after the headers.</summary>
     internal static HttpResponseMessage Streamed(Stream body) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) };
 
+    /// <summary>
+    /// A second account's document: the refused vector that serves device x's valid genesis under the vector account,
+    /// with its account id set to its own (device x's fingerprint), which makes it valid.
+    /// </summary>
+    internal static string OtherAccountDocument()
+    {
+        using JsonDocument vectors = Load();
+        string json = vectors.RootElement.GetProperty("refusedDocuments").EnumerateArray()
+            .Single(item => item.GetProperty("name").GetString()!.StartsWith("another account", StringComparison.Ordinal))
+            .GetProperty("documentJson").GetString()!;
+        System.Text.Json.Nodes.JsonObject document = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+        document["accountId"] = document["keys"]![0]!["fingerprint"]!.GetValue<string>();
+        return document.ToJsonString();
+    }
+
+    /// <summary>The account id of <see cref="OtherAccountDocument"/>.</summary>
+    internal static string OtherAccountId()
+    {
+        using JsonDocument document = JsonDocument.Parse(OtherAccountDocument());
+        return document.RootElement.GetProperty("accountId").GetString()!;
+    }
+
+    /// <summary>The envelope bytes of a vector document: what the cache counts against its budget.</summary>
+    internal static long EnvelopeBytes(string documentJson)
+    {
+        using JsonDocument document = JsonDocument.Parse(documentJson);
+        return document.RootElement.GetProperty("envelopes").EnumerateArray().Sum(item => (long)Convert.FromBase64String(item.GetString()!).Length);
+    }
+
     /// <summary>The forked vector document: the same account, a different entry at seq 7.</summary>
     internal static string ForkedDocument()
     {

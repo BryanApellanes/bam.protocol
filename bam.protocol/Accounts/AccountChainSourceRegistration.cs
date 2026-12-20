@@ -14,7 +14,9 @@ public static class AccountChainSourceRegistration
     /// <see cref="TimeProvider"/> when the host registered them before this call, and its own otherwise. It always builds
     /// its own <see cref="HttpClient"/>, one that doesn't follow redirects and sends no default headers, rather than the
     /// registry's: a redirect could send the reader to another host, and a shared client's headers would go to the
-    /// repository.
+    /// repository. The client has no timeout of its own, so <see cref="HttpAccountChainSourceOptions.FetchTimeout"/> is the
+    /// only limit, and it recycles pooled connections every five minutes, so a repository that moves to a new address is
+    /// followed.
     /// </summary>
     /// <param name="registry">The host registry.</param>
     /// <param name="level">The level and repository to trust. Required: there is no default level.</param>
@@ -26,7 +28,10 @@ public static class AccountChainSourceRegistration
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(level);
         IDetachedSignatureVerifier signatures = registry.Contains<IDetachedSignatureVerifier>() ? registry.Get<IDetachedSignatureVerifier>() : new DetachedSignatureVerifier();
-        HttpClient http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        HttpClient http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
         TimeProvider time = registry.Contains<TimeProvider>() ? registry.Get<TimeProvider>() : TimeProvider.System;
         HttpAccountChainSource source = new HttpAccountChainSource(http, level, signatures, options ?? new HttpAccountChainSourceOptions(), time);
         registry.For<RepositoryLevel>().UseSingleton(level);
