@@ -17,8 +17,11 @@ public interface IAccountKeyChainSource
 
     /// <summary>
     /// Finds an account's key chain when the caller needs it to reach at least <paramref name="minimumHeadSeq"/>: the
-    /// seq a certificate's <c>chainRef</c> names. A source that caches may answer from its cache when the cached chain
-    /// reaches that seq, and fetch otherwise. The default ignores the seq and calls
+    /// seq a certificate's <c>chainRef</c> names. The seq is a lower bound only: a chain that reaches it proves the
+    /// signer's entry exists, not that it is the account's current state, since a later entry removing the device may
+    /// exist only in the repository. A source that caches may answer from its cache when the cached chain reaches the seq,
+    /// but must also bound the cache's age, past which it asks again whatever seq is asked for (bam.protocol#261;
+    /// <see cref="Bam.Protocol.Accounts.HttpAccountChainSourceOptions.CacheFor"/>). The default ignores the seq and calls
     /// <see cref="FindAsync(string, CancellationToken)"/>.
     /// </summary>
     /// <param name="accountId">The account id: 64 lowercase hex digits.</param>
