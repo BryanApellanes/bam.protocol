@@ -10,8 +10,11 @@ public static class AccountChainSourceRegistration
     /// <summary>
     /// Registers an <see cref="HttpAccountChainSource"/> for <paramref name="level"/> as the registry's
     /// <see cref="IAccountKeyChainSource"/>, and as itself for hosts that want <see cref="HttpAccountChainSource.LookupAsync"/>.
-    /// It's a singleton, because it caches. It uses the registry's <see cref="IDetachedSignatureVerifier"/>,
-    /// <see cref="HttpClient"/> and <see cref="TimeProvider"/> when the host registered them, and its own otherwise.
+    /// It's a singleton, because it caches. It uses the registry's <see cref="IDetachedSignatureVerifier"/> and
+    /// <see cref="TimeProvider"/> when the host registered them before this call, and its own otherwise. It always builds
+    /// its own <see cref="HttpClient"/>, one that doesn't follow redirects and sends no default headers, rather than the
+    /// registry's: a redirect could send the reader to another host, and a shared client's headers would go to the
+    /// repository.
     /// </summary>
     /// <param name="registry">The host registry.</param>
     /// <param name="level">The level and repository to trust. Required: there is no default level.</param>
@@ -23,7 +26,7 @@ public static class AccountChainSourceRegistration
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(level);
         IDetachedSignatureVerifier signatures = registry.Contains<IDetachedSignatureVerifier>() ? registry.Get<IDetachedSignatureVerifier>() : new DetachedSignatureVerifier();
-        HttpClient http = registry.Contains<HttpClient>() ? registry.Get<HttpClient>() : new HttpClient();
+        HttpClient http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
         TimeProvider time = registry.Contains<TimeProvider>() ? registry.Get<TimeProvider>() : TimeProvider.System;
         HttpAccountChainSource source = new HttpAccountChainSource(http, level, signatures, options ?? new HttpAccountChainSourceOptions(), time);
         registry.For<RepositoryLevel>().UseSingleton(level);

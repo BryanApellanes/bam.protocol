@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using Bam.Encryption;
@@ -10,16 +9,23 @@ namespace Bam.Protocol.Accounts;
 /// An <see cref="IAccountKeyChainSource"/> that reads an account's <see cref="KeyHistoryDocument"/> from its level's key
 /// repository (bam.protocol#124; spec/key-history.md, "Reading"). It never trusts the repository: it refuses a
 /// document for another level or account, re-verifies the envelopes from genesis at its own level, refuses a document
-/// whose head or key lines disagree with what the envelopes verify to, and refuses a chain that rewinds one it already
-/// verified. It needs only an <see cref="HttpClient"/> and a signature verifier, so a plain web host can use it; reads
-/// are public, with no actor client or request proof.
+/// whose head or key lines disagree with what the envelopes verify to, and never lets a chain replace one it already
+/// verified unless the new chain extends it. It needs only an <see cref="HttpClient"/> and a signature verifier, so a
+/// plain web host can use it; reads are public, with no actor client or request proof.
 /// <para>
 /// Verified chains are cached per account. A lookup that needs seq <c>n</c> (a certificate's <c>chainRef</c>) uses the
 /// cached chain when it reaches <c>n</c> and is younger than <see cref="HttpAccountChainSourceOptions.CacheFor"/>, and
-/// otherwise asks the repository, sending the cached <c>ETag</c>. When the repository can't be reached or answers with
-/// an error, a cached chain that reaches <c>n</c> is still used (it can't see a later removal; threeheadz-tracker#62
-/// Q13); with no such chain the lookup is <see cref="AccountChainLookup.Unavailable"/>, which a verifier reads as
-/// unverified, never valid.
+/// otherwise asks the repository, sending the cached <c>ETag</c>. Each fetch, body included, ends within
+/// <see cref="HttpAccountChainSourceOptions.FetchTimeout"/>. When the repository can't be reached, times out or
+/// answers with an error, a cached chain that reaches <c>n</c> is still used (it can't see a later removal;
+/// threeheadz-tracker#62 Q13); with no such chain the lookup is <see cref="AccountChainLookup.Unavailable"/>, which a
+/// verifier reads as unverified, never valid.
+/// </para>
+/// <para>
+/// The cached chain is also the anchor against rewinding: a 404 doesn't remove it, a shorter chain the repository
+/// serves later is answered with the cached one, and a chain that differs at or below the cached head is refused as
+/// <see cref="AccountChainLookupRefusal.Rewound"/>. The anchor lives only as long as the cache entry: a restart or an
+/// eviction forgets it.
 /// </para>
 /// </summary>
 public sealed class HttpAccountChainSource : IAccountKeyChainSource
@@ -30,14 +36,18 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     private readonly AccountKeyChainVerifier _verifier;
     private readonly KeyHistoryProjection _projection = new KeyHistoryProjection();
     private readonly TimeProvider _time;
-    private readonly ConcurrentDictionary<string, CachedChain> _cache = new ConcurrentDictionary<string, CachedChain>(StringComparer.Ordinal);
+    private readonly object _gate = new object();
+    private readonly Dictionary<string, CachedChain> _cache = new Dictionary<string, CachedChain>(StringComparer.Ordinal);
+    private long _cachedBytes;
 
     /// <summary>Builds the source.</summary>
-    /// <param name="http">The client the documents are fetched with.</param>
+    /// <param name="http">The client the documents are fetched with. Give it no default headers, and don't let it follow
+    /// redirects (<see cref="AccountChainSourceRegistration.AddAccountChainSource"/> builds one like that); the source
+    /// treats any redirect status as an error.</param>
     /// <param name="level">The level and repository this source trusts. The verifier expects this level.</param>
     /// <param name="signatures">Verifies each entry's signature.</param>
-    /// <param name="options">The cache and size limits.</param>
-    /// <param name="time">The clock the cache ages by.</param>
+    /// <param name="options">The cache, size and time limits.</param>
+    /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
     /// <exception cref="ArgumentException"><paramref name="level"/> or <paramref name="options"/> can't be used.</exception>
     public HttpAccountChainSource(HttpClient http, RepositoryLevel level, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time)
     {
@@ -46,10 +56,11 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         ArgumentNullException.ThrowIfNull(signatures);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
-        string? problem = level.Problem() ?? options.Problem();
+        string? levelProblem = level.Problem();
+        string? problem = levelProblem ?? options.Problem();
         if (problem is not null)
         {
-            throw new ArgumentException(problem, level.Problem() is null ? nameof(options) : nameof(level));
+            throw new ArgumentException(problem, levelProblem is null ? nameof(options) : nameof(level));
         }
 
         _http = http;
@@ -63,16 +74,24 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     public RepositoryLevel Level => _level;
 
     /// <inheritdoc />
+    /// <remarks>Null covers every lookup that isn't <see cref="AccountChainLookup.Found"/>: an unknown account, a refused
+    /// document or an unreachable repository. <see cref="LookupAsync"/> tells them apart.</remarks>
     public Task<AccountKeyChain?> FindAsync(string accountId, CancellationToken cancellationToken) => FindAsync(accountId, 0, cancellationToken);
 
     /// <inheritdoc />
+    /// <remarks>Null covers every lookup that isn't <see cref="AccountChainLookup.Found"/>. A chain is returned even when
+    /// it doesn't reach <paramref name="minimumHeadSeq"/> (the repository's head is behind); the verifier then finds no
+    /// entry at that seq.</remarks>
     public async Task<AccountKeyChain?> FindAsync(string accountId, long minimumHeadSeq, CancellationToken cancellationToken)
     {
         AccountChainLookup lookup = await LookupAsync(accountId, minimumHeadSeq, cancellationToken).ConfigureAwait(false);
         return lookup is AccountChainLookup.Found found ? found.Chain : null;
     }
 
-    /// <summary>Looks an account's chain up, saying why when there's no chain to use.</summary>
+    /// <summary>
+    /// Looks an account's chain up, saying why when there's no chain to use. A <see cref="AccountChainLookup.Found"/>
+    /// chain may still fall short of <paramref name="minimumHeadSeq"/> when the repository's head is behind it.
+    /// </summary>
     /// <param name="accountId">The account id: 64 lowercase hex digits.</param>
     /// <param name="minimumHeadSeq">The lowest head seq the caller can use; 0 when it has none in mind.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
@@ -83,13 +102,15 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     {
         Uri address = _level.DocumentUri(accountId);
         DateTimeOffset now = _time.GetUtcNow();
-        _cache.TryGetValue(accountId, out CachedChain? cached);
+        CachedChain? cached = Cached(accountId);
         bool cachedReaches = cached is not null && cached.State.HeadSeq >= minimumHeadSeq;
         if (cachedReaches && now - cached!.FetchedAt < _options.CacheFor)
         {
             return new AccountChainLookup.Found(cached.Chain, cached.State, true);
         }
 
+        using CancellationTokenSource deadline = new CancellationTokenSource(_options.FetchTimeout, _time);
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, address);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (cached?.ETag is not null)
@@ -97,52 +118,50 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             request.Headers.IfNoneMatch.Add(cached.ETag);
         }
 
-        HttpResponseMessage response;
+        HttpStatusCode status;
+        EntityTagHeaderValue? etag;
+        byte[]? body = null;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
+            status = response.StatusCode;
+            etag = response.Headers.ETag;
+            if (status == HttpStatusCode.OK)
+            {
+                body = await ReadCappedAsync(response.Content, linked.Token).ConfigureAwait(false);
+                if (body is null)
+                {
+                    return new AccountChainLookup.Refused(AccountChainLookupRefusal.TooLarge, $"The document is over {_options.MaximumDocumentBytes} bytes.");
+                }
+            }
         }
-        catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException)
         {
-            return Fallback(cached, cachedReaches, $"The repository at {_level.BaseUri} couldn't be reached: {ex.Message}");
+            string why = ex is OperationCanceledException ? $"didn't answer within {_options.FetchTimeout}" : $"couldn't be reached: {ex.Message}";
+            return Fallback(cached, cachedReaches, $"The repository at {_level.BaseUri} {why}");
         }
 
-        using (response)
+        if (status == HttpStatusCode.NotModified && cached is not null)
         {
-            if (response.StatusCode == HttpStatusCode.NotModified && cached is not null)
-            {
-                _cache[accountId] = cached with { FetchedAt = now };
-                return new AccountChainLookup.Found(cached.Chain, cached.State, true);
-            }
-
-            if (response.StatusCode == HttpStatusCode.NotFound)
-            {
-                _cache.TryRemove(accountId, out _);
-                return new AccountChainLookup.NotFound();
-            }
-
-            if (response.StatusCode != HttpStatusCode.OK)
-            {
-                return Fallback(cached, cachedReaches, $"The repository answered {(int)response.StatusCode} for {address}.");
-            }
-
-            byte[]? body = await ReadCappedAsync(response.Content, cancellationToken).ConfigureAwait(false);
-            if (body is null)
-            {
-                return new AccountChainLookup.Refused(AccountChainLookupRefusal.TooLarge, $"The document is over {_options.MaximumDocumentBytes} bytes.");
-            }
-
-            AccountChainLookup checkedLookup = Check(accountId, body, cached);
-            if (checkedLookup is AccountChainLookup.Found found)
-            {
-                Remember(accountId, new CachedChain(found.Chain, found.State, response.Headers.ETag, now));
-            }
-
-            return checkedLookup;
+            return Settle(accountId, new AccountChainLookup.Found(cached.Chain, cached.State, true), cached.ETag, now);
         }
+
+        if (status == HttpStatusCode.NotFound)
+        {
+            // The cached chain stays as the rewind anchor: an honest repository keeps every chain it accepted.
+            return new AccountChainLookup.NotFound();
+        }
+
+        if (status != HttpStatusCode.OK || body is null)
+        {
+            return Fallback(cached, cachedReaches, $"The repository answered {(int)status} for {address}.");
+        }
+
+        AccountChainLookup checkedLookup = Check(accountId, body);
+        return checkedLookup is AccountChainLookup.Found found ? Settle(accountId, found, etag, now) : checkedLookup;
     }
 
-    private AccountChainLookup Check(string accountId, byte[] body, CachedChain? cached)
+    private AccountChainLookup Check(string accountId, byte[] body)
     {
         AccountKeyCodecResult<KeyHistoryDocument> decoded = KeyHistoryDocumentCodec.Decode(body, _options.MaximumEntries);
         if (!decoded.Succeeded || decoded.Value is null)
@@ -179,16 +198,45 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             return new AccountChainLookup.Refused(AccountChainLookupRefusal.ProjectionDisagrees, "The document's head or key lines disagree with its envelopes.");
         }
 
-        if (cached is not null && state.HashAt(cached.State.HeadSeq) != cached.State.HeadHash)
-        {
-            return new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain doesn't extend the one already verified at seq {cached.State.HeadSeq}.");
-        }
-
         return new AccountChainLookup.Found(chain, state, false);
+    }
+
+    /// <summary>
+    /// Decides what a verified chain does to the cache, against the entry that is cached now rather than the one the
+    /// lookup started with, so overlapping lookups can't rewind it. A chain that extends the cached one (or the same
+    /// chain, on a 304) replaces it; a chain the cached one extends is answered with the cached one, which is left as
+    /// it is; a chain that differs at or below either head is <see cref="AccountChainLookupRefusal.Rewound"/>.
+    /// </summary>
+    private AccountChainLookup Settle(string accountId, AccountChainLookup.Found found, EntityTagHeaderValue? etag, DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            _cache.TryGetValue(accountId, out CachedChain? current);
+            if (current is null || found.State.HashAt(current.State.HeadSeq) == current.State.HeadHash)
+            {
+                Store(accountId, current, new CachedChain(found.Chain, found.State, etag, now, Bytes(found.Chain)));
+                return found;
+            }
+
+            if (current.State.HashAt(found.State.HeadSeq) == found.State.HeadHash)
+            {
+                return new AccountChainLookup.Found(current.Chain, current.State, true);
+            }
+
+            return new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain doesn't extend the one already verified at seq {current.State.HeadSeq}.");
+        }
     }
 
     private static AccountChainLookup Fallback(CachedChain? cached, bool cachedReaches, string message) =>
         cachedReaches ? new AccountChainLookup.Found(cached!.Chain, cached.State, true) : new AccountChainLookup.Unavailable(message);
+
+    private CachedChain? Cached(string accountId)
+    {
+        lock (_gate)
+        {
+            return _cache.TryGetValue(accountId, out CachedChain? cached) ? cached : null;
+        }
+    }
 
     private async Task<byte[]?> ReadCappedAsync(HttpContent content, CancellationToken cancellationToken)
     {
@@ -214,27 +262,32 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         return buffer.ToArray();
     }
 
-    private void Remember(string accountId, CachedChain entry)
+    /// <summary>Stores an entry, evicting the entries fetched longest ago until the count and byte limits hold. Called under the gate.</summary>
+    private void Store(string accountId, CachedChain? replacing, CachedChain entry)
     {
-        if (!_cache.ContainsKey(accountId) && _cache.Count >= _options.MaximumCachedAccounts)
+        if (replacing is not null)
         {
-            KeyValuePair<string, CachedChain>? oldest = null;
-            foreach (KeyValuePair<string, CachedChain> pair in _cache)
-            {
-                if (oldest is null || pair.Value.FetchedAt < oldest.Value.Value.FetchedAt)
-                {
-                    oldest = pair;
-                }
-            }
+            _cache.Remove(accountId);
+            _cachedBytes -= replacing.Bytes;
+        }
 
-            if (oldest is not null)
-            {
-                _cache.TryRemove(oldest.Value.Key, out _);
-            }
+        if (entry.Bytes > _options.MaximumCachedBytes)
+        {
+            return;
+        }
+
+        while (_cache.Count > 0 && (_cache.Count >= _options.MaximumCachedAccounts || _cachedBytes + entry.Bytes > _options.MaximumCachedBytes))
+        {
+            KeyValuePair<string, CachedChain> oldest = _cache.MinBy(pair => pair.Value.FetchedAt);
+            _cache.Remove(oldest.Key);
+            _cachedBytes -= oldest.Value.Bytes;
         }
 
         _cache[accountId] = entry;
+        _cachedBytes += entry.Bytes;
     }
 
-    private sealed record CachedChain(AccountKeyChain Chain, AccountKeyState State, EntityTagHeaderValue? ETag, DateTimeOffset FetchedAt);
+    private static long Bytes(AccountKeyChain chain) => chain.Envelopes.Sum(envelope => (long)envelope.Length);
+
+    private sealed record CachedChain(AccountKeyChain Chain, AccountKeyState State, EntityTagHeaderValue? ETag, DateTimeOffset FetchedAt, long Bytes);
 }

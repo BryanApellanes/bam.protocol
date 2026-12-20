@@ -48,6 +48,114 @@ internal static class KeyHistoryFixture
     }
 
     internal static HttpResponseMessage Status(HttpStatusCode status) => new HttpResponseMessage(status);
+
+    internal static HttpResponseMessage Bytes(byte[] body) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+
+    /// <summary>A 200 whose body is the given stream, sent after the headers.</summary>
+    internal static HttpResponseMessage Streamed(Stream body) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) };
+
+    /// <summary>The forked vector document: the same account, a different entry at seq 7.</summary>
+    internal static string ForkedDocument()
+    {
+        using JsonDocument vectors = Load();
+        return vectors.RootElement.GetProperty("forkedDocument").GetProperty("documentJson").GetString()!;
+    }
+}
+
+/// <summary>
+/// A body that sends <see cref="PrefixBytes"/> bytes and then either never finishes (until cancelled) or fails as a
+/// dropped connection does.
+/// </summary>
+internal sealed class BrokenBodyStream : Stream
+{
+    private readonly bool _stall;
+    private int _sent;
+
+    internal BrokenBodyStream(bool stall)
+    {
+        _stall = stall;
+    }
+
+    internal const int PrefixBytes = 8;
+
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => false;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_sent < PrefixBytes)
+        {
+            int count = Math.Min(PrefixBytes - _sent, buffer.Length);
+            buffer.Span[..count].Fill((byte)'{');
+            _sent += count;
+            return count;
+        }
+
+        if (_stall)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new IOException("The connection was reset.");
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+    public override void Flush()
+    {
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
+
+/// <summary>
+/// A repository whose answers the test releases one by one, in any order, so two lookups can overlap.
+/// </summary>
+internal sealed class GatedRepository : HttpMessageHandler
+{
+    private readonly List<TaskCompletionSource<HttpResponseMessage>> _pending = new List<TaskCompletionSource<HttpResponseMessage>>();
+    private readonly SemaphoreSlim _arrived = new SemaphoreSlim(0);
+
+    /// <summary>Waits until another request has arrived.</summary>
+    internal void WaitForRequest()
+    {
+        if (!_arrived.Wait(TimeSpan.FromSeconds(10)))
+        {
+            throw new TimeoutException("No request arrived.");
+        }
+    }
+
+    /// <summary>Answers the request that arrived in position <paramref name="index"/>.</summary>
+    internal void Answer(int index, HttpResponseMessage response)
+    {
+        lock (_pending)
+        {
+            _pending[index].SetResult(response);
+        }
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        TaskCompletionSource<HttpResponseMessage> answer = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pending)
+        {
+            _pending.Add(answer);
+        }
+
+        _arrived.Release();
+        return answer.Task;
+    }
 }
 
 /// <summary>A clock the tests move by hand.</summary>

@@ -8,7 +8,7 @@ namespace Bam.Protocol.Accounts;
 /// Writes and reads a <see cref="KeyHistoryDocument"/> as JSON (spec/key-history.md, "Document"). Names are camelCase;
 /// levels, roles, protections and reasons are written in the spelling the chain's payloads use (<c>dev</c>,
 /// <c>device</c>, <c>strongbox</c>, <c>compromised</c>); envelopes are standard base64 with padding. Reading is strict
-/// about shape (every field present, the right JSON type, no field twice, no envelope over the limits) and ignores
+/// about shape (every field present, the right JSON type, no field twice, valid text, no envelope over the limits) and ignores
 /// fields it doesn't know. It checks nothing a verifier checks: a document that reads is not yet a document to trust.
 /// </summary>
 public static class KeyHistoryDocumentCodec
@@ -95,6 +95,11 @@ public static class KeyHistoryDocumentCodec
         {
             return AccountKeyCodecResult<KeyHistoryDocument>.Failure("The document isn't JSON.");
         }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            // GetString throws these for a lone surrogate escape or invalid UTF-8 inside a string, which Parse accepts.
+            return AccountKeyCodecResult<KeyHistoryDocument>.Failure("The document has a string that isn't valid text.");
+        }
     }
 
     private static string? Read(JsonElement root, int maximumEntries, out KeyHistoryDocument? document)
@@ -142,10 +147,16 @@ public static class KeyHistoryDocumentCodec
                 return $"Each envelope must be a base64 string of at most {AccountKeyEnvelopeCodec.MaximumEnvelopeBytes} bytes.";
             }
 
+            string text = item.GetString()!;
+            if (!text.All(IsBase64Character))
+            {
+                return "Each envelope must be standard base64, with no spaces or line breaks.";
+            }
+
             byte[] bytes;
             try
             {
-                bytes = Convert.FromBase64String(item.GetString()!);
+                bytes = Convert.FromBase64String(text);
             }
             catch (FormatException)
             {
@@ -301,6 +312,8 @@ public static class KeyHistoryDocumentCodec
 
         return null;
     }
+
+    private static bool IsBase64Character(char c) => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '+' or '/' or '=';
 
     private static bool Hex64(JsonElement element) => element.ValueKind == JsonValueKind.String && AccountKeyText.IsHex64(element.GetString()!);
 

@@ -669,8 +669,8 @@ def account_key_chain():
     def device_fields(device, request, name, protection):
         return [('device', b64url(device.spki)), ('request', b64url(request.spki)), ('name', name), ('protection', protection)]
 
-    def entry(seq, prev, op, fields, signer):
-        lines = ['account:' + account, 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
+    def entry(seq, prev, op, fields, signer, of_account=None):
+        lines = ['account:' + (of_account or account), 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
         lines += [key + ':' + value for key, value in fields]
         lines.append('signer:' + signer.fingerprint())
         payload = account_payload(lines)
@@ -890,7 +890,7 @@ def account_key_chain():
             'envelopeBase64': b64(envelope_webauthn(chain[0]['payload'], authenticator_data, client_data, webauthn_signature, 'whoiam.is', salt)),
         },
     })
-    key_history(account, level, chain, refused, device_a, request_a, device_x, entry, device_fields)
+    key_history(account, level, chain, refused, device_a, request_a, device_b, device_s, device_x, request_x, entry, device_fields)
     return {'account': account, 'device': device_b, 'request': request_b, 'entry': chain[1], 'chain_ref_der': chain_ref_der}
 
 
@@ -932,7 +932,10 @@ def compact(document):
     return json.dumps(document, separators=(',', ':'), ensure_ascii=True)
 
 
-def key_history(account, level, chain, refused, device_a, request_a, device_x, entry, device_fields):
+def key_history(account, level, chain, refused, device_a, request_a, device_b, device_s, device_x, request_x, entry, device_fields):
+    def entry_for(device, request, lvl):
+        return entry(0, '', 'genesis', device_fields(device, request, 'Tablet', 'hardware') + [('level', lvl)], device, device.fingerprint())
+
     documents = [
         ('genesis only: one device, both keys current', 0),
         ('a second device added: two devices current', 1),
@@ -963,6 +966,13 @@ def key_history(account, level, chain, refused, device_a, request_a, device_x, e
     def retired_with_since(d):
         d['keys'][0]['removal'] = {'reason': 'retired', 'removedSeq': 7, 'compromisedSince': 1}
 
+    def lone_surrogate(d):
+        d['keys'][0]['name'] = '\ud800'
+
+    other_chain = [entry_for(device_x, request_x, level)]
+    forked = chain[:7] + [None]
+    forked_prev = chain[6]['hash']
+    forked[7] = entry(7, forked_prev, 'remove-device', [('fingerprint', device_s.fingerprint()), ('reason', 'retired'), ('since', '')], device_b)
     bad_signature = next(envs for name, envs, code, seq in refused if name == 'the signature is not by the signer')
     refused_documents = [
         ('the key lines say a compromised device is current', changed(hide_compromise), 'ProjectionDisagrees'),
@@ -984,7 +994,12 @@ def key_history(account, level, chain, refused, device_a, request_a, device_x, e
         ('an envelope that is not base64', compact(dict(full, envelopes=['not base64!'] + full['envelopes'][1:])), 'Malformed'),
         ('a retired removal with a compromisedSince', changed(retired_with_since), 'Malformed'),
         ('an upper-case account id', compact(dict(full, accountId=account.upper())), 'Malformed'),
+        ('a lone surrogate escape in a name', changed(lone_surrogate), 'Malformed'),
+        ('an envelope with a line break inside its base64', compact(dict(full, envelopes=[full['envelopes'][0][:40] + '\n' + full['envelopes'][0][40:]] + full['envelopes'][1:])), 'Malformed'),
+        ("another account's valid chain under the account asked for", compact(dict(key_history_document(level, device_x.fingerprint(), other_chain, 0), accountId=account)), 'WrongAccount'),
     ]
+    # Invalid UTF-8 can't be written as JSON text, so this one is given as bytes.
+    invalid_utf8 = compact(full).replace('"name":"Laptop"', '"name":"Lap@top"', 1).encode().replace(b'Lap@top', b'Lap' + bytes([0xFF]) + b'top', 1)
     write('key-history.json', {
         'description': 'Key history document vectors (bam.protocol#124; spec/key-history.md). Each document is the one a key '
                        'repository serves at GET /keys/{accountId}, over a prefix of the chain in account-key-chain.json. '
@@ -995,7 +1010,14 @@ def key_history(account, level, chain, refused, device_a, request_a, device_x, e
         'level': level,
         'accountId': account,
         'documents': [{'name': name, 'headSeq': h, 'documentJson': compact(key_history_document(level, account, chain, h))} for name, h in documents],
-        'refusedDocuments': [{'name': name, 'documentJson': text, 'refusal': code} for name, text, code in refused_documents],
+        'refusedDocuments': [{'name': name, 'documentJson': text, 'refusal': code} for name, text, code in refused_documents]
+        + [{'name': 'invalid UTF-8 inside a name', 'documentBase64': b64(invalid_utf8), 'refusal': 'Malformed'}],
+        'forkedDocument': {
+            'note': 'A valid dev document for the same account that agrees with the chain through seq 6 and has a different '
+                    'entry at seq 7. A reader that has verified the head 7, 8 or 9 document refuses it as Rewound, and one '
+                    'that has verified it refuses those.',
+            'documentJson': compact(key_history_document(level, account, forked, 7)),
+        },
     })
 
 

@@ -25,8 +25,9 @@ public enum AccountChainLookupRefusal
     ProjectionDisagrees = 6,
 
     /// <summary>
-    /// The chain doesn't extend the one this source already verified for the account: it is shorter, or differs at or
-    /// below the cached head. A repository could hide a removal that way, so the cached chain is kept.
+    /// The chain differs from the one this source already verified for the account at or below the lower of the two
+    /// heads: neither extends the other. A repository could hide a removal that way, so the cached chain is kept. (A
+    /// chain that is merely shorter isn't refused: the lookup is answered with the cached chain.)
     /// </summary>
     Rewound = 7,
 }

@@ -112,8 +112,10 @@ public class KeyHistoryVectorsShould : UnitTestMenuContainer
                 foreach (JsonElement item in vectors.RootElement.GetProperty("refusedDocuments").EnumerateArray())
                 {
                     count++;
-                    string json = item.GetProperty("documentJson").GetString()!;
-                    ScriptedRepository repository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(json));
+                    byte[] body = item.TryGetProperty("documentBase64", out JsonElement raw)
+                        ? Convert.FromBase64String(raw.GetString()!)
+                        : Encoding.UTF8.GetBytes(item.GetProperty("documentJson").GetString()!);
+                    ScriptedRepository repository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Bytes(body));
                     HttpAccountChainSource source = KeyHistoryFixture.Source(repository, new ManualClock(DateTimeOffset.UnixEpoch));
                     AccountChainLookup lookup = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
                     string expected = item.GetProperty("refusal").GetString()!;
@@ -128,7 +130,7 @@ public class KeyHistoryVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"there are refused documents ({outcome.Count})", outcome.Count == 19);
+                because.ItsTrue($"there are refused documents ({outcome.Count})", outcome.Count == 23);
                 because.ItsTrue($"each is refused with its code ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()
