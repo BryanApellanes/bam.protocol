@@ -9,6 +9,25 @@ public sealed class HttpAccountChainSourceOptions
     /// </summary>
     public TimeSpan CacheFor { get; init; } = TimeSpan.FromMinutes(5);
 
+    /// <summary>
+    /// How long after asking the repository about an account the source answers again without asking, when the cached
+    /// chain doesn't settle the lookup on its own: a lookup for a seq past the head the repository just served gets that
+    /// head, and one after an error or a refused document gets the same answer. It keeps a caller who names a seq past the
+    /// head from forcing one fetch per lookup (bam.protocol#260); a new entry is seen within this long of being published.
+    /// At most <see cref="MaximumReplayInterval"/>; zero turns it off. Default 15 seconds.
+    /// </summary>
+    public TimeSpan RefetchAfter { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// How long after a 404 the source answers not found for that account without asking again, so unknown account ids
+    /// can't force one fetch per lookup (bam.protocol#260); an account created meanwhile is found within this long. At most
+    /// <see cref="MaximumReplayInterval"/>; zero turns it off. Default 1 minute.
+    /// </summary>
+    public TimeSpan NotFoundFor { get; init; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>The longest <see cref="RefetchAfter"/> and <see cref="NotFoundFor"/> allowed: one hour.</summary>
+    public static readonly TimeSpan MaximumReplayInterval = TimeSpan.FromHours(1);
+
     /// <summary>The largest response the source reads. Default 4 MiB.</summary>
     public int MaximumDocumentBytes { get; init; } = 4 * 1024 * 1024;
 
@@ -52,6 +71,8 @@ public sealed class HttpAccountChainSourceOptions
         : MaximumEntries < 1 ? "MaximumEntries must be positive."
         : MaximumCachedAccounts < 1 ? "MaximumCachedAccounts must be positive."
         : MaximumCachedBytes < SmallestCachedBytes ? "MaximumCachedBytes must be at least three quarters of MaximumDocumentBytes, so every chain the source accepts can be cached."
+        : RefetchAfter < TimeSpan.Zero || RefetchAfter > MaximumReplayInterval ? "RefetchAfter must not be negative and at most an hour."
+        : NotFoundFor < TimeSpan.Zero || NotFoundFor > MaximumReplayInterval ? "NotFoundFor must not be negative and at most an hour."
         : FetchTimeout <= TimeSpan.Zero || FetchTimeout > MaximumFetchTimeout ? "FetchTimeout must be positive and at most an hour."
         : null;
 }

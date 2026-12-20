@@ -165,6 +165,18 @@ internal sealed class GatedRepository : HttpMessageHandler
         }
     }
 
+    /// <summary>How many requests have arrived.</summary>
+    internal int Arrived
+    {
+        get
+        {
+            lock (_pending)
+            {
+                return _pending.Count;
+            }
+        }
+    }
+
     /// <summary>Answers the request that arrived in position <paramref name="index"/>.</summary>
     internal void Answer(int index, HttpResponseMessage response)
     {

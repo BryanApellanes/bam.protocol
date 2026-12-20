@@ -22,6 +22,13 @@ namespace Bam.Protocol.Accounts;
 /// verifier reads as unverified, never valid.
 /// </para>
 /// <para>
+/// A caller can't make the source ask the repository once per lookup (bam.protocol#260). Lookups for one account share
+/// one request while it is in flight. After the repository answers, the source answers that account again without asking
+/// for <see cref="HttpAccountChainSourceOptions.RefetchAfter"/>, even for a seq past the head it was just served, and for
+/// <see cref="HttpAccountChainSourceOptions.NotFoundFor"/> after a 404. These bounds are per account: a host that exposes
+/// lookups to anonymous callers still rate-limits them, since every new account id costs one fetch.
+/// </para>
+/// <para>
 /// The cached chain is also the anchor against rewinding: a 404 doesn't remove it, a shorter chain the repository
 /// serves later is answered with the cached one, and a chain that differs at or below the cached head is refused as
 /// <see cref="AccountChainLookupRefusal.Rewound"/>. The anchor lives only as long as the cache entry: a restart or an
@@ -38,6 +45,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     private readonly TimeProvider _time;
     private readonly object _gate = new object();
     private readonly Dictionary<string, CachedChain> _cache = new Dictionary<string, CachedChain>(StringComparer.Ordinal);
+    private readonly Dictionary<string, Task<AccountChainLookup>> _inFlight = new Dictionary<string, Task<AccountChainLookup>>(StringComparer.Ordinal);
+    private readonly Dictionary<string, LinkedListNode<KeyValuePair<string, Asked>>> _asked = new Dictionary<string, LinkedListNode<KeyValuePair<string, Asked>>>(StringComparer.Ordinal);
+    private readonly LinkedList<KeyValuePair<string, Asked>> _askedOrder = new LinkedList<KeyValuePair<string, Asked>>();
     private long _cachedBytes;
 
     /// <summary>Builds the source.</summary>
@@ -101,16 +111,83 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     public async Task<AccountChainLookup> LookupAsync(string accountId, long minimumHeadSeq, CancellationToken cancellationToken)
     {
         Uri address = _level.DocumentUri(accountId);
-        DateTimeOffset now = _time.GetUtcNow();
-        CachedChain? cached = Cached(accountId);
-        bool cachedReaches = cached is not null && cached.State.HeadSeq >= minimumHeadSeq;
-        if (cachedReaches && now - cached!.FetchedAt < _options.CacheFor)
+        TaskCompletionSource<AccountChainLookup>? started = null;
+        Task<AccountChainLookup> fetch;
+        CachedChain? cached;
+        lock (_gate)
         {
-            return new AccountChainLookup.Found(cached.Chain, cached.State, true);
+            DateTimeOffset now = _time.GetUtcNow();
+            _cache.TryGetValue(accountId, out cached);
+            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now - cached.FetchedAt < _options.CacheFor)
+            {
+                return new AccountChainLookup.Found(cached.Chain, cached.State, true);
+            }
+
+            if (_inFlight.TryGetValue(accountId, out Task<AccountChainLookup>? running))
+            {
+                fetch = running;
+            }
+            else
+            {
+                AccountChainLookup? replayed = Replay(accountId, cached, minimumHeadSeq, now);
+                if (replayed is not null)
+                {
+                    return replayed;
+                }
+
+                started = new TaskCompletionSource<AccountChainLookup>(TaskCreationOptions.RunContinuationsAsynchronously);
+                fetch = started.Task;
+                _inFlight[accountId] = fetch;
+            }
         }
 
+        if (started is not null)
+        {
+            _ = FetchIntoAsync(accountId, address, cached, started);
+        }
+
+        AccountChainLookup outcome = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return outcome is AccountChainLookup.Unavailable unavailable ? Fallback(accountId, minimumHeadSeq, unavailable.Message) : outcome;
+    }
+
+    /// <summary>
+    /// Runs the one fetch the lookups for an account share, then, under the gate, remembers its answer and clears the
+    /// in-flight slot in one step, so a lookup that arrives afterwards replays the answer instead of fetching again. The
+    /// fetch runs on its own deadline, not a caller's token: a caller that gives up stops waiting, and the others still get
+    /// the answer. It never faults; an unexpected exception reaches every waiting caller.
+    /// </summary>
+    private async Task FetchIntoAsync(string accountId, Uri address, CachedChain? cached, TaskCompletionSource<AccountChainLookup> started)
+    {
+        try
+        {
+            AccountChainLookup outcome = await FetchAsync(accountId, address, cached).ConfigureAwait(false);
+            lock (_gate)
+            {
+                Remember(accountId, new Asked(_time.GetUtcNow(), outcome is AccountChainLookup.Found ? null : outcome));
+                _inFlight.Remove(accountId);
+            }
+
+            started.SetResult(outcome);
+        }
+        catch (Exception ex)
+        {
+            lock (_gate)
+            {
+                _inFlight.Remove(accountId);
+            }
+
+            started.SetException(ex);
+        }
+    }
+
+    /// <summary>
+    /// Asks the repository once. An unreachable or failing repository comes back as <see cref="AccountChainLookup.Unavailable"/>
+    /// whatever is cached; each caller then falls back for the seq it asked for.
+    /// </summary>
+    private async Task<AccountChainLookup> FetchAsync(string accountId, Uri address, CachedChain? cached)
+    {
+        DateTimeOffset now = _time.GetUtcNow();
         using CancellationTokenSource deadline = new CancellationTokenSource(_options.FetchTimeout, _time);
-        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, address);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (cached?.ETag is not null)
@@ -123,22 +200,22 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         byte[]? body = null;
         try
         {
-            using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
+            using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
             status = response.StatusCode;
             etag = response.Headers.ETag;
             if (status == HttpStatusCode.OK)
             {
-                body = await ReadCappedAsync(response.Content, linked.Token).ConfigureAwait(false);
+                body = await ReadCappedAsync(response.Content, deadline.Token).ConfigureAwait(false);
                 if (body is null)
                 {
                     return new AccountChainLookup.Refused(AccountChainLookupRefusal.TooLarge, $"The document is over {_options.MaximumDocumentBytes} bytes.");
                 }
             }
         }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
         {
             string why = ex is OperationCanceledException ? $"didn't answer within {_options.FetchTimeout}" : $"couldn't be reached: {ex.Message}";
-            return Fallback(accountId, minimumHeadSeq, $"The repository at {_level.BaseUri} {why}");
+            return new AccountChainLookup.Unavailable($"The repository at {_level.BaseUri} {why}");
         }
 
         if (status == HttpStatusCode.NotModified && cached is not null)
@@ -154,11 +231,71 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         if (status != HttpStatusCode.OK || body is null)
         {
-            return Fallback(accountId, minimumHeadSeq, $"The repository answered {(int)status} for {address}.");
+            return new AccountChainLookup.Unavailable($"The repository answered {(int)status} for {address}.");
         }
 
         AccountChainLookup checkedLookup = Check(accountId, body);
         return checkedLookup is AccountChainLookup.Found found ? Settle(accountId, found, etag, now) : checkedLookup;
+    }
+
+    /// <summary>
+    /// Answers without asking the repository when it was asked about this account within the last
+    /// <see cref="HttpAccountChainSourceOptions.RefetchAfter"/> (<see cref="HttpAccountChainSourceOptions.NotFoundFor"/>
+    /// after a 404): with the chain cached now when the repository's answer was a chain, otherwise with the same answer it
+    /// gave (an unavailable answer still falls back to a cached chain that reaches the seq). Null means ask. Called under
+    /// the gate.
+    /// </summary>
+    private AccountChainLookup? Replay(string accountId, CachedChain? cached, long minimumHeadSeq, DateTimeOffset now)
+    {
+        if (!_asked.TryGetValue(accountId, out LinkedListNode<KeyValuePair<string, Asked>>? node))
+        {
+            return null;
+        }
+
+        Asked asked = node.Value.Value;
+        TimeSpan age = now - asked.At;
+        TimeSpan interval = asked.Miss is AccountChainLookup.NotFound ? _options.NotFoundFor : _options.RefetchAfter;
+        if (age < TimeSpan.Zero || age >= interval)
+        {
+            return null;
+        }
+
+        return asked.Miss switch
+        {
+            null => cached is null ? null : new AccountChainLookup.Found(cached.Chain, cached.State, true),
+            AccountChainLookup.Unavailable unavailable => cached is not null && cached.State.HeadSeq >= minimumHeadSeq
+                ? new AccountChainLookup.Found(cached.Chain, cached.State, true)
+                : unavailable,
+            _ => asked.Miss,
+        };
+    }
+
+    /// <summary>
+    /// Remembers when the repository was last asked about an account and what it said, dropping answers too old to
+    /// replay and then the oldest until fewer than <see cref="HttpAccountChainSourceOptions.MaximumCachedAccounts"/>
+    /// remain, so unknown account ids can't grow it without bound. Called under the gate.
+    /// </summary>
+    private void Remember(string accountId, Asked asked)
+    {
+        if (_asked.Remove(accountId, out LinkedListNode<KeyValuePair<string, Asked>>? previous))
+        {
+            _askedOrder.Remove(previous);
+        }
+
+        TimeSpan longest = _options.NotFoundFor > _options.RefetchAfter ? _options.NotFoundFor : _options.RefetchAfter;
+        if (longest <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        while (_askedOrder.First is LinkedListNode<KeyValuePair<string, Asked>> oldest
+            && (asked.At - oldest.Value.Value.At >= longest || _askedOrder.Count >= _options.MaximumCachedAccounts))
+        {
+            _asked.Remove(oldest.Value.Key);
+            _askedOrder.RemoveFirst();
+        }
+
+        _asked[accountId] = _askedOrder.AddLast(new KeyValuePair<string, Asked>(accountId, asked));
     }
 
     private AccountChainLookup Check(string accountId, byte[] body)
@@ -302,6 +439,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     }
 
     private static long Bytes(AccountKeyChain chain) => chain.Envelopes.Sum(envelope => (long)envelope.Length);
+
+    /// <summary>When the repository was last asked about an account, and its answer when that wasn't a chain.</summary>
+    private sealed record Asked(DateTimeOffset At, AccountChainLookup? Miss);
 
     private sealed record CachedChain(AccountKeyChain Chain, AccountKeyState State, EntityTagHeaderValue? ETag, DateTimeOffset FetchedAt, long Bytes);
 }

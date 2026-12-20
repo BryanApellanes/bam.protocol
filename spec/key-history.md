@@ -126,7 +126,31 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
   if it reaches the seq. It can't see a removal made since then (Q13). With no such chain the answer is
   *unavailable*, which a verifier reads as unverified, never as valid.
 
-The freshness window bounds how long a reader can miss a removal while the repository is up.
+The seq a verifier asks for is a lower bound only (bam.protocol#261). A chain that reaches it proves the
+signer's entry exists, but not that it is the account's current state: a later entry that removes the
+device may exist only in the repository. So reaching the seq never makes a cached chain fresh. Past the
+freshness window the reader asks again, whatever seq is asked for, and the freshness window bounds how long
+a reader can miss a removal while the repository is up. While the repository is down, the fallback above
+has no such bound yet (bam.protocol#249).
+
+A caller can't make the reader ask the repository once per lookup, even though a verifier's caller
+chooses both the account id and the seq (bam.protocol#260):
+
+- Lookups for one account that arrive while a request for it is in flight share that request. Each
+  falls back for its own seq when it fails. A caller that gives up stops waiting, but the request goes on
+  for the others, within the fetch timeout.
+- For a short interval after the repository answers about an account (default 15 seconds), the reader
+  answers that account again without asking. A lookup for a seq past the head it was just served gets
+  that head, which the verifier finds has no entry at the seq. A lookup after an error gets the cached
+  chain if it reaches the seq, and otherwise *unavailable*. One after a refused document gets the same
+  refusal. A new entry is seen within the interval of being published.
+- After a `404`, the reader answers not found for that account without asking for a longer interval
+  (default 1 minute). An account created meanwhile is found within it.
+- The reader remembers these answers for at most as many accounts as its cache holds, dropping the
+  oldest first, so unknown account ids can't grow it without bound.
+
+These bounds are per account. Every new account id still costs one request, so a host that lets
+anonymous callers reach a verifier also limits how often they can call it.
 
 The cache is bounded by entries (default 10 000) and by envelope bytes (default 64 MiB, and never less than
 three quarters of the size limit, the most envelope bytes a document can carry, so every chain the reader
