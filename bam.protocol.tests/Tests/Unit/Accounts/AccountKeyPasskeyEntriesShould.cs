@@ -72,12 +72,14 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
                 using TestRecoveryPasskey other = new TestRecoveryPasskey("bamapps.net", "https://dev.bamapps.net");
                 AccountKeyChainVerifier verifier = AccountChainBuilder.PasskeyVerifier(passkey, other);
 
-                string Passkeyed(AccountKeyOperation operation, TestRecoveryPasskey signer, string? origin = null, byte flags = 0x05)
+                string Passkeyed(AccountKeyOperation operation, TestRecoveryPasskey signer, string? origin = null, byte flags = 0x05, byte[]? afterHeader = null)
                 {
                     AccountChainBuilder builder = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key), laptop).Add(passkey.AddRecovery(), phone);
-                    return Describe(verifier.Verify(builder.AddPasskey(operation, signer, origin, flags).Chain));
+                    return Describe(verifier.Verify(builder.AddPasskey(operation, signer, origin, flags, afterHeader).Chain));
                 }
 
+                // Well-formed attested credential data (aaguid, id length, id, COSE key), so only the AT rule can refuse it.
+                byte[] attested = new byte[16].Concat(new byte[] { 0, (byte)passkey.CredentialId.Length }).Concat(passkey.CredentialId).Concat(passkey.CoseKey).ToArray();
                 AccountChainBuilder lastDevice = new AccountChainBuilder(laptop)
                     .Add(passkey.AddRecovery(), laptop)
                     .AddPasskey(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey);
@@ -94,6 +96,7 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
                     Passkeyed(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), other),
                     Passkeyed(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey, origin: "https://www.whoiam.is"),
                     Passkeyed(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey, flags: 0x01),
+                    Passkeyed(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey, flags: 0x45, afterHeader: attested),
                     Describe(verifier.Verify(passkeyGenesis)));
             })
             .TheTest
@@ -110,6 +113,7 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
                 because.ItsTrue($"a passkey that isn't listed can't sign, even from an allowed RP id ({outcome.Unlisted})", outcome.Unlisted == "UnknownRecovery@3");
                 because.ItsTrue($"the prod origin is refused at dev ({outcome.ProdOrigin})", outcome.ProdOrigin == "OriginNotAllowed@3");
                 because.ItsTrue($"an assertion without UV is refused ({outcome.NoUserVerification})", outcome.NoUserVerification == "BadAssertion@3");
+                because.ItsTrue($"an assertion carrying an attested credential is refused ({outcome.AttestedCredential})", outcome.AttestedCredential == "BadAssertion@3");
                 because.ItsTrue($"genesis signed by a passkey is refused ({outcome.Genesis})", outcome.Genesis == "PasskeyCannotSign@0");
             })
             .SoBeHappy()
@@ -225,7 +229,7 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
     private sealed record RemoveOutcome(string Verification, bool OnlyLaptop, AccountKeyStatus Phone, AccountKeyStatus PhoneRequest, int Recoveries, string NoPolicy);
 
     private sealed record RefusalsOutcome(string LastDevice, string Link, string Unlink, string RemoveRecovery, string AddRecovery, string AddDevice, string Reset,
-        string UnknownDevice, string Unlisted, string ProdOrigin, string NoUserVerification, string Genesis);
+        string UnknownDevice, string Unlisted, string ProdOrigin, string NoUserVerification, string AttestedCredential, string Genesis);
 
     private sealed record RecoveryRulesOutcome(string SoftwareAdds, string SoftwareRemoves, string Es384, string HardwareBoth, bool Es256Supported, bool Es384Supported,
         bool EmptyMapSupported, bool GarbageSupported);

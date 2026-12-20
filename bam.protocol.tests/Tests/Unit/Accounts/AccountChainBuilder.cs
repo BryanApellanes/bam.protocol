@@ -82,11 +82,11 @@ internal sealed class TestRecoveryPasskey : IDisposable
     public RemoveRecoveryOperation RemoveRecovery() => new RemoveRecoveryOperation(RpTag, CredentialId);
 
     /// <summary>A WebAuthn envelope for the entry: UP and UV set, the payload's challenge, and a low-S signature.</summary>
-    public byte[] Envelope(AccountKeyEntry entry, string? origin = null, byte flags = 0x05)
+    public byte[] Envelope(AccountKeyEntry entry, string? origin = null, byte flags = 0x05, byte[]? afterHeader = null)
     {
         byte[] payload = AccountKeyEntryCodec.Encode(entry).Value ?? throw new InvalidOperationException(AccountKeyEntryCodec.Encode(entry).Error);
         byte[] clientData = Encoding.UTF8.GetBytes("{\"type\":\"webauthn.get\",\"challenge\":\"" + TaggedPayload.ChallengeFor(payload) + "\",\"origin\":\"" + (origin ?? Origin) + "\",\"crossOrigin\":false}");
-        byte[] authenticatorData = SHA256.HashData(Encoding.ASCII.GetBytes(RpId)).Concat(new byte[] { flags, 0, 0, 0, 0 }).ToArray();
+        byte[] authenticatorData = SHA256.HashData(Encoding.ASCII.GetBytes(RpId)).Concat(new byte[] { flags, 0, 0, 0, 0 }).Concat(afterHeader ?? Array.Empty<byte>()).ToArray();
         byte[] signed = authenticatorData.Concat(SHA256.HashData(clientData)).ToArray();
         byte[] signature = AccountKeyDerSignature.Canonicalize(Key.SignData(signed, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
         return AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.WebAuthn(payload, authenticatorData, clientData, signature, RpId, Salt)).Value!;
@@ -126,9 +126,9 @@ internal sealed class AccountChainBuilder
         return this;
     }
 
-    public AccountChainBuilder AddPasskey(AccountKeyOperation operation, TestRecoveryPasskey passkey, string? origin = null, byte flags = 0x05)
+    public AccountChainBuilder AddPasskey(AccountKeyOperation operation, TestRecoveryPasskey passkey, string? origin = null, byte flags = 0x05, byte[]? afterHeader = null)
     {
-        _envelopes.Add(passkey.Envelope(Next(operation, passkey.Signer), origin, flags));
+        _envelopes.Add(passkey.Envelope(Next(operation, passkey.Signer), origin, flags, afterHeader));
         return this;
     }
 
