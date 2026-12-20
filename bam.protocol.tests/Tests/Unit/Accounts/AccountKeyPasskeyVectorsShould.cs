@@ -65,7 +65,7 @@ public class AccountKeyPasskeyVectorsShould : UnitTestMenuContainer
                 JsonElement recovery = expected.GetProperty("recoveries")[0];
                 bool recoveryListed = state is not null && state.Recoveries.Count == 1
                     && state.Recoveries.Single().RpTag == recovery.GetProperty("rpTag").GetString()
-                    && AccountKeyText.Base64Url(state.Recoveries.Single().CredentialId) == recovery.GetProperty("credentialBase64Url").GetString();
+                    && Convert.ToBase64String(state.Recoveries.Single().CredentialId).TrimEnd('=').Replace('+', '-').Replace('/', '_') == recovery.GetProperty("credentialBase64Url").GetString();
                 AccountKeyVerification noPolicy = AccountChainBuilder.Verifier().Verify(chain);
                 return new PasskeyChainOutcome(envelopes.Count, sameBytes, hashesMatched, Describe(verification),
                     state?.HeadSeq == expected.GetProperty("headSeq").GetInt64() && state.HeadHash == expected.GetProperty("headHash").GetString(),
