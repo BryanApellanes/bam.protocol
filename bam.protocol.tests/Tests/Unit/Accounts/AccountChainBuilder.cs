@@ -105,7 +105,16 @@ internal sealed class AccountChainBuilder
         Add(new GenesisOperation(genesis.Key, level), genesis.DeviceKey, genesis.Fingerprint);
     }
 
+    private AccountChainBuilder(string accountId, IEnumerable<byte[]> envelopes)
+    {
+        AccountId = accountId;
+        _envelopes.AddRange(envelopes);
+    }
+
     public string AccountId { get; }
+
+    /// <summary>A new builder holding this chain's first <paramref name="length"/> envelopes, to write another branch from there.</summary>
+    public AccountChainBuilder Fork(int length) => new AccountChainBuilder(AccountId, _envelopes.Take(length));
 
     public AccountKeyChain Chain => new AccountKeyChain(_envelopes);
 

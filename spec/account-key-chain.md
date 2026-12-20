@@ -12,10 +12,12 @@ in [`vectors/account-key-chain.json`](vectors/account-key-chain.json) pin it, an
 **Status:** part B of bam.protocol#103, plus part C's first slice (bam.protocol#251). It covers the bytes,
 the rules for entries signed by device keys, the WebAuthn envelope's one form, and what a recovery passkey
 may sign at once: `remove-device` and `mark-compromised`. The delayed entries (a passkey-signed `add-device`,
-and `reset-devices`, with their cancels and the home RP id) arrive with bam.protocol#253, and the rules for
-a push against a domain's accepted chain (`ConflictBelowHead`, `Fork`) with bam.protocol#252. Until then a
-verifier refuses the delayed entries with `NotYetSupported` rather than half checking them. The vectors
-for passkey-signed entries are in [`vectors/account-key-chain-passkeys.json`](vectors/account-key-chain-passkeys.json).
+and `reset-devices`, with their cancels and the home RP id) arrive with bam.protocol#253. Until then a
+verifier refuses the delayed entries with `NotYetSupported` rather than half checking them. The rules for a
+push against a domain's accepted chain, and the `settle` entry that decides a fork, came with
+bam.protocol#252 ("Pushing a chain", below). The vectors for passkey-signed entries are in
+[`vectors/account-key-chain-passkeys.json`](vectors/account-key-chain-passkeys.json), and those for pushes in
+[`vectors/account-key-chain-push.json`](vectors/account-key-chain-push.json).
 
 ## Entries
 
@@ -75,6 +77,7 @@ that doesn't come back byte for byte is refused.
 | `unlink` | `domaintag` | A current device key. |
 | `mark-compromised` | `fingerprint`, `since` | A current device key, except that a `software` key may mark only `software` keys (D8). A recovery passkey. |
 | `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled` | A recovery passkey on the home domain (part C). |
+| `settle` | `forkseq`, `discarded` | A recovery passkey. It changes no keys: it decides a fork when the chain is pushed (see "Pushing a chain"). |
 
 | Field | Form |
 |---|---|
@@ -91,6 +94,8 @@ that doesn't come back byte for byte is refused.
 | `cosekey` | The passkey's public key as an encoded COSE_Key, at most 1024 bytes. A verifier accepts only ES256 on P-256 (`kty` 2, `alg` -7, `crv` 1) in `add-recovery`, else `UnsupportedRecoveryKey`, so no recovery that can never sign gets listed. |
 | `nonce` | The domain's single-use link nonce: 16 to 128 base64url characters. |
 | `cancelled` | The seq of the cancelled recovery `add-device`. |
+| `forkseq` | The seq at which two branches of the chain first differ: a decimal, at least 1 (two branches always share genesis). |
+| `discarded` | The envelope hash, in lowercase hex, of the losing branch's entry at `forkseq`. |
 
 ## Envelope
 
@@ -180,6 +185,7 @@ For each entry, in order:
      - `add-recovery` names a passkey not already listed, else `RecoveryAlreadyListed`; `remove-recovery` one
        that is listed, else `UnknownRecovery`.
    - `link` names a domain not already linked, and `unlink` one that is linked.
+   - `settle` is refused as `BadSettle`: only a recovery passkey settles a fork.
 
 A device key may remove the last current device key, itself included. After that only a recovery
 passkey can add one (bam.protocol#253). A recovery passkey can't remove the last current device key.
@@ -220,6 +226,8 @@ Then the operation's rules for a passkey:
   Software key.
 - `mark-compromised` follows the device-key rules without D8: it names a removed device key, else
   `UnknownKey`, and may only tighten the removal, else `WouldLoosenRemoval`.
+- `settle` names a `forkseq` before its own seq, and a `discarded` hash other than the chain's own
+  entry at `forkseq`, else `BadSettle`. It changes no keys.
 - `add-device` and `reset-devices` are delayed, and refused as `NotYetSupported` until
   bam.protocol#253.
 - `genesis`, `add-recovery`, `remove-recovery`, `link` and `unlink` are refused as `PasskeyCannotSign`.
@@ -249,6 +257,31 @@ A verified chain gives:
     `mark-compromised` overrides an earlier `retired`;
   - `Unknown`.
 - `ResolveChainRef(chainRef, fingerprint, role)`, below.
+
+### Pushing a chain
+
+A domain that holds an accepted chain for an account judges each chain pushed to it with
+`AccountKeyChainPush.Judge(accepted, pushed)` (D4, threeheadz-tracker#45; bam.protocol#252). It never throws
+for a bad push. The pushed chain must verify from genesis on its own, else `Refused(code, seq)` with the
+verifier's code. Then, by where the two first differ:
+- They don't, within the shorter one: `AlreadyHeld` if they are the same length, `Extended(state, firstNewSeq)`
+  if the pushed one is longer (or the domain held none, from seq 0), and `Behind` if it is shorter.
+- They first differ at seq f, which is always at or below both heads:
+  1. `ConflictBelowHead(f, envelope hash, signer)` if the pushed entry at f is signed by a device key the
+     accepted chain removed. That key was current before f on both branches, so the accepted branch
+     removed it later: whoever holds it is rewriting history.
+  2. `Settled(state, f, discarded branch)` if a later pushed entry is a `settle` naming f and the accepted
+     entry's hash at f, signed by a recovery passkey whose listing both branches share. The listing that
+     signed it was added before f, and the accepted chain still holds the same listing (same rptag,
+     credential id, key and adding seq). The holder of a stolen device key can't list their own passkey on
+     their branch, or remove and re-add the owner's, and settle in their own favour.
+  3. `Fork(f, held branch, pushed branch)` otherwise, each branch as its envelope hashes from f on.
+
+The domain takes the pushed chain only on `Extended` or `Settled`. `Settled` is the one lawful rewind: the
+domain replaces its accepted chain with the pushed one. The discarded branch pushed back afterwards is a
+`Fork`, never a rewind. A reader that caches chains (`HttpAccountChainSource`, spec/key-history.md) is to
+judge each fetched chain against its cache the same way, in place of its plain rewind rule; that switch is
+the second part of bam.protocol#252.
 
 ### chainRef
 
@@ -344,6 +377,7 @@ The codes are:
 - `SoftwareKeyCannotChangeRecovery`, `UnsupportedRecoveryKey`;
 - `RpIdNotAllowed`, `OriginNotAllowed`, `BadAssertion`, `RpTagMismatch`;
 - `PasskeyCannotSign`, `PasskeyCannotRemoveLastDevice`;
+- `BadSettle`;
 - `NotYetSupported`.
 
 A refusal of the whole chain (`EmptyChain`, `TooManyEntries`) reports seq -1. Every other refusal

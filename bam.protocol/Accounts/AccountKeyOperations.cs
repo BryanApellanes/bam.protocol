@@ -37,6 +37,10 @@ public enum AccountKeyOp
     /// <summary><c>reset-devices</c>: a home-domain recovery passkey replaces every device key after a cancelled
     /// recovery. Encoded here; verified by the passkey rules (bam.protocol#103, part C).</summary>
     ResetDevices = 9,
+
+    /// <summary><c>settle</c>: a recovery passkey settles a fork by naming the seq the branches split at and the envelope
+    /// hash of the entry it discards there (D4, bam.protocol#252).</summary>
+    Settle = 10,
 }
 
 /// <summary>
@@ -163,6 +167,16 @@ public sealed record ResetDevicesOperation(AccountDeviceKey Device, long Cancell
 {
     /// <inheritdoc />
     public override AccountKeyOp Op => AccountKeyOp.ResetDevices;
+}
+
+/// <summary><c>settle</c>: settles a fork in favour of the branch that carries this entry (D4, bam.protocol#252). It
+/// changes no keys; <see cref="AccountKeyChainPush"/> reads it when a pushed chain forks from the accepted one.</summary>
+/// <param name="ForkSeq">The seq at which the two branches first differ. At least 1, and before this entry's seq.</param>
+/// <param name="DiscardedHash">The envelope hash, in lowercase hex, of the losing branch's entry at <paramref name="ForkSeq"/>.</param>
+public sealed record SettleOperation(long ForkSeq, string DiscardedHash) : AccountKeyOperation
+{
+    /// <inheritdoc />
+    public override AccountKeyOp Op => AccountKeyOp.Settle;
 }
 
 /// <summary>

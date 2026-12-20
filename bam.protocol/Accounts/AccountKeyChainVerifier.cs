@@ -51,8 +51,8 @@ public sealed class AccountKeyChain
 /// chain comes back in the result.
 /// <para>
 /// Delayed entries (a passkey-signed <c>add-device</c>, and <c>reset-devices</c>) are refused with
-/// <see cref="AccountKeyRefusal.NotYetSupported"/> until part C's delays land (bam.protocol#253), and the head and fork rules
-/// for a push against a domain's accepted chain arrive with bam.protocol#252.
+/// <see cref="AccountKeyRefusal.NotYetSupported"/> until part C's delays land (bam.protocol#253). A push against a domain's
+/// accepted chain is judged by <see cref="AccountKeyChainPush"/> (bam.protocol#252), which uses this verifier.
 /// </para>
 /// </summary>
 public sealed class AccountKeyChainVerifier

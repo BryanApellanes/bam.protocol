@@ -96,6 +96,8 @@ public static class AccountKeyFolder
 
                 state.Unlink(unlink.DomainTag);
                 return null;
+            case SettleOperation:
+                return new AccountKeyRuleBreak(AccountKeyRefusal.BadSettle, "Only a recovery passkey settles a fork (D4).");
             default:
                 return new AccountKeyRuleBreak(AccountKeyRefusal.NotYetSupported, $"{AccountKeyEntryCodec.OpName(entry.Operation.Op)} is checked by part C's delay rules, which aren't here yet (bam.protocol#253).");
         }

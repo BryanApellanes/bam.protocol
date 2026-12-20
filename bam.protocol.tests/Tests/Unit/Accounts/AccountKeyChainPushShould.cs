@@ -1,0 +1,305 @@
+using Bam.Encryption.DeviceKeys;
+using Bam.Protocol.Accounts;
+using Bam.Test;
+
+namespace Bam.Protocol.Tests.Unit.Accounts;
+
+/// <summary>
+/// The push rules (bam.protocol#252, part C slice C3): how a domain judges a pushed chain against the one it accepted,
+/// and how a recovery passkey's <c>settle</c> entry decides a fork (D4). Every chain shares one start: a laptop's genesis,
+/// a phone added at seq 1, and a recovery passkey listed at seq 2. The two branches write seq 3.
+/// </summary>
+[UnitTestMenu("AccountKeyChainPush Should", Selector = "akpush")]
+public class AccountKeyChainPushShould : UnitTestMenuContainer
+{
+    private const long Since = 1764633600;
+
+    [UnitTest]
+    public void JudgeAChainThatOnlyDiffersInLength()
+    {
+        When.A<AccountKeyChainPushShould>("judges the same chain, a longer one, a shorter one, and a first push",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder held = family.Held();
+                AccountChainBuilder longer = family.Held().Add(Link("longer"), family.Laptop);
+                AccountKeyChainPush judge = family.Judge();
+                return new LengthOutcome(
+                    Describe(judge.Judge(held.Chain, held.Chain)),
+                    Describe(judge.Judge(held.Chain, longer.Chain)),
+                    Describe(judge.Judge(longer.Chain, held.Chain)),
+                    Describe(judge.Judge(new AccountKeyChain(Array.Empty<byte[]>()), held.Chain)));
+            })
+            .TheTest
+            .ShouldPass<LengthOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the same chain is already held ({outcome.Same})", outcome.Same == "AlreadyHeld");
+                because.ItsTrue($"a longer one extends it from the first new seq ({outcome.Longer})", outcome.Longer == "Extended@4");
+                because.ItsTrue($"a shorter one is behind ({outcome.Shorter})", outcome.Shorter == "Behind");
+                because.ItsTrue($"a first push extends from genesis ({outcome.First})", outcome.First == "Extended@0");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAPushedChainThatDoesNotVerify()
+    {
+        When.A<AccountKeyChainPushShould>("pushes a chain with a bad prev and three bad settle entries",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder held = family.Held();
+                AccountKeyChainPush judge = family.Judge();
+                AccountChainBuilder badPrev = family.Start().Add(Link("bad prev"), family.Laptop, prev: AccountChainBuilder.Tag("not the hash"));
+                AccountChainBuilder deviceSettle = family.Pushed().Add(new SettleOperation(3, family.HeldHash(held)), family.Laptop);
+                AccountChainBuilder lateFork = family.Pushed().AddPasskey(new SettleOperation(4, family.HeldHash(held)), family.Passkey);
+                AccountChainBuilder pushed = family.Pushed();
+                AccountChainBuilder ownEntry = pushed.Fork(4).AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(pushed.Envelopes[3])), family.Passkey);
+                return new RefusedOutcome(
+                    Describe(judge.Judge(held.Chain, badPrev.Chain)),
+                    Describe(judge.Judge(held.Chain, deviceSettle.Chain)),
+                    Describe(judge.Judge(held.Chain, lateFork.Chain)),
+                    Describe(judge.Judge(held.Chain, ownEntry.Chain)));
+            })
+            .TheTest
+            .ShouldPass<RefusedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a pushed chain that doesn't verify is refused with the verifier's code ({outcome.BadPrev})", outcome.BadPrev == "BadPrev@3");
+                because.ItsTrue($"only a recovery passkey settles ({outcome.DeviceSettle})", outcome.DeviceSettle == "BadSettle@4");
+                because.ItsTrue($"a settle names a fork before its own seq ({outcome.LateFork})", outcome.LateFork == "BadSettle@4");
+                because.ItsTrue($"a settle can't discard its own chain's entry ({outcome.OwnEntry})", outcome.OwnEntry == "BadSettle@4");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReportARemovedKeyRewritingHistoryAsConflictBelowHead()
+    {
+        When.A<AccountKeyChainPushShould>("holds a chain where the phone removed the laptop at seq 3, and gets the laptop's own seq 3",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder held = family.Start().Add(new RemoveDeviceOperation(family.Laptop.Fingerprint, AccountKeyRemovalReason.Compromised, Since), family.Phone);
+                AccountChainBuilder pushed = family.Start().Add(Link("stolen laptop"), family.Laptop);
+                AccountKeyPushResult result = family.Judge().Judge(held.Chain, pushed.Chain);
+                AccountKeyPushResult.ConflictBelowHead? conflict = result as AccountKeyPushResult.ConflictBelowHead;
+                return new ConflictOutcome(Describe(result), conflict?.Signer == family.Laptop.Fingerprint,
+                    conflict?.EnvelopeHash == AccountKeyEnvelopeCodec.Hash(pushed.Envelopes[3]), result.Accepted);
+            })
+            .TheTest
+            .ShouldPass<ConflictOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the replay is a conflict below the head, not a fork ({outcome.Result})", outcome.Result == "ConflictBelowHead@3");
+                because.ItsTrue("it names the removed laptop as the signer", outcome.NamesLaptop);
+                because.ItsTrue("and the pushed entry's hash", outcome.NamesPushedEntry);
+                because.ItsTrue("and the domain keeps its chain", !outcome.Accepted);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReportTwoCurrentDevicesWritingTheSameSeqAsAFork()
+    {
+        When.A<AccountKeyChainPushShould>("holds the laptop's seq 3 and gets the phone's seq 3",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder held = family.Held();
+                AccountChainBuilder pushed = family.Pushed();
+                AccountKeyPushResult result = family.Judge().Judge(held.Chain, pushed.Chain);
+                AccountKeyPushResult.Fork? fork = result as AccountKeyPushResult.Fork;
+                return new ForkOutcome(Describe(result),
+                    fork?.HeldBranch.SequenceEqual(new[] { family.HeldHash(held) }) ?? false,
+                    fork?.PushedBranch.SequenceEqual(new[] { AccountKeyEnvelopeCodec.Hash(pushed.Envelopes[3]) }) ?? false,
+                    result.Accepted);
+            })
+            .TheTest
+            .ShouldPass<ForkOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the chains fork at seq 3 ({outcome.Result})", outcome.Result == "Fork@3");
+                because.ItsTrue("the held branch is the laptop's entry", outcome.HeldBranch);
+                because.ItsTrue("the pushed branch is the phone's entry", outcome.PushedBranch);
+                because.ItsTrue("and the domain keeps its chain until the fork is settled", !outcome.Accepted);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SettleAForkWithARecoveryPasskeyBothBranchesListed()
+    {
+        When.A<AccountKeyChainPushShould>("gets the phone's branch with the recovery passkey's settle discarding the laptop's seq 3",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountChainBuilder held = family.Held();
+                AccountChainBuilder pushed = family.Pushed().AddPasskey(new SettleOperation(3, family.HeldHash(held)), family.Passkey);
+                AccountKeyChainPush judge = family.Judge();
+                AccountKeyPushResult result = judge.Judge(held.Chain, pushed.Chain);
+                AccountKeyPushResult.Settled? settled = result as AccountKeyPushResult.Settled;
+                return new SettledOutcome(Describe(result), settled?.State.HeadSeq ?? -1,
+                    settled?.DiscardedBranch.SequenceEqual(new[] { family.HeldHash(held) }) ?? false, result.Accepted,
+                    Describe(judge.Judge(pushed.Chain, held.Chain)));
+            })
+            .TheTest
+            .ShouldPass<SettledOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the fork is settled ({outcome.Result})", outcome.Result == "Settled@3");
+                because.ItsTrue($"the new state is the pushed chain's head ({outcome.HeadSeq})", outcome.HeadSeq == 4);
+                because.ItsTrue("the laptop's entry is the discarded branch", outcome.Discarded);
+                because.ItsTrue("and the domain replaces its chain: the one lawful rewind", outcome.Accepted);
+                because.ItsTrue($"pushing the discarded branch back is a fork, not a rewind ({outcome.DiscardedPushedBack})", outcome.DiscardedPushedBack == "Fork@3");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NotSettleWithAPasskeyTheBranchesDoNotShare()
+    {
+        When.A<AccountKeyChainPushShould>("tries settles by a passkey added on the pushed branch, re-added there, removed on the held branch, listed by both at the fork, and naming the wrong entry",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                using TestRecoveryPasskey thief = new TestRecoveryPasskey();
+                AccountChainBuilder held = family.Held();
+                string heldHash = family.HeldHash(held);
+                AccountKeyChainPush judge = family.Judge(thief);
+
+                AccountChainBuilder ownPasskey = family.Pushed().Add(thief.AddRecovery(), family.Phone).AddPasskey(new SettleOperation(3, heldHash), thief);
+                AccountChainBuilder readded = family.Pushed().Add(family.Passkey.RemoveRecovery(), family.Phone).Add(family.Passkey.AddRecovery(), family.Phone)
+                    .AddPasskey(new SettleOperation(3, heldHash), family.Passkey);
+                AccountChainBuilder heldRemoved = family.Start().Add(family.Passkey.RemoveRecovery(), family.Laptop);
+                AccountChainBuilder afterRemoval = family.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(heldRemoved.Envelopes[3])), family.Passkey);
+                AccountChainBuilder wrongEntry = family.Pushed().AddPasskey(new SettleOperation(3, AccountChainBuilder.Tag("some other entry")), family.Passkey);
+                AccountChainBuilder bothAdded = family.Start().Add(thief.AddRecovery(), family.Laptop);
+                AccountChainBuilder bothAddedPushed = family.Start().Add(thief.AddRecovery(), family.Phone)
+                    .AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(bothAdded.Envelopes[3])), thief);
+                return new UnsharedOutcome(
+                    Describe(judge.Judge(held.Chain, ownPasskey.Chain)),
+                    Describe(judge.Judge(held.Chain, readded.Chain)),
+                    Describe(judge.Judge(heldRemoved.Chain, afterRemoval.Chain)),
+                    Describe(judge.Judge(held.Chain, wrongEntry.Chain)),
+                    Describe(judge.Judge(bothAdded.Chain, bothAddedPushed.Chain)));
+            })
+            .TheTest
+            .ShouldPass<UnsharedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a passkey listed only on the pushed branch can't settle in its favour ({outcome.OwnPasskey})", outcome.OwnPasskey == "Fork@3");
+                because.ItsTrue($"nor can the shared passkey once the pushed branch removed and re-added it ({outcome.Readded})", outcome.Readded == "Fork@3");
+                because.ItsTrue($"nor one the held branch removed ({outcome.HeldRemoved})", outcome.HeldRemoved == "Fork@3");
+                because.ItsTrue($"a settle naming another entry settles nothing ({outcome.WrongEntry})", outcome.WrongEntry == "Fork@3");
+                because.ItsTrue($"and a passkey both branches listed at the fork itself isn't shared from before it ({outcome.BothAdded})", outcome.BothAdded == "Fork@3");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void EncodeASettleEntryInItsOneForm()
+    {
+        When.A<AccountKeyChainPushShould>("encodes a settle entry, decodes it, and tries a fork at genesis and a hash in capitals",
+            () => this,
+            _ =>
+            {
+                string hash = AccountChainBuilder.Tag("discarded");
+                AccountKeyEntry entry = new AccountKeyEntry(AccountChainBuilder.Tag("account"), 5, AccountChainBuilder.Tag("prev"), new SettleOperation(3, hash),
+                    AccountKeySigner.Passkey("whoiam.is", new byte[] { 1, 2, 3 }));
+                AccountKeyCodecResult<byte[]> encoded = AccountKeyEntryCodec.Encode(entry);
+                AccountKeyCodecResult<AccountKeyEntry> decoded = AccountKeyEntryCodec.Decode(encoded.Value!);
+                SettleOperation? settle = decoded.Value?.Operation as SettleOperation;
+                string text = System.Text.Encoding.UTF8.GetString(encoded.Value!);
+                return new CodecOutcome(text.Contains("op:settle\nforkseq:3\ndiscarded:" + hash + "\n", StringComparison.Ordinal),
+                    settle?.ForkSeq == 3 && settle.DiscardedHash == hash,
+                    AccountKeyEntryCodec.Encode(entry with { Operation = new SettleOperation(0, hash) }).Succeeded,
+                    AccountKeyEntryCodec.Encode(entry with { Operation = new SettleOperation(3, hash.ToUpperInvariant()) }).Succeeded);
+            })
+            .TheTest
+            .ShouldPass<CodecOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the op line is followed by forkseq and discarded, in that order", outcome.Lines);
+                because.ItsTrue("it decodes to the same settle", outcome.RoundTrips);
+                because.ItsTrue("a fork at genesis can't be named: two branches always share it", !outcome.GenesisFork);
+                because.ItsTrue("the hash is lowercase hex only", !outcome.UpperHash);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static LinkOperation Link(string label) => new LinkOperation(AccountChainBuilder.Tag("domain " + label), AccountChainBuilder.Tag("handle " + label), "link-nonce-0000000001");
+
+    private static string Describe(AccountKeyPushResult result) => result switch
+    {
+        AccountKeyPushResult.Extended extended => $"Extended@{extended.FirstNewSeq}",
+        AccountKeyPushResult.AlreadyHeld => "AlreadyHeld",
+        AccountKeyPushResult.Behind => "Behind",
+        AccountKeyPushResult.Refused refused => $"{refused.Code}@{refused.Seq}",
+        AccountKeyPushResult.ConflictBelowHead conflict => $"ConflictBelowHead@{conflict.Seq}",
+        AccountKeyPushResult.Fork fork => $"Fork@{fork.ForkSeq}",
+        AccountKeyPushResult.Settled settled => $"Settled@{settled.ForkSeq}",
+        _ => result.GetType().Name,
+    };
+
+    /// <summary>A laptop (genesis), a phone added at seq 1, and a recovery passkey the laptop listed at seq 2.</summary>
+    private sealed class Family : IDisposable
+    {
+        private readonly AccountChainBuilder _start;
+
+        public Family()
+        {
+            Laptop = new TestDevice("Laptop");
+            Phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
+            Passkey = new TestRecoveryPasskey();
+            _start = new AccountChainBuilder(Laptop).Add(new AddDeviceOperation(Phone.Key), Laptop).Add(Passkey.AddRecovery(), Laptop);
+        }
+
+        public TestDevice Laptop { get; }
+
+        public TestDevice Phone { get; }
+
+        public TestRecoveryPasskey Passkey { get; }
+
+        /// <summary>The shared start, seq 0 to 2.</summary>
+        public AccountChainBuilder Start() => _start.Fork(3);
+
+        /// <summary>The held branch: the laptop's link at seq 3.</summary>
+        public AccountChainBuilder Held() => Start().Add(Link("laptop"), Laptop);
+
+        /// <summary>The pushed branch: the phone's link at seq 3.</summary>
+        public AccountChainBuilder Pushed() => Start().Add(Link("phone"), Phone);
+
+        public string HeldHash(AccountChainBuilder held) => AccountKeyEnvelopeCodec.Hash(held.Envelopes[3]);
+
+        public AccountKeyChainPush Judge(params TestRecoveryPasskey[] more) => new AccountKeyChainPush(AccountChainBuilder.PasskeyVerifier(more.Prepend(Passkey).ToArray()));
+
+        public void Dispose()
+        {
+            Laptop.Dispose();
+            Phone.Dispose();
+            Passkey.Dispose();
+        }
+    }
+
+    private sealed record LengthOutcome(string Same, string Longer, string Shorter, string First);
+
+    private sealed record RefusedOutcome(string BadPrev, string DeviceSettle, string LateFork, string OwnEntry);
+
+    private sealed record ConflictOutcome(string Result, bool NamesLaptop, bool NamesPushedEntry, bool Accepted);
+
+    private sealed record ForkOutcome(string Result, bool HeldBranch, bool PushedBranch, bool Accepted);
+
+    private sealed record SettledOutcome(string Result, long HeadSeq, bool Discarded, bool Accepted, string DiscardedPushedBack);
+
+    private sealed record UnsharedOutcome(string OwnPasskey, string Readded, string HeldRemoved, string WrongEntry, string BothAdded);
+
+    private sealed record CodecOutcome(bool Lines, bool RoundTrips, bool GenesisFork, bool UpperHash);
+}

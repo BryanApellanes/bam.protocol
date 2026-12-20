@@ -27,6 +27,7 @@
       <None Include="..\spec\vectors\account-key-chain.json" Link="vectors\account-key-chain.json" CopyToOutputDirectory="PreserveNewest" />
       <!-- The passkey-signed account key chain vectors, read by AccountKeyPasskeyVectorsShould. -->
       <None Include="..\spec\vectors\account-key-chain-passkeys.json" Link="vectors\account-key-chain-passkeys.json" CopyToOutputDirectory="PreserveNewest" />
+      <None Include="..\spec\vectors\account-key-chain-push.json" Link="vectors\account-key-chain-push.json" CopyToOutputDirectory="PreserveNewest" />
       <!-- The key history vectors, read by KeyHistoryVectorsShould and HttpAccountChainSourceShould. -->
       <None Include="..\spec\vectors\key-history.json" Link="vectors\key-history.json" CopyToOutputDirectory="PreserveNewest" />
       <!-- The content signature vectors, read by ContentSignatureVectorsShould. -->

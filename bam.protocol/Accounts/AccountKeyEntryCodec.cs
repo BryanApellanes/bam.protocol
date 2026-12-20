@@ -176,6 +176,7 @@ public static class AccountKeyEntryCodec
         AccountKeyOp.Unlink => "unlink",
         AccountKeyOp.MarkCompromised => "mark-compromised",
         AccountKeyOp.ResetDevices => "reset-devices",
+        AccountKeyOp.Settle => "settle",
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, "Not an operation."),
     };
 
@@ -190,6 +191,7 @@ public static class AccountKeyEntryCodec
         "unlink" => AccountKeyOp.Unlink,
         "mark-compromised" => AccountKeyOp.MarkCompromised,
         "reset-devices" => AccountKeyOp.ResetDevices,
+        "settle" => AccountKeyOp.Settle,
         _ => null,
     };
 
@@ -220,6 +222,8 @@ public static class AccountKeyEntryCodec
                 return new[] { "fingerprint:" + mark.Fingerprint, "since:" + AccountKeyText.Decimal(mark.Since) };
             case ResetDevicesOperation reset:
                 return DeviceLines(reset.Device).Append("cancelled:" + AccountKeyText.Decimal(reset.CancelledSeq));
+            case SettleOperation settle:
+                return new[] { "forkseq:" + AccountKeyText.Decimal(settle.ForkSeq), "discarded:" + settle.DiscardedHash };
             default:
                 throw new ArgumentOutOfRangeException(nameof(operation), operation.GetType().Name, "Not an operation.");
         }
@@ -400,6 +404,26 @@ public static class AccountKeyEntryCodec
 
                 break;
             }
+            case AccountKeyOp.Settle:
+            {
+                string forkSeq = reader.Next("forkseq");
+                string discarded = reader.Next("discarded");
+                if (reader.Problem is not null)
+                {
+                    break;
+                }
+
+                if (AccountKeyText.TryDecimal(forkSeq, out long forkSeqValue))
+                {
+                    operation = new SettleOperation(forkSeqValue, discarded);
+                }
+                else
+                {
+                    problem = "forkseq is not a decimal in its one spelling.";
+                }
+
+                break;
+            }
         }
 
         problem ??= reader.Problem;
@@ -513,6 +537,9 @@ public static class AccountKeyEntryCodec
                 ? "fingerprint must be 64 lowercase hex characters."
                 : mark.Since < 0 ? "since can't be negative." : null,
             ResetDevicesOperation reset => reset.CancelledSeq < 0 ? "cancelled can't be negative." : CheckDevice(reset.Device),
+            SettleOperation settle => settle.ForkSeq < 1
+                ? "forkseq must be at least 1: two branches always share genesis."
+                : AccountKeyText.IsHex64(settle.DiscardedHash) ? null : "discarded must be 64 lowercase hex characters.",
             _ => "Not an operation.",
         };
     }
