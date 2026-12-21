@@ -269,20 +269,24 @@ genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by
 - They don't, within the shorter one: `AlreadyHeld` if they are the same length, `Extended(state, firstNewSeq)`
   if the pushed one is longer (or the domain held none, from seq 0), and `Behind` if it is shorter.
 - They first differ at seq f, which is always at or below both heads. Checking in this order:
-  1. `Fork` if the accepted chain already settles f against the pushed branch (the rule in 2, with the two
-     chains' roles swapped). The first settle wins: a second settle, even by another passkey both branches
-     list, never rewinds a settled fork.
-  2. `Settled(state, f, discarded branch)` if the pushed chain settles f: its first `settle` entry after f that
-     names f and the accepted entry's hash at f is signed by a recovery passkey whose listing both branches
-     share. Only that first such entry is looked at, so a push carrying many settles costs one more verify of
-     a prefix, not one per settle. The listing counts when it was added before f, so both branches share it.
-     This is what stops the holder of a stolen device key from listing their own passkey on their branch, or
-     removing and re-adding the owner's, and settling in their own favour. A removal of the passkey on the
-     accepted branch after the fork doesn't stop it settling (owner ruling on bam.protocol#265, following D4
-     and Q2=a): the passkey is the arbiter, so a side of the fork can't take its power away, and a stolen
-     device that pushed first can't veto recovery. The cost: a stolen passkey the owner removed only after
-     the fork can still settle that fork. Two things bound that: a settle the accepted chain already carries
-     wins (rule 1), and removing a passkey before any fork revokes it fully.
+  A recovery *settles from before f* when its listing is in the shared entries below f (so both branches
+  hold it) and the branch carrying its `settle` hasn't removed it between f and that `settle`. Listed before
+  f is what stops the holder of a stolen device key from listing their own passkey on their branch, or
+  removing and re-adding the owner's, and settling in their own favour. The other branch removing the
+  passkey after f doesn't stop it (owner ruling "fork a", bam.protocol#252, following D4 and Q2=a): the
+  passkey is the arbiter, so a side of the fork can't take its power away, and a stolen device that pushed
+  first can't veto recovery. The cost: a stolen passkey the owner removed only after the fork can still
+  settle that fork, unless the accepted chain already carries a settle (rule 1). Removing a passkey before
+  any fork revokes it fully.
+
+  Both checks below are one pass over each chain, decoding only. Both chains have verified, and the
+  listings below f are read once, so the cost doesn't grow with how many settles a push carries.
+  1. `Fork` if the accepted chain carries, anywhere after f, a `settle` by a recovery that settles from
+     before f, whichever fork it names. The first settle wins: that settle endorsed the accepted branch
+     through its own entry, so no push rewinds it. That holds for the branch it discarded, for a sibling
+     with a fresh entry at its fork, and for a fork below the one it named.
+  2. `Settled(state, f, discarded branch)` if the pushed chain carries, after f, a `settle` naming f and
+     the accepted entry's hash at f, by a recovery that settles from before f.
   3. `ConflictBelowHead(f, envelope hash, signer)` if the pushed entry at f is signed by a device key the
      accepted chain removed: whoever holds it is writing at a seq the accepted branch already settled
      without it. A settle is checked first, because a removal at f can't be told from a concurrent offline

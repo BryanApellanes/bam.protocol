@@ -228,38 +228,49 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     [UnitTest]
     public void LetTheFirstSettleWin()
     {
-        When.A<AccountKeyChainPushShould>("holds a branch settled by one shared passkey, and gets the discarded branch settled by a second shared passkey",
+        When.A<AccountKeyChainPushShould>("holds a branch settled by one shared passkey, and gets the discarded branch, a fresh sibling and an earlier fork, each settled by a second shared passkey",
             () => this,
             _ =>
             {
                 using Family family = new Family();
                 using TestRecoveryPasskey second = new TestRecoveryPasskey();
-                AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop);
-                AccountChainBuilder laptop = start.Fork(4).Add(Link("laptop"), family.Laptop);
-                AccountChainBuilder phone = start.Fork(4).Add(Link("phone"), family.Phone);
-                string laptopHash = AccountKeyEnvelopeCodec.Hash(laptop.Envelopes[4]);
-                string phoneHash = AccountKeyEnvelopeCodec.Hash(phone.Envelopes[4]);
-                AccountChainBuilder settledLaptop = laptop.Fork(5).AddPasskey(new SettleOperation(4, phoneHash), family.Passkey);
-                AccountChainBuilder settledPhone = phone.Fork(5).AddPasskey(new SettleOperation(4, laptopHash), second);
+                AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop).Add(Link("shared"), family.Laptop);
+                AccountChainBuilder laptop = start.Fork(5).Add(Link("laptop"), family.Laptop);
+                AccountChainBuilder phone = start.Fork(5).Add(Link("phone"), family.Phone);
+                string laptopHash = AccountKeyEnvelopeCodec.Hash(laptop.Envelopes[5]);
+                string phoneHash = AccountKeyEnvelopeCodec.Hash(phone.Envelopes[5]);
+                AccountChainBuilder settledLaptop = laptop.Fork(6).AddPasskey(new SettleOperation(5, phoneHash), family.Passkey);
+                AccountChainBuilder settledPhone = phone.Fork(6).AddPasskey(new SettleOperation(5, laptopHash), second);
+                AccountChainBuilder sibling = start.Fork(5).Add(Link("fresh sibling"), family.Phone).AddPasskey(new SettleOperation(5, laptopHash), second);
+                AccountChainBuilder earlier = start.Fork(4).Add(Link("earlier fork"), family.Phone)
+                    .AddPasskey(new SettleOperation(4, AccountKeyEnvelopeCodec.Hash(settledLaptop.Envelopes[4])), second);
                 AccountKeyChainPush judge = family.Judge(second);
                 return new FirstSettleOutcome(
                     Describe(judge.Judge(laptop.Chain, settledPhone.Chain)),
                     Describe(judge.Judge(settledLaptop.Chain, settledPhone.Chain)),
-                    Describe(judge.Judge(settledPhone.Chain, settledLaptop.Chain)));
+                    Describe(judge.Judge(settledPhone.Chain, settledLaptop.Chain)),
+                    Describe(judge.Judge(settledLaptop.Chain, sibling.Chain)),
+                    Describe(judge.Judge(laptop.Chain, sibling.Chain)),
+                    Describe(judge.Judge(settledLaptop.Chain, earlier.Chain)),
+                    Describe(judge.Judge(laptop.Chain, earlier.Chain)));
             })
             .TheTest
             .ShouldPass<FirstSettleOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the second passkey settles a fork nothing settled yet ({outcome.Unsettled})", outcome.Unsettled == "Settled@4");
-                because.ItsTrue($"but not one the held branch already settled ({outcome.AgainstSettled})", outcome.AgainstSettled == "Fork@4");
-                because.ItsTrue($"whichever side settled first ({outcome.OtherWay})", outcome.OtherWay == "Fork@4");
+                because.ItsTrue($"the second passkey settles a fork nothing settled yet ({outcome.Unsettled})", outcome.Unsettled == "Settled@5");
+                because.ItsTrue($"but not one the held branch already settled ({outcome.AgainstSettled})", outcome.AgainstSettled == "Fork@5");
+                because.ItsTrue($"whichever side settled first ({outcome.OtherWay})", outcome.OtherWay == "Fork@5");
+                because.ItsTrue($"nor through a sibling with a fresh entry at the settled fork ({outcome.Sibling})", outcome.Sibling == "Fork@5");
+                because.ItsTrue($"which would settle an unsettled one ({outcome.SiblingUnsettled})", outcome.SiblingUnsettled == "Settled@5");
+                because.ItsTrue($"nor through a fork below the settled one ({outcome.EarlierFork})", outcome.EarlierFork == "Fork@4");
+                because.ItsTrue($"which would settle an unsettled chain ({outcome.EarlierUnsettled})", outcome.EarlierUnsettled == "Settled@4");
             })
             .SoBeHappy()
             .UnlessItFailed();
     }
 
     [UnitTest]
-    public void JudgeOnlyTheFirstSettleThatNamesTheFork()
+    public void JudgeEverySettleInOnePass()
     {
         When.A<AccountKeyChainPushShould>("gets a branch with forty settles by a passkey it listed itself, then one by the shared passkey",
             () => this,
@@ -268,19 +279,21 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
                 using Family family = new Family();
                 using TestRecoveryPasskey thief = new TestRecoveryPasskey();
                 AccountChainBuilder held = family.Held();
-                AccountChainBuilder pushed = family.Pushed().Add(thief.AddRecovery(), family.Phone);
+                AccountChainBuilder onlyThief = family.Pushed().Add(thief.AddRecovery(), family.Phone);
                 for (int i = 0; i < 40; i++)
                 {
-                    pushed.AddPasskey(new SettleOperation(3, family.HeldHash(held)), thief);
+                    onlyThief.AddPasskey(new SettleOperation(3, family.HeldHash(held)), thief);
                 }
 
-                pushed.AddPasskey(new SettleOperation(3, family.HeldHash(held)), family.Passkey);
-                return Describe(family.Judge(thief).Judge(held.Chain, pushed.Chain));
+                AccountChainBuilder thenShared = onlyThief.Fork(onlyThief.Envelopes.Count).AddPasskey(new SettleOperation(3, family.HeldHash(held)), family.Passkey);
+                AccountKeyChainPush judge = family.Judge(thief);
+                return new ManySettlesOutcome(Describe(judge.Judge(held.Chain, onlyThief.Chain)), Describe(judge.Judge(held.Chain, thenShared.Chain)));
             })
             .TheTest
-            .ShouldPass<string>((because, _, result) =>
+            .ShouldPass<ManySettlesOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the first settle naming the fork decides it, and it doesn't qualify ({result})", result == "Fork@3");
+                because.ItsTrue($"forty settles by a passkey listed after the fork settle nothing ({outcome.OnlyThief})", outcome.OnlyThief == "Fork@3");
+                because.ItsTrue($"and they don't hide the shared passkey's settle after them ({outcome.ThenShared})", outcome.ThenShared == "Settled@3");
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -442,7 +455,9 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
 
     private sealed record UnsharedOutcome(string OwnPasskey, string Readded, string HeldRemoved, string WrongEntry, string BothAdded);
 
-    private sealed record FirstSettleOutcome(string Unsettled, string AgainstSettled, string OtherWay);
+    private sealed record FirstSettleOutcome(string Unsettled, string AgainstSettled, string OtherWay, string Sibling, string SiblingUnsettled, string EarlierFork, string EarlierUnsettled);
+
+    private sealed record ManySettlesOutcome(string OnlyThief, string ThenShared);
 
     private sealed record SpellingOutcome(bool Original, bool GenesisFork, bool Padded, bool UpperHash);
 

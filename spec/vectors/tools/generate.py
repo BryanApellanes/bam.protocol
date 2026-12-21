@@ -1176,6 +1176,11 @@ def account_key_chain_push():
     phone2 = chain(*start2, link_by('phone', phone))
     settled_laptop2 = chain(*start2, link_by('laptop', laptop), settle(4, h(phone2[4])))
     settled_phone2 = chain(*start2, link_by('phone', phone), settle(4, h(laptop2[4]), other))
+    sibling2 = chain(*start2, link_by('fresh sibling', phone), settle(4, h(laptop2[4]), other))
+    start3 = start2 + [link_by('shared', laptop)]
+    phone3 = chain(*start3, link_by('phone', phone))
+    settled_laptop3 = chain(*start3, link_by('laptop', laptop), settle(5, h(phone3[5])))
+    earlier = chain(*start2, link_by('earlier fork', phone), settle(4, h(settled_laptop3[4]), other))
 
     def pair(name, accepted, pushed_chain, expect):
         return {'name': name, 'acceptedBase64': [b64(e) for e in accepted], 'pushedBase64': [b64(e) for e in pushed_chain], 'expect': expect}
@@ -1204,6 +1209,10 @@ def account_key_chain_push():
              {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(removed_laptop[3])], 'headSeq': 4}),
         pair('a settled fork against a second shared passkey\'s settle', settled_laptop2, settled_phone2,
              {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop2[4:]], 'pushedBranch': [h(e) for e in settled_phone2[4:]]}),
+        pair('a fresh sibling at a settled fork, settled by a second shared passkey', settled_laptop2, sibling2,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop2[4:]], 'pushedBranch': [h(e) for e in sibling2[4:]]}),
+        pair('a fork below a settled one, settled by a second shared passkey', settled_laptop3, earlier,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop3[4:]], 'pushedBranch': [h(e) for e in earlier[4:]]}),
     ]
 
     refused = [
