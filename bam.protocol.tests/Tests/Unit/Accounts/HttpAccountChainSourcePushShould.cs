@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using Bam.Encryption;
 using Bam.Encryption.DeviceKeys;
@@ -468,6 +470,145 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void VerifyTheFetchedChainAloneWhenNothingOfTheCachedOneVerifies()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9, stops accepting every signature, gets a 304, then finds the repository down (bam.protocol#277)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                using WarningLogger logger = new WarningLogger();
+                ManualClock clock = new ManualClock(Start);
+                SwitchedSignatures signatures = new SwitchedSignatures();
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9), "\"a\""))
+                    .Then(_ => KeyHistoryFixture.Status(HttpStatusCode.NotModified))
+                    .Then(_ => null);
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, signatures, new HttpAccountChainSourceOptions(), clock, logger);
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                signatures.On = false;
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup revalidated = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup offline = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new FreshOutcome(revalidated, offline, logger.Warnings.ToList());
+            })
+            .TheTest
+            .ShouldPass<FreshOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the 304's chain, verified on its own, is refused ({outcome.Revalidated})", outcome.Revalidated is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Unverified });
+                because.ItsTrue($"the cached chain is dropped with one warning ({string.Join(" | ", outcome.Warnings)})", outcome.Warnings.Count == 1 && outcome.Warnings[0].Contains("no part of it does"));
+                because.ItsTrue($"and isn't cached any more: with the repository down nothing answers ({outcome.Offline})", outcome.Offline is AccountChainLookup.Unavailable);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void AnswerUnavailableAndKeepTheCacheWhenTheCachedChainStopsVerifyingMidJudgement()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches a settled chain, then is served the laptop's branch by a relying-party policy that allows the cached chain's repair check and refuses Judge's, then finds the repository down (bam.protocol#277)",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder settled = branches.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(held.Envelopes[3])), branches.Passkey);
+                RationedPolicy policy = new RationedPolicy(branches.Policy());
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled)))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held)))
+                    .Then(_ => null);
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, new DetachedSignatureVerifier(),
+                    new HttpAccountChainSourceOptions { RelyingParties = policy }, clock, null);
+                source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                // A verification of the settled chain asks the policy as often as the first lookup did: allow one more, then refuse.
+                policy.Allow(policy.Asked);
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup judged = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup offline = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new UndecidedOutcome(judged, policy.Refused, offline);
+            })
+            .TheTest
+            .ShouldPass<UndecidedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the policy refused Judge's check of the cached chain", outcome.PolicyRefused);
+                because.ItsTrue($"the lookup is unavailable, saying why ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: var message } && message.Contains("verified and then didn't"));
+                because.ItsTrue($"and the cached chain is left as it was: the settled head 4 answers the outage ({outcome.Offline})", outcome.Offline is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 4 });
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void GiveUpWhenTheCachedChainKeepsChangingWhileTheFetchedOneIsJudged()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 7, then fetches head 9 while every signature check replaces the cached entry with a copy (bam.protocol#277)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ReplacingSignatures signatures = new ReplacingSignatures(accountId);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => null);
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), signatures, new HttpAccountChainSourceOptions(), clock);
+                source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                signatures.Source = source;
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup judged = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                signatures.Source = null;
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup offline = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new ChangingOutcome(judged, signatures.Replaced, offline);
+            })
+            .TheTest
+            .ShouldPass<ChangingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the cached entry was replaced while the fetched chain was judged ({outcome.Replaced} times)", outcome.Replaced >= 4);
+                because.ItsTrue($"the lookup gives up as unavailable ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: var message } && message.Contains("kept changing"));
+                because.ItsTrue($"and head 9 wasn't stored over the changing entry: head 7 answers the outage ({outcome.Offline})", outcome.Offline is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 7 });
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void HoldAReplayedOlderChainToMaximumStaleFor()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9 at T0 with a one-hour staleness limit, is served head 7 at T0+3590s, and is asked again at T0+3602s (bam.protocol#277)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(3590));
+                AccountChainLookup behind = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(12));
+                AccountChainLookup replayed = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new BehindReplayOutcome(behind, replayed, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<BehindReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the older chain is answered from the cache ({outcome.Behind})", outcome.Behind is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"the replay 12 seconds later is past the limit and unavailable ({outcome.Replayed})", outcome.Replayed is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"and was answered without asking again ({outcome.Requests} requests)", outcome.Requests == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
@@ -583,6 +724,100 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     }
 
     /// <summary>Holds the Nth signature check, while armed, over a payload containing the marker, until released.</summary>
+    /// <summary>Accepts signatures as a real verifier does until turned off, then refuses every one.</summary>
+    private sealed class SwitchedSignatures : IDetachedSignatureVerifier
+    {
+        private readonly DetachedSignatureVerifier _inner = new DetachedSignatureVerifier();
+
+        public volatile bool On = true;
+
+        public ISignatureVerification Verify(byte[] payload, byte[] signature, IPublicKey signerPublicKey, string algorithm) =>
+            On ? _inner.Verify(payload, signature, signerPublicKey, algorithm)
+            : new SignatureVerification { Success = false, Message = "Signatures are switched off.", IssuerPublicKey = signerPublicKey };
+    }
+
+    /// <summary>
+    /// Replaces the source's cached entry for an account with a copy on every signature check, as another writer would.
+    /// Nothing public can write the cache while a fetch is judged (lookups of one account share a fetch), so this reaches
+    /// in to pin the defence-in-depth retry (bam.protocol#277), as bam.py#28 does.
+    /// </summary>
+    private sealed class ReplacingSignatures : IDetachedSignatureVerifier
+    {
+        private static readonly FieldInfo CacheField = typeof(HttpAccountChainSource).GetField("_cache", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        private static readonly FieldInfo GateField = typeof(HttpAccountChainSource).GetField("_gate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        private static readonly MethodInfo Clone = typeof(HttpAccountChainSource).GetNestedType("CachedChain", BindingFlags.NonPublic)!.GetMethod("<Clone>$")!;
+
+        private readonly DetachedSignatureVerifier _inner = new DetachedSignatureVerifier();
+        private readonly string _accountId;
+
+        public ReplacingSignatures(string accountId)
+        {
+            _accountId = accountId;
+        }
+
+        public HttpAccountChainSource? Source { get; set; }
+
+        public int Replaced { get; private set; }
+
+        public ISignatureVerification Verify(byte[] payload, byte[] signature, IPublicKey signerPublicKey, string algorithm)
+        {
+            HttpAccountChainSource? source = Source;
+            if (source is not null)
+            {
+                lock (GateField.GetValue(source)!)
+                {
+                    IDictionary cache = (IDictionary)CacheField.GetValue(source)!;
+                    if (cache.Contains(_accountId))
+                    {
+                        // A record's copy (the entry's type is private): equal, but another reference, as a writer storing an entry makes.
+                        cache[_accountId] = Clone.Invoke(cache[_accountId], null);
+                        Replaced++;
+                    }
+                }
+            }
+
+            return _inner.Verify(payload, signature, signerPublicKey, algorithm);
+        }
+    }
+
+    /// <summary>Asks the inner policy, counting the rp ids asked about; once rationed, refuses everything past the allowance.</summary>
+    private sealed class RationedPolicy : IRelyingPartyPolicy
+    {
+        private readonly IRelyingPartyPolicy _inner;
+        private int? _allowance;
+
+        public RationedPolicy(IRelyingPartyPolicy inner)
+        {
+            _inner = inner;
+        }
+
+        public int Asked { get; private set; }
+
+        public bool Refused { get; private set; }
+
+        public ProcessModes? Level => _inner.Level;
+
+        public void Allow(int more)
+        {
+            _allowance = more;
+            Asked = 0;
+        }
+
+        public bool AllowsRpId(string rpId)
+        {
+            Asked++;
+            if (_allowance is int allowance && Asked > allowance)
+            {
+                Refused = true;
+                return false;
+            }
+
+            return _inner.AllowsRpId(rpId);
+        }
+
+        public bool AllowsOrigin(string rpId, string origin) => !Refused && _inner.AllowsOrigin(rpId, origin);
+    }
+
     private sealed class GatedVerifier : IDetachedSignatureVerifier, IDisposable
     {
         private readonly DetachedSignatureVerifier _inner = new DetachedSignatureVerifier();
@@ -622,6 +857,14 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             Release.Dispose();
         }
     }
+
+    private sealed record FreshOutcome(AccountChainLookup Revalidated, AccountChainLookup Offline, List<string> Warnings);
+
+    private sealed record UndecidedOutcome(AccountChainLookup Judged, bool PolicyRefused, AccountChainLookup Offline);
+
+    private sealed record ChangingOutcome(AccountChainLookup Judged, int Replaced, AccountChainLookup Offline);
+
+    private sealed record BehindReplayOutcome(AccountChainLookup Behind, AccountChainLookup Replayed, int Requests);
 
     private sealed record SettleOutcome(AccountChainLookup Fork, AccountChainLookup Settled, AccountChainLookup WithoutPolicy);
 
