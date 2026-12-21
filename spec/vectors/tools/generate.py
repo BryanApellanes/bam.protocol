@@ -1862,3 +1862,5 @@ if __name__ == '__main__':
     content_signature(account_key_chain())
     account_key_chain_passkeys()
     account_key_chain_push()
+    import sealed
+    sealed.write_all()
