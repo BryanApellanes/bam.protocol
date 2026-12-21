@@ -81,12 +81,15 @@ public abstract record AccountKeyPushResult
 /// <list type="bullet">
 /// <item>nowhere: <see cref="AccountKeyPushResult.AlreadyHeld"/>, <see cref="AccountKeyPushResult.Extended"/> or
 /// <see cref="AccountKeyPushResult.Behind"/> by length;</item>
-/// <item>at seq f, in this order: <see cref="AccountKeyPushResult.Fork"/> when the accepted chain carries, after f, any
+/// <item>at seq f, in this order: <see cref="AccountKeyPushResult.Fork"/> when the accepted chain carries, at or after f, any
 /// <c>settle</c> by a recovery listed before f (the first settle wins); <see cref="AccountKeyPushResult.Settled"/> when the
-/// pushed chain carries a <c>settle</c> naming f and the held entry's hash, signed by a recovery listed before f and not
-/// removed on that branch since; <see cref="AccountKeyPushResult.ConflictBelowHead"/> when the pushed entry at f was signed
+/// pushed chain carries a <c>settle</c> naming f and the held entry's hash, signed by a recovery listed before f that the
+/// branch didn't add or remove again between f and that settle; <see cref="AccountKeyPushResult.ConflictBelowHead"/> when the pushed entry at f was signed
 /// by a device key the accepted chain removed; else <see cref="AccountKeyPushResult.Fork"/>.</item>
 /// </list>
+/// A fork at seq 0 means the chains share no genesis (another account, or the same key starting over). No recovery is listed
+/// before it, so nothing settles it: it is always a <see cref="AccountKeyPushResult.Fork"/> or a
+/// <see cref="AccountKeyPushResult.ConflictBelowHead"/>.
 /// Listed before f is what stops the holder of a stolen device key adding their own recovery on their branch, or removing
 /// and re-adding the owner's, and settling in its favour. The other branch removing the passkey after the fork doesn't stop
 /// it settling: the passkey is the arbiter (owner ruling "fork a", bam.protocol#252). Delays (bam.protocol#253) will add the

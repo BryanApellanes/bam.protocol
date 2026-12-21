@@ -1114,15 +1114,15 @@ def account_key_chain_push():
     def recovery_fields(p):
         return [('rptag', p['rpTag']), ('credential', b64url(p['credential'])), ('cosekey', b64url(cose_ec2(p['key'])))]
 
-    def payload_of(seq, prev, op, fields, signer_line):
-        lines = ['account:' + account, 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
+    def payload_of(seq, prev, op, fields, signer_line, account_id=None):
+        lines = ['account:' + (account_id or account), 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
         lines += [key + ':' + value for key, value in fields]
         lines.append('signer:' + signer_line)
         return account_payload(lines)
 
-    def device(op, fields, signer):
+    def device(op, fields, signer, account_id=None):
         def make(seq, prev):
-            payload = payload_of(seq, prev, op, fields, signer.fingerprint())
+            payload = payload_of(seq, prev, op, fields, signer.fingerprint(), account_id)
             return envelope_der(payload, der(*low_s_sign(signer.d, payload)))
         return make
 
@@ -1190,6 +1190,12 @@ def account_key_chain_push():
     held_with_clone = chain(*start, link_by('laptop', laptop), device('add-recovery', recovery_fields(clone), laptop), settle(3, h(pushed[3]), clone))
     real_settle = chain(*start, link_by('phone', phone), settle(3, h(held_with_clone[3])))
     clone_then_real = chain(*start, link_by('phone', phone), device('add-recovery', recovery_fields(clone), phone), settle(3, h(held[3])))
+    settle_then_remove = chain(*start, link_by('phone', phone), settle(3, h(held[3])), device('remove-recovery', recovery_fields(shared)[:2], phone))
+    held_settle_then_remove = chain(*start2, link_by('laptop', laptop), settle(4, h(phone2[4])), device('remove-recovery', recovery_fields(shared)[:2], laptop))
+    restarted = chain(device('genesis', [('device', b64url(laptop.spki)), ('request', b64url(laptop_r.spki)), ('name', 'Laptop started over'),
+                                         ('protection', 'hardware'), ('level', level)], laptop), *start[1:])
+    other_account = chain(device('genesis', [('device', b64url(phone.spki)), ('request', b64url(phone_r.spki)), ('name', 'Phone'),
+                                             ('protection', 'strongbox'), ('level', level)], phone, phone.fingerprint()))
     settle_at_fork = chain(*start3, settle(4, tag('account push', 'some other entry')))
     past_settle = chain(*start3, link_by('phone', phone), settle(5, h(settle_at_fork[5]), other))
 
@@ -1232,6 +1238,14 @@ def account_key_chain_push():
              {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(e) for e in held_with_clone[3:]], 'headSeq': 4}),
         pair('a clone listed on the pushed branch doesn\'t stop the shared passkey\'s settle there', held, clone_then_real,
              {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held[3])], 'headSeq': 5}),
+        pair('a settle, then the owner removing its passkey on the same branch', held, settle_then_remove,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held[3])], 'headSeq': 5}),
+        pair('a held settle, then the owner removing its passkey, against a second shared passkey\'s settle', held_settle_then_remove, settled_phone2,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in held_settle_then_remove[4:]], 'pushedBranch': [h(e) for e in settled_phone2[4:]]}),
+        pair('the same key starting the chain over', held, restarted,
+             {'result': 'Fork', 'forkSeq': 0, 'heldBranch': [h(e) for e in held], 'pushedBranch': [h(e) for e in restarted]}),
+        pair('another account\'s chain', held, other_account,
+             {'result': 'Fork', 'forkSeq': 0, 'heldBranch': [h(e) for e in held], 'pushedBranch': [h(e) for e in other_account]}),
         pair('a held settle at the fork seq itself, against a second shared passkey\'s settle', settle_at_fork, past_settle,
              {'result': 'Fork', 'forkSeq': 5, 'heldBranch': [h(settle_at_fork[5])], 'pushedBranch': [h(e) for e in past_settle[5:]]}),
     ]

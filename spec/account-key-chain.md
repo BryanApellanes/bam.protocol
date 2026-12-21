@@ -94,7 +94,7 @@ that doesn't come back byte for byte is refused.
 | `cosekey` | The passkey's public key as an encoded COSE_Key, at most 1024 bytes. A verifier accepts only ES256 on P-256 (`kty` 2, `alg` -7, `crv` 1) in `add-recovery`, else `UnsupportedRecoveryKey`, so no recovery that can never sign gets listed. |
 | `nonce` | The domain's single-use link nonce: 16 to 128 base64url characters. |
 | `cancelled` | The seq of the cancelled recovery `add-device`. |
-| `forkseq` | The seq at which two branches of the chain first differ: a decimal, at least 1 (two branches always share genesis). |
+| `forkseq` | The seq at which two branches of the chain first differ: a decimal, at least 1 (two branches of one account share its genesis; chains that differ at genesis are never settled). |
 | `discarded` | The envelope hash, in lowercase hex, of the losing branch's entry at `forkseq`. |
 
 ## Envelope
@@ -283,7 +283,7 @@ genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by
   settle that fork, unless the accepted chain already carries a settle (rule 1). Removing a passkey before
   any fork revokes it fully.
 
-  Both checks below are one pass over each chain, decoding only. Both chains have verified, and the
+  Rules 1 and 2 below are one pass over each chain, decoding only. Both chains have verified, and the
   listings below f are read once, so the cost doesn't grow with how many settles a push carries.
   1. `Fork` if the accepted chain carries, at or after f, a `settle` by a recovery that settles from
      before f, whichever fork it names. The first settle wins: that settle endorsed the accepted branch
@@ -296,6 +296,11 @@ genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by
      without it. A settle is checked first, because a removal at f can't be told from a concurrent offline
      write, and a settle needs a passkey listed before f, which the holder of a removed device doesn't have.
   4. `Fork(f, held branch, pushed branch)` otherwise, each branch as its envelope hashes from f on.
+
+  f = 0 means the two chains share no genesis: another account's chain, or the same device key starting a
+  new one. No recovery is listed below 0 and `forkseq` is at least 1, so nothing settles it: the result is
+  `ConflictBelowHead(0, ...)` when the accepted chain removed the genesis device, else `Fork(0, ...)`. A host
+  that looked a chain up by account id should check the pushed chain's account id before judging it.
 
 The domain takes the pushed chain only on `Extended` or `Settled`. `Settled` is the one lawful rewind: the
 domain replaces its accepted chain with the pushed one. The discarded branch pushed back afterwards is a

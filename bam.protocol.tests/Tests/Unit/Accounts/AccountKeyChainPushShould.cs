@@ -375,6 +375,69 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void JudgeASettleByWhatItsBranchDidBeforeIt()
+    {
+        When.A<AccountKeyChainPushShould>("pushes a settle followed by the owner removing its passkey, and judges a held settle followed by the same removal",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                using TestRecoveryPasskey second = new TestRecoveryPasskey();
+                AccountChainBuilder held = family.Held();
+                AccountKeyChainPush judge = family.Judge(second);
+
+                AccountChainBuilder settleThenRemove = family.Pushed().AddPasskey(new SettleOperation(3, family.HeldHash(held)), family.Passkey)
+                    .Add(family.Passkey.RemoveRecovery(), family.Phone);
+                AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop);
+                AccountChainBuilder phone = start.Fork(4).Add(Link("phone"), family.Phone);
+                AccountChainBuilder heldSettleThenRemove = start.Fork(4).Add(Link("laptop"), family.Laptop)
+                    .AddPasskey(new SettleOperation(4, AccountKeyEnvelopeCodec.Hash(phone.Envelopes[4])), family.Passkey)
+                    .Add(family.Passkey.RemoveRecovery(), family.Laptop);
+                AccountChainBuilder phoneSettled = phone.Fork(5).AddPasskey(new SettleOperation(4, AccountKeyEnvelopeCodec.Hash(heldSettleThenRemove.Envelopes[4])), second);
+                return new AfterSettleOutcome(
+                    Describe(judge.Judge(held.Chain, settleThenRemove.Chain)),
+                    Describe(judge.Judge(heldSettleThenRemove.Chain, phoneSettled.Chain)));
+            })
+            .TheTest
+            .ShouldPass<AfterSettleOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"removing the passkey after its settle doesn't undo the settle ({outcome.PushedRemovedAfter})", outcome.PushedRemovedAfter == "Settled@3");
+                because.ItsTrue($"nor stops a held settle winning first ({outcome.HeldRemovedAfter})", outcome.HeldRemovedAfter == "Fork@4");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReportChainsWithoutACommonGenesisAsAForkAtZero()
+    {
+        When.A<AccountKeyChainPushShould>("pushes a chain the same laptop started over, and another account's chain",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                using TestDevice other = new TestDevice("Other");
+                AccountChainBuilder held = family.Held();
+                AccountKeyChainPush judge = family.Judge();
+
+                AccountChainBuilder restarted = new AccountChainBuilder(family.Laptop).Add(new AddDeviceOperation(family.Phone.Key), family.Laptop)
+                    .Add(family.Passkey.AddRecovery(), family.Laptop);
+                AccountChainBuilder otherAccount = new AccountChainBuilder(other);
+                return new GenesisOutcome(
+                    Describe(judge.Judge(held.Chain, restarted.Chain)),
+                    Describe(judge.Judge(held.Chain, otherAccount.Chain)));
+            })
+            .TheTest
+            .ShouldPass<GenesisOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the same key starting over forks at genesis ({outcome.Restarted})", outcome.Restarted == "Fork@0");
+                because.ItsTrue($"and so does another account's chain ({outcome.OtherAccount})", outcome.OtherAccount == "Fork@0");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void DecodeOnlyTheOneSpellingOfASettle()
     {
         When.A<AccountKeyChainPushShould>("decodes settle bytes with a fork at genesis, a padded forkseq and a hash in capitals",
@@ -505,6 +568,10 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     private sealed record FirstSettleOutcome(string Unsettled, string AgainstSettled, string OtherWay, string Sibling, string SiblingUnsettled, string EarlierFork, string EarlierUnsettled);
 
     private sealed record ListingOutcome(string FreshSalt, string RelistedAtFork, string CloneOnHeld, string SettleAtFork, string CloneThenReal);
+
+    private sealed record AfterSettleOutcome(string PushedRemovedAfter, string HeldRemovedAfter);
+
+    private sealed record GenesisOutcome(string Restarted, string OtherAccount);
 
     private sealed record ManySettlesOutcome(string OnlyThief, string ThenShared);
 
