@@ -1,4 +1,4 @@
-﻿TypeAssembly: ~/.bam/build/Debug/bam.protocol.data/net8.0/bam.protocol.data.dll
+﻿TypeAssembly: ../bam.protocol.data.csproj
 SchemaName: PrivateSchema
 FromNamespace: Bam.Protocol.Data.Private
 WriteSourceTo: ./Generated_Dao
