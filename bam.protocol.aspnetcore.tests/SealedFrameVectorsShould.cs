@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Bam.Encryption;
@@ -136,8 +135,8 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
                 string offCurveOutcome = Verify(transcript, good.Signature, FromBase64Url(offCurve.ServerPublicKey));
 
                 // A key on brainpoolP256r1 that really did sign the transcript: only the curve check can refuse it.
-                using ECDsa brainpool = ECDsa.Create(ECCurve.NamedCurves.brainpoolP256r1);
-                string brainpoolSignature = Convert.ToBase64String(brainpool.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
+                using System.Security.Cryptography.ECDsa brainpool = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.brainpoolP256r1);
+                string brainpoolSignature = Convert.ToBase64String(brainpool.SignData(transcript, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.DSASignatureFormat.Rfc3279DerSequence))
                     .TrimEnd('=').Replace('+', '-').Replace('/', '_');
                 string otherCurveOutcome = Verify(transcript, brainpoolSignature, brainpool.ExportSubjectPublicKeyInfo());
                 return new HostKeyOutcome(control, offCurveOutcome, otherCurveOutcome);
