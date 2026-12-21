@@ -42,8 +42,9 @@ public sealed class ActorAuthRequestDecoratorOptions
 
     /// <summary>
     /// Gets or sets the audience a version 2 proof is signed for: the host's canonical origin, as its operator configured
-    /// it (<c>ActorAuth:RequestProofAudience</c>). Null uses the origin of the host address the decorator was built with,
-    /// which is right unless the host is reached through an address other than its public origin. Ignored for version 1.
+    /// it (<c>ActorAuth:RequestProofAudience</c>, or the entry of <c>ActorAuth:RequestProofAudiences</c> for the name
+    /// this client calls the host by). Null uses the origin of the host address the decorator was built with, which is
+    /// right unless the host is reached through an address other than its public origin. Ignored for version 1.
     /// </summary>
     public string? ProofAudience { get; set; }
 

@@ -39,6 +39,7 @@ public class AuthenticatedRoundtripShould : UnitTestMenuContainer
 
         // 4. Build server with overridden dependencies
         BamServerOptions options = new BamServerOptions();
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);

@@ -16,7 +16,7 @@ Defaults below are the host's defaults. A host can change the ones marked *(sett
 
 | Piece | What it is |
 |---|---|
-| Handle | The actor's name. A string the actor chooses at registration. |
+| Handle | The actor's name. A string the actor chooses at registration: an ASCII letter or digit, then up to 63 ASCII letters, digits, `.`, `_` or `-` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`). Compared exactly, but a handle that differs from a registered one only by case can't be registered. |
 | Actor key | One ECDSA key pair on P-256 (also called prime256v1 and secp256r1). The private half never leaves the client. |
 | Key fingerprint | 64 lowercase hex characters naming a public key. See [Key fingerprint](#key-fingerprint). |
 | Client token | A token the client signs with the actor key, good for at most 5 minutes. |
@@ -63,8 +63,10 @@ Vectors: `keys.json`.
 - `Content-Type: application/json` is required. See [Answers before the handler](#answers-before-the-handler).
 - `200` with `{ "keySetHandle": "ada" }` when accepted.
 - `400` with `{ "messages": ["Registration was not accepted."] }` when the registration is refused.
-  The reason is not given: a taken handle, a key already registered under another handle, a revoked
-  key and a malformed key all look the same.
+  The reason is not given: a taken handle (or one that differs from a taken handle only by case), a handle that doesn't match the handle pattern (see
+  [The pieces](#the-pieces)), a key already registered under another handle, a revoked key and a malformed key
+  all look the same. The pattern keeps handles ASCII, so a host can reserve a prefix with a character
+  outside it (such as `owner:`) and no collation can fold another handle onto one.
 - `429` with `Retry-After` and `{ "messages": ["Registration is not available right now; try again later."] }`
   when the host keeps key sets in a bounded store that is full. A full store answers this to every
   registration, so it says nothing about the handle or the key. `Retry-After` is the time until the
@@ -254,6 +256,12 @@ host's origin on the line after the version line, and the other six lines are ve
   never against the request's `Host` header, so a proof made for another host fails even when the
   same key is admitted at both. The client signs the origin its operator says the host has; by
   default the C# client uses the origin of the address it was built with.
+- **A host reachable under several names** lists them all *(setting: `RequestProofAudiences`, used
+  instead of `RequestProofAudience`, never with it)*. The origin built from the request's scheme and
+  `Host` header then only picks one of the listed origins, and the proof is checked against that one.
+  A request whose origin is not listed is refused before its signature is checked, so no nonce is
+  spent and an unlisted origin can never be signed for. Behind a proxy, the original scheme and host
+  must be forwarded. A list of one behaves like the single setting and ignores `Host`.
 - **The version is signed**, so the header cannot be used to downgrade a proof: a version 2 proof
   sent without its header is checked as version 1 and fails, and so does a relabelled one.
 - **Which versions a host accepts** is a setting *(`AcceptedProofVersions`; unset means 1)*. The

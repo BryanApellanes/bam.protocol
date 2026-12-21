@@ -152,10 +152,9 @@ public class BamServerSessionProviderShould : UnitTestMenuContainer
             Database = database
         };
 
-        BamServerOptions options = new BamServerOptions()
-        {
-            HttpHostBinding = hostBinding
-        };
+        BamServerOptions options = new BamServerOptions().UseFreePorts();
+        options.HttpPort = testPort;
+        options.HttpHostBinding = hostBinding;
         options.ComponentRegistry.For<ServerSessionSchemaRepository>().Use(repository);
         IKeyManager mockKeyManager = Substitute.For<IKeyManager>();
         mockKeyManager.GenerateEccKeyPair().Returns(new EccPublicPrivateKeyPair());

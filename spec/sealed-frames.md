@@ -1,9 +1,10 @@
 # Sealed frames
 
-**Status: draft. No host implements this yet.** It is written first so the C# host, bam.js and bam.py
-are built to one text. bam.protocol#116 tracks the C# side. It builds on bam.encryption#38 (the
-cipher, key derivation and key agreement, merged) and depends on bam.protocol#112
-(`BAM-REQUEST-PROOF-2`, a request proof that names its host). Where this text leans on either, it says so.
+**Status: settled; no host implements this yet.** It is written first so the C# host, bam.js and bam.py
+are built to one text. bam.protocol#116 tracks the C# side; its open points were settled on
+2026-12-20 (bam.protocol#116, issuecomment-7901615824). It builds on bam.encryption#38 (the cipher, key
+derivation and key agreement) and bam.protocol#112 (`BAM-REQUEST-PROOF-2`, a request proof that names
+its host), both merged. Where this text leans on either, it says so.
 
 [Actor auth](actor-auth.md) proves who sent a request and that it was not changed. It does not hide
 the request or the answer; TLS does that, between the client and whatever ends the TLS connection.
@@ -20,7 +21,7 @@ The known-answer vectors are in [`vectors/`](https://github.com/BryanApellanes/b
 
 | Piece | What it is |
 |---|---|
-| Host key | The host's token-signing key. It also signs each session's transcript. A client pins it. |
+| Host key | The host's token-signing key. It also signs each session's transcript, through the same signer. A client pins it. |
 | Session | Two fresh P-256 keys, one from each side, and what is derived from them. It belongs to one actor. |
 | Transcript | The text both sides build that says what the session is: who, where, which keys, until when. |
 | Frame keys | Two AES-256 keys derived from the session, one for each direction. |
@@ -52,8 +53,12 @@ No authentication.
 
 - `fingerprint` is the [key fingerprint](actor-auth.md#key-fingerprint) of `publicKey`. A client
   computes it and does not trust the field.
-- `next` is present only while the host is about to change keys. The host signs with `current`
-  until `next` has been published for a while, then `next` becomes `current`.
+- `next` is present only while the host is about to change keys. The host signs tokens and
+  transcripts with `current` only, never with `next`; once `next` has been published for a while it
+  becomes `current`.
+- The host key is the token-signing key, not a key of its own for sessions. Tokens and transcripts
+  are signed through one signer that holds the private key; session code asks it to sign and never
+  holds the key. Changing the host key ends every open session, and a client that pins re-pins.
 - **Pinning.** This answer is only as trustworthy as the connection it came over. A client that
   wants more than TLS gives it is configured with the fingerprint by its operator, out of band, and
   refuses a session signed by any other key. A client may add a `next` fingerprint to its pins only
@@ -78,6 +83,8 @@ Content-Type: application/json
   a `BAM-REQUEST-PROOF-2` proof whose audience is the host's canonical origin (bam.protocol#112). A
   host does not accept a `BAM-REQUEST-PROOF-1` proof here, even while it still accepts one
   elsewhere.
+- The host does no key agreement and no signing until the bearer token, the proof and the proof's
+  nonce have all passed. Opens are rate-limited per actor, like any protected request (`429`).
 
 ```json
 {
@@ -90,10 +97,14 @@ Content-Type: application/json
 
 - `sessionId` is 32 lower-case hex characters the host chose at random.
 - `serverPublicKey` is a P-256 key pair the host made for this session and uses for nothing else.
-- `expires` is Unix seconds. The host refuses frames after it. It is at most one hour ahead.
+- `expires` is Unix seconds. The host refuses frames after it. It is at most the bearer token's own
+  expiry and at most the host's session lifetime after the open, whichever comes first. The
+  session lifetime is 30 minutes unless the host is configured otherwise. A session has no idle
+  timeout.
 - `signature` is the host key's signature over the transcript.
 - Refusals are those of any protected endpoint (`401`, `403`, `429`, `503`), and `400` when
-  `clientPublicKey` is missing or is not a P-256 key in the encoding above.
+  `clientPublicKey` is missing or is not a P-256 key in the encoding above. A host whose session store
+  is full answers `503` with `Retry-After` (see "The session store").
 
 ## 3. The transcript
 
@@ -192,8 +203,9 @@ Content-Type: application/bam-sealed+json
 - The request proof is a `BAM-REQUEST-PROOF-2` proof whose audience is the host's canonical origin.
   Its body digest covers the sealed body, the bytes actually sent. That body names `sessionId`, so
   the proof binds the session without a field of its own.
-- The session must belong to the actor the token names. A frame for another actor's session is
-  refused.
+- The session must belong to the actor the token names: the host checks that the token's actor key
+  fingerprint (`kfp`) is the session's. A frame for another actor's session is refused, the same way
+  as a frame for a session id the host doesn't know.
 - An endpoint that accepts sealed requests answers with a sealed body: one frame,
   `Content-Type: application/bam-sealed+json`, or, for a stream, `text/event-stream` with one frame
   per event in its `data:` line.
@@ -217,6 +229,29 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
 - Every frame arrives inside a request that already passed actor auth, so only the actor, or
   someone who can alter the actor's traffic, can send a frame that fails. Ending the session then
   costs the client one round trip to open another.
+- Checking the sequence number, opening the frame and advancing the sequence are one step for each
+  session and direction. When two requests on one session arrive together with the same sequence
+  number, exactly one is opened and the session ends. The host numbers its answers in the order it
+  sends them.
+
+## The session store
+
+The host keeps its open sessions in one store per host process.
+
+- **What it holds:** for each session, its id, its actor (the token's `sub` and key fingerprint), the
+  two frame keys, the next sequence number in each direction, the frame counts and `expires`. It
+  never holds either session private key.
+- **Never at rest.** Frame keys are never written to disk or to a shared or distributed cache, by
+  any store. A store that did would give up forward secrecy.
+- **Scope.** Sessions don't survive a restart and don't move between processes. A frame for a
+  session the host doesn't know is refused with `401` like any other refused frame, and the client
+  opens a new session. A host that runs several processes behind one origin needs sticky routing.
+- **Expiry.** Expired sessions are swept and their keys forgotten.
+- **Per actor:** at most 8 open sessions unless the host is configured otherwise. Opening one more
+  ends that actor's oldest session.
+- **Per host:** at most 10,000 sessions unless the host is configured otherwise. When the store is
+  full, expired sessions are swept first; if it is still full, the open is refused with `503` and
+  `Retry-After`. The host never ends one actor's live session to make room for another actor's.
 
 ## What a client must get right
 
@@ -229,6 +264,11 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
 - Never use a session key pair twice.
 - Treat a failed tag as the end of the session, not as a retry.
 - Refuse an answer whose final frame does not say `last`.
+- Keep one request in flight per session. Two requests at once on one session end it, so a client
+  that sends in parallel (several `fetch` calls, several threads) opens a separate session for
+  each concurrent stream.
+- Open a new session when a frame is refused with `401`: the session may have expired, been ended,
+  or been lost to a host restart.
 
 ## What this does not do
 
@@ -236,4 +276,5 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
 - It does not hide who is talking: the bearer token names the actor.
 - It does not protect a client with no pinned key from someone who can stand in for the host.
 - Forward secrecy holds once both sides have discarded their session private keys. A host that
-  keeps session keys on disk gives it up.
+  keeps session keys or frame keys on disk, or in a shared cache, gives it up; no session store may.
+- It does not carry a session across host processes. A replicated host needs sticky routing.

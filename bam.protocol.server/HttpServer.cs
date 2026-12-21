@@ -77,7 +77,10 @@ namespace Bam.Server
         /// <summary>
         /// Starts the server on the specified host prefixes, optionally stopping other servers on the same bindings.
         /// </summary>
-        /// <param name="usurped">If true, stops other HttpServers already listening on the same bindings.</param>
+        /// <param name="usurped">If true, stops other HttpServers already listening on the same bindings. If false, a
+        /// binding another HttpServer in this process holds makes this throw before anything is bound.</param>
+        /// <exception cref="InvalidOperationException">A binding is held by another HttpServer in this process and
+        /// <paramref name="usurped"/> is false.</exception>
         /// <param name="hostPrefixes">The host bindings to listen on.</param>
         public void Start(bool usurped, params HostBinding[] hostPrefixes)
         {
@@ -87,21 +90,30 @@ namespace Bam.Server
             }
             lock (_startLock)
             {
+                // Refuse before adding anything: a server that skipped a held binding would start listening on nothing
+                // of its own and look started (bam.protocol#205).
+                if (!usurped)
+                {
+                    foreach (HostBinding hp in hostPrefixes)
+                    {
+                        if (_listening.TryGetValue(hp, out HttpServer? holder) && holder != this)
+                        {
+                            throw new InvalidOperationException($"Another HttpServer in this process is already listening for {hp}");
+                        }
+                    }
+                }
+
                 hostPrefixes.Each(hp =>
                 {
                     if (!_listening.ContainsKey(hp))
                     {
                         AddHostBinding(hp);
                     }
-                    else if (usurped && _listening.ContainsKey(hp))
+                    else if (usurped)
                     {
                         _listening[hp].Stop();
                         _listening.TryRemove(hp, out _);
                         AddHostBinding(hp);
-                    }
-                    else
-                    {
-                        _logger.AddEntry("HttpServer: Another HttpServer is already listening for host {0}", LogEventType.Warning, hp.ToString());
                     }
                 });
 

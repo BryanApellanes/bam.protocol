@@ -38,4 +38,9 @@
       <ProjectReference Include="..\..\bam.storage\bam.storage.encryption\bam.storage.encryption.csproj" />
     </ItemGroup>
 
+    <ItemGroup>
+      <!-- OidProvider.GetObjectIdentifier returns BouncyCastle's DerObjectIdentifier. The version matches bam.encryption's. -->
+      <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    </ItemGroup>
+
 </Project>
