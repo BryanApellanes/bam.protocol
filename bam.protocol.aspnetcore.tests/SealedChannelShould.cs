@@ -1,4 +1,5 @@
 using System.Text;
+using Bam.Encryption;
 using Bam.Protocol.Sealed;
 using Bam.Test;
 
@@ -55,8 +56,9 @@ public class SealedChannelShould : UnitTestMenuContainer
                 using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
                 using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
                 SealedFrame first = client.Seal("application/json", true, [1]);
-                SealedFrame second = client.Seal("application/json", true, [2]);
                 bool firstOpened = host.Open(first).Opened;
+                client.Open(host.Seal("application/json", true, [9]));
+                SealedFrame second = client.Seal("application/json", true, [2]);
                 SealedFrameRefusal replay = host.Open(first).Refusal;
                 SealedFrameRefusal afterwards = host.Open(second).Refusal;
                 bool sealAfterEndThrows = false;
@@ -131,6 +133,67 @@ public class SealedChannelShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void CarryOneRequestAtATime()
+    {
+        When.A<SealedChannelShould>("won't seal a second request before the answer ends, refuses one that arrives early, and carries the next after a streamed answer (spec section 6)",
+            (test) =>
+            {
+                // The client end refuses to seal a second request before the first answer's last frame.
+                using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                SealedFrame request = client.Seal("application/json", true, [1]);
+                bool clientRefusedEarly = false;
+                try
+                {
+                    client.Seal("application/json", true, [2]);
+                }
+                catch (InvalidOperationException)
+                {
+                    clientRefusedEarly = true;
+                }
+
+                // After a two-frame streamed answer, the next request goes through.
+                bool firstOpened = host.Open(request).Opened;
+                bool partOpened = client.Open(host.Seal("text/plain", false, [3])).Opened;
+                bool sealBeforeLastRefused = false;
+                try
+                {
+                    client.Seal("application/json", true, [4]);
+                }
+                catch (InvalidOperationException)
+                {
+                    sealBeforeLastRefused = true;
+                }
+
+                bool lastOpened = client.Open(host.Seal("text/plain", true, [5])).Opened;
+                bool nextOpened = host.Open(client.Seal("application/json", true, [6])).Opened;
+
+                // A host that gets a second request before it answered the first refuses it and ends the session, even
+                // though the frame is well sealed (made here with the codec, as a client ignoring the rule would).
+                using SealedFrameKeys keys = Keys();
+                using SealedChannel strictHost = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                bool earlyFirstOpened = strictHost.Open(SealedFrameCodec.Seal(keys.ClientToServer, SessionId, FrameDirection.ClientToServer, 0, "application/json", true, [7])).Opened;
+                SealedFrameOpenResult early = strictHost.Open(SealedFrameCodec.Seal(keys.ClientToServer, SessionId, FrameDirection.ClientToServer, 1, "application/json", true, [8]));
+                return new OneAtATimeOutcome(clientRefusedEarly, client.Ended, firstOpened && partOpened && lastOpened, sealBeforeLastRefused, nextOpened, earlyFirstOpened, early.Refusal, early.Plaintext is null, strictHost.Ended);
+            })
+            .TheTest
+            .ShouldPass<OneAtATimeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the client won't seal a second request before the answer", outcome.ClientRefusedEarly);
+                because.ItsTrue("and that doesn't end its session", !outcome.ClientEnded);
+                because.ItsTrue("the request and its two-frame answer open", outcome.ConversationOpened);
+                because.ItsTrue("the client won't seal between a stream's frames either", outcome.SealBeforeLastRefused);
+                because.ItsTrue("after the answer's last frame the next request opens", outcome.NextOpened);
+                because.ItsTrue("a host opens a first request", outcome.EarlyFirstOpened);
+                because.ItsTrue($"and refuses a second one before answering ({outcome.EarlyRefusal})", outcome.EarlyRefusal == SealedFrameRefusal.AnswerPending);
+                because.ItsTrue("without giving its plaintext", outcome.EarlyNoPlaintext);
+                because.ItsTrue("and the session ends", outcome.StrictHostEnded);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void OpenExactlyOneOfTwoFramesWithTheSameNumberArrivingTogether()
     {
         When.A<SealedChannelShould>("opens exactly one of several simultaneous copies of one frame, and the session ends (bam.protocol#116 settlement)",
@@ -192,6 +255,8 @@ public class SealedChannelShould : UnitTestMenuContainer
     private sealed record EndOutcome(bool FirstOpened, SealedFrameRefusal Replay, SealedFrameRefusal Afterwards, bool Ended, bool SealAfterEndThrows);
 
     private sealed record MisdirectedOutcome(SealedFrameRefusal Refusal, bool StillOpens);
+
+    private sealed record OneAtATimeOutcome(bool ClientRefusedEarly, bool ClientEnded, bool ConversationOpened, bool SealBeforeLastRefused, bool NextOpened, bool EarlyFirstOpened, SealedFrameRefusal EarlyRefusal, bool EarlyNoPlaintext, bool StrictHostEnded);
 
     private sealed record RaceOutcome(int Rounds, int RoundsWithOneOpen, int RoundsEnded);
 

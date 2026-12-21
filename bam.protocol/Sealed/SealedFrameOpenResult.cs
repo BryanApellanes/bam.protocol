@@ -26,6 +26,9 @@ public enum SealedFrameRefusal
 
     /// <summary>A client-to-server frame that isn't the last of its message: a request is one frame.</summary>
     NotLast,
+
+    /// <summary>A request that arrived before the host sealed the previous request's answer: one request at a time.</summary>
+    AnswerPending,
 }
 
 /// <summary>The outcome of opening a <see cref="SealedFrame"/>.</summary>
