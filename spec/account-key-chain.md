@@ -97,6 +97,26 @@ that doesn't come back byte for byte is refused.
 | `forkseq` | The seq at which two branches of the chain first differ: a decimal, at least 1 (two branches of one account share its genesis; chains that differ at genesis are never settled). |
 | `discarded` | The envelope hash, in lowercase hex, of the losing branch's entry at `forkseq`. |
 
+**A recovery passkey is named by its `rptag` and `credential` together**, the pair `add-recovery` lists it
+under and `remove-recovery` removes it by. Its credential id alone never names it. A credential id is
+public, and `add-recovery` may list one that is already listed under another `rptag`, with any `cosekey`.
+So whoever holds a current device key whose protection isn't `software` can list someone else's credential
+id under a fresh salt with a key of their own. The verifier picks the listing whose `rptag` matches the envelope's salt and RP id
+(see "Passkey-signed entries"), so signatures stay correct. Anything else that names or compares a recovery
+— the push rules, a host, a reader, a UI — must use the pair too (bam.protocol#270: this is kept as a
+naming rule rather than refusing the duplicate listing). Two consequences:
+- **An entry's signer line doesn't name the recovery by itself.** `passkey:<RP id>:<credential id>` carries
+  only the credential id. The `rptag` is `HMAC-SHA256(salt, RP id)` in lowercase hex, computed from the
+  envelope's part 6 and the RP id, as "Pushing a chain" does for `settle`. Never label or credit an entry by
+  its signer line alone.
+- **The pair names a listing, not a key for all time.** After `remove-recovery` the same pair can be listed
+  again with another `cosekey`. Any current device key whose protection isn't `software` can do it: the
+  `rptag` and credential id are already in the chain, and once the passkey has signed, its salt is public
+  too (part 6 of the envelope). Anything that
+  compares a recovery across points in the chain also compares its `cosekey`, or the seq that listed it.
+  The push rules do this: a `settle` doesn't decide a fork when its branch has an `add-recovery` or
+  `remove-recovery` of that recovery at or after the fork, up to the `settle`.
+
 ## Envelope
 
 An envelope is how an entry is stored and sent:
@@ -202,8 +222,9 @@ The assertion is checked in this order, and the first check that fails gives the
 1. The envelope is kind 2, else `WrongSignatureKind`.
 2. Part 5 is the signer line's RP id, else `BadAssertion`.
 3. The policy allows the RP id, else `RpIdNotAllowed`.
-4. A listed recovery passkey has the signer's credential id, else `UnknownRecovery`, and
-   `HMAC-SHA256(part 6, RP id)` in lowercase hex is its `rptag`, else `RpTagMismatch`.
+4. Among the listed recovery passkeys with the signer's credential id (none: `UnknownRecovery`), one has
+   `HMAC-SHA256(part 6, RP id)` in lowercase hex as its `rptag`, else `RpTagMismatch`. That listing's
+   `cosekey` checks the signature.
 5. clientDataJSON, else `BadAssertion`:
    - it is strict UTF-8 and one JSON object, and no object in it repeats a member (parsers disagree
      about which copy wins, and browsers never repeat one);
