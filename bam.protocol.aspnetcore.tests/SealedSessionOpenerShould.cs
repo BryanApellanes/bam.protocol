@@ -184,6 +184,27 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void GiveUpOnABodyThatStallsAtTheClientsTimeout()
+    {
+        When.A<SealedSessionOpenerShould>("gets headers and then a body that never arrives, from each endpoint, with a client whose timeout is 500 ms",
+            (test) =>
+            {
+                return new StallsOutcome(Stall("/actor/server-key"), Stall("/actor/session"));
+            })
+            .TheTest
+            .ShouldPass<StallsOutcome>((because, outcome) =>
+            {
+                foreach (StallOutcome one in new[] { outcome.HostKey, outcome.Session })
+                {
+                    because.ItsTrue($"the {one.Path} call ends with a timeout ({one.Thrown})", one.Thrown == nameof(TimeoutException));
+                    because.ItsTrue($"soon after the client's timeout ({one.Elapsed.TotalMilliseconds:0} ms)", one.Elapsed < TimeSpan.FromSeconds(10));
+                }
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void KeepTheSettingsItWasMadeWith()
     {
         When.A<SealedSessionOpenerShould>("ignores changes made to the options object after the opener was made",
@@ -246,6 +267,31 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
             })
             .SoBeHappy()
             .UnlessItFailed();
+    }
+
+    private sealed record StallOutcome(string Path, string Thrown, TimeSpan Elapsed);
+
+    private sealed record StallsOutcome(StallOutcome HostKey, StallOutcome Session);
+
+    private static StallOutcome Stall(string path)
+    {
+        using FakeSessionHost host = new FakeSessionHost();
+        host.StalledBodies.Add(path);
+        using HttpClient http = new HttpClient(host) { Timeout = TimeSpan.FromMilliseconds(500) };
+        using SealedSessionOpener opener = new SealedSessionOpener(HostAddress, new TestDecorator("2"), ActorFingerprint, null, http);
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        string thrown = "none";
+        try
+        {
+            opener.OpenAsync().GetAwaiter().GetResult().Dispose();
+        }
+        catch (Exception ex)
+        {
+            thrown = ex.GetType().Name;
+        }
+
+        watch.Stop();
+        return new StallOutcome(path, thrown, watch.Elapsed);
     }
 
     private sealed record KeptOutcome(bool SignedByPinnedKey, int SessionRequests);
@@ -396,6 +442,9 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
 
         public string? RawSessionBody { get; set; }
 
+        /// <summary>Paths whose answer sends its headers and then a body that never arrives.</summary>
+        public HashSet<string> StalledBodies { get; } = new HashSet<string>(StringComparer.Ordinal);
+
         public int UnauthorizedAnswers { get; set; }
 
         public int SessionRequests { get; private set; }
@@ -413,7 +462,9 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            HttpResponseMessage response = await AnswerAsync(request, cancellationToken);
+            HttpResponseMessage response = StalledBodies.Contains(request.RequestUri!.AbsolutePath)
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StalledStream()) }
+                : await AnswerAsync(request, cancellationToken);
             // What a real handler does; a handler that follows a redirect reports the address it ended at.
             response.RequestMessage = AnsweredFrom.TryGetValue(request.RequestUri!.AbsolutePath, out Uri? elsewhere)
                 ? new HttpRequestMessage(request.Method, elsewhere)

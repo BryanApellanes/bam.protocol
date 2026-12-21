@@ -126,12 +126,13 @@ public sealed partial class SealedSessionOpener : IDisposable
     /// <returns>The verified session.</returns>
     /// <exception cref="SealedSessionException">The host refused, or answered with something the client can't trust.</exception>
     /// <exception cref="InvalidOperationException">The decorator signed the session request with a proof version other than 2.</exception>
+    /// <exception cref="TimeoutException">The host didn't finish an answer, body included, within the client's <see cref="HttpClient.Timeout"/>.</exception>
     public async Task<SealedSession> OpenAsync(CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<HostKey> trusted = await GetTrustedHostKeysAsync(cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<HostKey> trusted = await WithinTimeoutAsync(GetTrustedHostKeysAsync, "host-key", cancellationToken).ConfigureAwait(false);
         using EphemeralEcdh clientKey = EphemeralEcdh.Generate();
         string clientPublicKey = SealedPublicKey.Encode(clientKey.PublicKeySpki);
-        SessionAnswer answer = await RequestSessionAsync(clientPublicKey, cancellationToken).ConfigureAwait(false);
+        SessionAnswer answer = await WithinTimeoutAsync(token => RequestSessionAsync(clientPublicKey, token), "session", cancellationToken).ConfigureAwait(false);
         DateTimeOffset now = _clock.GetUtcNow();
 
         if (answer.SessionId is null || !SessionIdPattern().IsMatch(answer.SessionId))
@@ -277,6 +278,26 @@ public sealed partial class SealedSessionOpener : IDisposable
 
             SessionAnswer? answer = await ReadJsonAsync<SessionAnswer>(response, "session", cancellationToken).ConfigureAwait(false);
             return answer ?? throw new SealedSessionException("The host's session answer was empty.", (int)response.StatusCode);
+        }
+    }
+
+    // HttpClient.Timeout covers a headers-only send only up to the headers, so each endpoint call, body included, gets its
+    // own deadline at that timeout: a host that stalls mid-body can't hold the open call. As ActorEnrollmentClient does.
+    private async Task<T> WithinTimeoutAsync<T>(Func<CancellationToken, Task<T>> call, string endpoint, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (_http.Timeout != Timeout.InfiniteTimeSpan)
+        {
+            deadline.CancelAfter(_http.Timeout);
+        }
+
+        try
+        {
+            return await call(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The host didn't finish its {endpoint} answer within {_http.Timeout}.");
         }
     }
 
