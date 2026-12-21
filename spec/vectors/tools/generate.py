@@ -1199,6 +1199,10 @@ def account_key_chain_push():
     shared4 = start + [link_by('shared', laptop)]
     held4 = chain(*shared4, link_by('held at 4', laptop))
     wrong_fork_seq = chain(*shared4, link_by('pushed at 4', phone), link_by('pushed at 5', phone), settle(5, h(held4[4])))
+    pushed4 = chain(*shared4, link_by('pushed at 4', phone))
+    held_relisted = chain(*shared4, device('remove-recovery', recovery_fields(shared)[:2], phone),
+                          device('add-recovery', recovery_fields(same_tag), phone), settle(4, h(pushed4[4]), same_tag))
+    pushed_settles = chain(*shared4, link_by('pushed at 4', phone), settle(4, h(held_relisted[4])))
     settle_at_fork = chain(*start3, settle(4, tag('account push', 'some other entry')))
     past_settle = chain(*start3, link_by('phone', phone), settle(5, h(settle_at_fork[5]), other))
 
@@ -1251,6 +1255,8 @@ def account_key_chain_push():
              {'result': 'Fork', 'forkSeq': 0, 'heldBranch': [h(e) for e in held], 'pushedBranch': [h(e) for e in other_account]}),
         pair('a settle naming a later seq than the fork, with the held entry at the fork', held4, wrong_fork_seq,
              {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(held4[4])], 'pushedBranch': [h(e) for e in wrong_fork_seq[4:]]}),
+        pair('a held settle by the shared rptag re-listed with the thief\'s key after the fork, against the shared passkey\'s settle', held_relisted, pushed_settles,
+             {'result': 'Settled', 'forkSeq': 4, 'discardedBranch': [h(e) for e in held_relisted[4:]], 'headSeq': 5}),
         pair('a held settle at the fork seq itself, against a second shared passkey\'s settle', settle_at_fork, past_settle,
              {'result': 'Fork', 'forkSeq': 5, 'heldBranch': [h(settle_at_fork[5])], 'pushedBranch': [h(e) for e in past_settle[5:]]}),
     ]
