@@ -158,14 +158,14 @@ public sealed class AccountKeyChainPush
         IReadOnlyList<string> pushedBranch = Branch(pushedState, forkSeq);
 
         // The recoveries listed before the fork are the same on both branches: the entries below f are shared. Only they settle.
-        IReadOnlyList<AccountRecoveryRecord> shared = forkSeq == 0
+        IReadOnlyCollection<AccountRecoveryRecord> listedBeforeFork = forkSeq == 0
             ? Array.Empty<AccountRecoveryRecord>()
             : ((AccountKeyVerification.Verified)_verifier.Verify(new AccountKeyChain(accepted.Envelopes.Take((int)forkSeq)))).State.Recoveries;
 
         // The first settle wins: a settle anywhere in the accepted chain after f, by a recovery listed before f, endorses the
         // accepted branch through that entry, whichever fork it names. No push rewinds it: not a sibling at f with a fresh
         // entry, and not a fork below the one that settle named.
-        if (SettlesAfter(accepted, shared, forkSeq, _ => true))
+        if (SettlesAfter(accepted, listedBeforeFork, forkSeq, _ => true))
         {
             return new AccountKeyPushResult.Fork(forkSeq, heldBranch, pushedBranch);
         }
@@ -173,7 +173,7 @@ public sealed class AccountKeyChainPush
         // A settle is checked before ConflictBelowHead: the settling passkey was listed before the fork, which a thief holding
         // a removed device doesn't hold, and a removal at the fork can't be told from a concurrent offline write.
         string discarded = acceptedState.HashAt(forkSeq)!;
-        if (SettlesAfter(pushed, shared, forkSeq, settle => settle.ForkSeq == forkSeq && settle.DiscardedHash == discarded))
+        if (SettlesAfter(pushed, listedBeforeFork, forkSeq, settle => settle.ForkSeq == forkSeq && settle.DiscardedHash == discarded))
         {
             return new AccountKeyPushResult.Settled(pushedState, forkSeq, heldBranch);
         }
@@ -189,15 +189,15 @@ public sealed class AccountKeyChainPush
 
     /// <summary>
     /// Whether <paramref name="carrier"/>, a chain that verified, carries after <paramref name="forkSeq"/> a <c>settle</c>
-    /// matching <paramref name="matches"/> that is signed by one of the <paramref name="shared"/> recoveries (those listed
+    /// matching <paramref name="matches"/> that is signed by one of the <paramref name="listedBeforeFork"/> recoveries (those listed
     /// before the fork) and that its branch hasn't removed since the fork. One pass, decoding only: the carrier already
     /// verified, so every settle in it was signed by a recovery listed when it was written, and a removal between f and the
     /// settle means that listing is a later one. Removing the passkey on the other branch doesn't matter: the passkey is the
     /// arbiter, so a side of the fork can't take its power away (owner ruling "fork a", bam.protocol#252).
     /// </summary>
-    private static bool SettlesAfter(AccountKeyChain carrier, IReadOnlyList<AccountRecoveryRecord> shared, long forkSeq, Func<SettleOperation, bool> matches)
+    private static bool SettlesAfter(AccountKeyChain carrier, IReadOnlyCollection<AccountRecoveryRecord> listedBeforeFork, long forkSeq, Func<SettleOperation, bool> matches)
     {
-        if (shared.Count == 0)
+        if (listedBeforeFork.Count == 0)
         {
             return false;
         }
@@ -218,7 +218,7 @@ public sealed class AccountKeyChainPush
             }
 
             string credential = Convert.ToHexString(entry.Signer.CredentialId!);
-            if (!removed.Contains(credential) && shared.Count(recovery => Convert.ToHexString(recovery.CredentialId) == credential) == 1)
+            if (!removed.Contains(credential) && listedBeforeFork.Count(recovery => Convert.ToHexString(recovery.CredentialId) == credential) == 1)
             {
                 return true;
             }
