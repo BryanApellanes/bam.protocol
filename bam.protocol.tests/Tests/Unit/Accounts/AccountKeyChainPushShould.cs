@@ -328,6 +328,50 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void NameASettlingPasskeyByItsRpTagAndCredentialId()
+    {
+        When.A<AccountKeyChainPushShould>("tries settles by a clone of the passkey's credential id under a fresh salt, by a re-listing at the fork with the thief's key, with a clone's settle already on the held branch, and past a held settle at the fork seq",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                using TestRecoveryPasskey clone = new TestRecoveryPasskey(credentialId: family.Passkey.CredentialId);
+                using TestRecoveryPasskey sameTag = new TestRecoveryPasskey(credentialId: family.Passkey.CredentialId, salt: family.Passkey.Salt);
+                using TestRecoveryPasskey second = new TestRecoveryPasskey();
+                AccountChainBuilder held = family.Held();
+                string heldHash = family.HeldHash(held);
+                AccountKeyChainPush judge = family.Judge(clone, sameTag, second);
+
+                AccountChainBuilder freshSalt = family.Pushed().Add(clone.AddRecovery(), family.Phone).AddPasskey(new SettleOperation(3, heldHash), clone);
+                AccountChainBuilder relistedAtFork = family.Start().Add(family.Passkey.RemoveRecovery(), family.Phone).Add(sameTag.AddRecovery(), family.Phone)
+                    .AddPasskey(new SettleOperation(3, heldHash), sameTag);
+                AccountChainBuilder pushed = family.Pushed();
+                AccountChainBuilder heldWithClone = family.Held().Add(clone.AddRecovery(), family.Laptop)
+                    .AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(pushed.Envelopes[3])), clone);
+                AccountChainBuilder realSettle = family.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(heldWithClone.Envelopes[3])), family.Passkey);
+                AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop).Add(Link("shared"), family.Laptop);
+                AccountChainBuilder settleAtFork = start.Fork(5).AddPasskey(new SettleOperation(4, AccountChainBuilder.Tag("some other entry")), family.Passkey);
+                AccountChainBuilder pastSettle = start.Fork(5).Add(Link("phone"), family.Phone)
+                    .AddPasskey(new SettleOperation(5, AccountKeyEnvelopeCodec.Hash(settleAtFork.Envelopes[5])), second);
+                return new ListingOutcome(
+                    Describe(judge.Judge(held.Chain, freshSalt.Chain)),
+                    Describe(judge.Judge(held.Chain, relistedAtFork.Chain)),
+                    Describe(judge.Judge(heldWithClone.Chain, realSettle.Chain)),
+                    Describe(judge.Judge(settleAtFork.Chain, pastSettle.Chain)));
+            })
+            .TheTest
+            .ShouldPass<ListingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a passkey's credential id listed again under a fresh salt with another key can't settle ({outcome.FreshSalt})", outcome.FreshSalt == "Fork@3");
+                because.ItsTrue($"nor can the same rptag and credential id removed at the fork and re-listed with another key ({outcome.RelistedAtFork})", outcome.RelistedAtFork == "Fork@3");
+                because.ItsTrue($"and a clone's settle on the held branch doesn't stop the real passkey settling ({outcome.CloneOnHeld})", outcome.CloneOnHeld == "Settled@3");
+                because.ItsTrue($"a held settle at the fork seq itself still wins first ({outcome.SettleAtFork})", outcome.SettleAtFork == "Fork@5");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void DecodeOnlyTheOneSpellingOfASettle()
     {
         When.A<AccountKeyChainPushShould>("decodes settle bytes with a fork at genesis, a padded forkseq and a hash in capitals",
@@ -456,6 +500,8 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     private sealed record UnsharedOutcome(string OwnPasskey, string Readded, string HeldRemoved, string WrongEntry, string BothAdded);
 
     private sealed record FirstSettleOutcome(string Unsettled, string AgainstSettled, string OtherWay, string Sibling, string SiblingUnsettled, string EarlierFork, string EarlierUnsettled);
+
+    private sealed record ListingOutcome(string FreshSalt, string RelistedAtFork, string CloneOnHeld, string SettleAtFork);
 
     private sealed record ManySettlesOutcome(string OnlyThief, string ThenShared);
 

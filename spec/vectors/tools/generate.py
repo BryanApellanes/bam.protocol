@@ -1107,6 +1107,9 @@ def account_key_chain_push():
 
     shared, stolen = passkey(recovery, b'recovery'), passkey(thief, b'thief')
     other = passkey(second, b'second recovery')
+    # The thief's key under the shared passkey's public credential id: once with a fresh salt, once with the shared rptag.
+    clone = dict(passkey(thief, b'clone'), credential=shared['credential'], signer=shared['signer'])
+    same_tag = dict(shared, key=thief)
 
     def recovery_fields(p):
         return [('rptag', p['rpTag']), ('credential', b64url(p['credential'])), ('cosekey', b64url(cose_ec2(p['key'])))]
@@ -1181,6 +1184,13 @@ def account_key_chain_push():
     phone3 = chain(*start3, link_by('phone', phone))
     settled_laptop3 = chain(*start3, link_by('laptop', laptop), settle(5, h(phone3[5])))
     earlier = chain(*start2, link_by('earlier fork', phone), settle(4, h(settled_laptop3[4]), other))
+    fresh_salt = chain(*start, link_by('phone', phone), device('add-recovery', recovery_fields(clone), phone), settle(3, h(held[3]), clone))
+    relisted_at_fork = chain(*start, device('remove-recovery', recovery_fields(shared)[:2], phone),
+                             device('add-recovery', recovery_fields(same_tag), phone), settle(3, h(held[3]), same_tag))
+    held_with_clone = chain(*start, link_by('laptop', laptop), device('add-recovery', recovery_fields(clone), laptop), settle(3, h(pushed[3]), clone))
+    real_settle = chain(*start, link_by('phone', phone), settle(3, h(held_with_clone[3])))
+    settle_at_fork = chain(*start3, settle(4, tag('account push', 'some other entry')))
+    past_settle = chain(*start3, link_by('phone', phone), settle(5, h(settle_at_fork[5]), other))
 
     def pair(name, accepted, pushed_chain, expect):
         return {'name': name, 'acceptedBase64': [b64(e) for e in accepted], 'pushedBase64': [b64(e) for e in pushed_chain], 'expect': expect}
@@ -1213,6 +1223,14 @@ def account_key_chain_push():
              {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop2[4:]], 'pushedBranch': [h(e) for e in sibling2[4:]]}),
         pair('a fork below a settled one, settled by a second shared passkey', settled_laptop3, earlier,
              {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop3[4:]], 'pushedBranch': [h(e) for e in earlier[4:]]}),
+        pair('a settle by the shared credential id under a fresh salt and the thief\'s key', held, fresh_salt,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in fresh_salt[3:]]}),
+        pair('a settle after removing the shared passkey at the fork and re-listing its rptag with the thief\'s key', held, relisted_at_fork,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in relisted_at_fork[3:]]}),
+        pair('a clone\'s settle on the held branch doesn\'t stop the shared passkey settling', held_with_clone, real_settle,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(e) for e in held_with_clone[3:]], 'headSeq': 4}),
+        pair('a held settle at the fork seq itself, against a second shared passkey\'s settle', settle_at_fork, past_settle,
+             {'result': 'Fork', 'forkSeq': 5, 'heldBranch': [h(settle_at_fork[5])], 'pushedBranch': [h(e) for e in past_settle[5:]]}),
     ]
 
     refused = [

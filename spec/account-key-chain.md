@@ -270,7 +270,11 @@ genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by
   if the pushed one is longer (or the domain held none, from seq 0), and `Behind` if it is shorter.
 - They first differ at seq f, which is always at or below both heads. Checking in this order:
   A recovery *settles from before f* when its listing is in the shared entries below f (so both branches
-  hold it) and the branch carrying its `settle` hasn't removed it between f and that `settle`. Listed before
+  hold it) and the branch carrying its `settle` has no `add-recovery` or `remove-recovery` of it at or after
+  f, up to that `settle`. A recovery is named by its `rptag` and credential id together, the pair the folder
+  lists it under, and a `settle`'s `rptag` is `HMAC-SHA256(salt, RP id)` from its envelope. A credential id
+  alone never names one: it is public, and a stolen device can list it again under a fresh salt with its own
+  key. Listed before
   f is what stops the holder of a stolen device key from listing their own passkey on their branch, or
   removing and re-adding the owner's, and settling in their own favour. The other branch removing the
   passkey after f doesn't stop it (owner ruling "fork a", bam.protocol#252, following D4 and Q2=a): the
@@ -281,11 +285,11 @@ genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by
 
   Both checks below are one pass over each chain, decoding only. Both chains have verified, and the
   listings below f are read once, so the cost doesn't grow with how many settles a push carries.
-  1. `Fork` if the accepted chain carries, anywhere after f, a `settle` by a recovery that settles from
+  1. `Fork` if the accepted chain carries, at or after f, a `settle` by a recovery that settles from
      before f, whichever fork it names. The first settle wins: that settle endorsed the accepted branch
      through its own entry, so no push rewinds it. That holds for the branch it discarded, for a sibling
      with a fresh entry at its fork, and for a fork below the one it named.
-  2. `Settled(state, f, discarded branch)` if the pushed chain carries, after f, a `settle` naming f and
+  2. `Settled(state, f, discarded branch)` if the pushed chain carries, at or after f, a `settle` naming f and
      the accepted entry's hash at f, by a recovery that settles from before f.
   3. `ConflictBelowHead(f, envelope hash, signer)` if the pushed entry at f is signed by a device key the
      accepted chain removed: whoever holds it is writing at a seq the accepted branch already settled

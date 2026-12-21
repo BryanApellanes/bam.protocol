@@ -49,13 +49,13 @@ internal sealed class TestDevice : IDisposable
 /// </summary>
 internal sealed class TestRecoveryPasskey : IDisposable
 {
-    public TestRecoveryPasskey(string rpId = "whoiam.is", string origin = "https://dev.whoiam.is")
+    public TestRecoveryPasskey(string rpId = "whoiam.is", string origin = "https://dev.whoiam.is", byte[]? credentialId = null, byte[]? salt = null)
     {
         Key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         RpId = rpId;
         Origin = origin;
-        CredentialId = RandomNumberGenerator.GetBytes(16);
-        Salt = RandomNumberGenerator.GetBytes(16);
+        CredentialId = credentialId ?? RandomNumberGenerator.GetBytes(16);
+        Salt = salt ?? RandomNumberGenerator.GetBytes(16);
         RpTag = Convert.ToHexStringLower(HMACSHA256.HashData(Salt, Encoding.ASCII.GetBytes(rpId)));
         EccPublicKey publicKey = new EccPublicKey(PublicKeyFactory.CreateKey(Key.ExportSubjectPublicKeyInfo()));
         CoseKey = CborWriter.Encode(Bam.Encryption.Cose.CoseKey.FromEcc(publicKey, CoseAlgorithm.ES256).ToCbor());

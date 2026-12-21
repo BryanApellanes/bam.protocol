@@ -188,12 +188,15 @@ public sealed class AccountKeyChainPush
     }
 
     /// <summary>
-    /// Whether <paramref name="carrier"/>, a chain that verified, carries after <paramref name="forkSeq"/> a <c>settle</c>
+    /// Whether <paramref name="carrier"/>, a chain that verified, carries at or after <paramref name="forkSeq"/> a <c>settle</c>
     /// matching <paramref name="matches"/> that is signed by one of the <paramref name="listedBeforeFork"/> recoveries (those listed
-    /// before the fork) and that its branch hasn't removed since the fork. One pass, decoding only: the carrier already
-    /// verified, so every settle in it was signed by a recovery listed when it was written, and a removal between f and the
-    /// settle means that listing is a later one. Removing the passkey on the other branch doesn't matter: the passkey is the
-    /// arbiter, so a side of the fork can't take its power away (owner ruling "fork a", bam.protocol#252).
+    /// before the fork) and whose listing its branch hasn't touched since the fork. One pass, decoding only.
+    /// A recovery is named by its rptag and credential id together, the key the folder lists it under: the settle's rptag
+    /// comes from its envelope's salt and RP id, as the passkey check derives it. A credential id alone is public and can be
+    /// listed again under a fresh rptag with another key, so it never names a recovery here. Any <c>add-recovery</c> or
+    /// <c>remove-recovery</c> of that rptag and credential id at f or later means the listing that signed is a later one.
+    /// Removing the passkey on the other branch doesn't matter: the passkey is the arbiter, so a side of the fork can't take
+    /// its power away (owner ruling "fork a", bam.protocol#252).
     /// </summary>
     private static bool SettlesAfter(AccountKeyChain carrier, IReadOnlyCollection<AccountRecoveryRecord> listedBeforeFork, long forkSeq, Func<SettleOperation, bool> matches)
     {
@@ -202,23 +205,29 @@ public sealed class AccountKeyChainPush
             return false;
         }
 
-        HashSet<string> removed = new HashSet<string>(StringComparer.Ordinal);
-        for (int seq = (int)forkSeq + 1; seq < carrier.Envelopes.Count; seq++)
+        HashSet<string> listed = new HashSet<string>(listedBeforeFork.Select(recovery => RecoveryName(recovery.RpTag, recovery.CredentialId)), StringComparer.Ordinal);
+        HashSet<string> touched = new HashSet<string>(StringComparer.Ordinal);
+        for (int seq = (int)forkSeq; seq < carrier.Envelopes.Count; seq++)
         {
-            AccountKeyEntry entry = Entry(carrier.Envelopes[seq]);
-            if (entry.Operation is RemoveRecoveryOperation removal)
+            AccountKeyEnvelope envelope = AccountKeyEnvelopeCodec.Decode(carrier.Envelopes[seq]).Value!;
+            AccountKeyEntry entry = AccountKeyEntryCodec.Decode(envelope.Payload).Value!;
+            switch (entry.Operation)
             {
-                removed.Add(Convert.ToHexString(removal.CredentialId));
+                case AddRecoveryOperation addition:
+                    touched.Add(RecoveryName(addition.RpTag, addition.CredentialId));
+                    continue;
+                case RemoveRecoveryOperation removal:
+                    touched.Add(RecoveryName(removal.RpTag, removal.CredentialId));
+                    continue;
+            }
+
+            if (entry.Operation is not SettleOperation settle || !matches(settle) || !entry.Signer.IsPasskey || envelope.Salt is null || envelope.RpId is null)
+            {
                 continue;
             }
 
-            if (entry.Operation is not SettleOperation settle || !matches(settle))
-            {
-                continue;
-            }
-
-            string credential = Convert.ToHexString(entry.Signer.CredentialId!);
-            if (!removed.Contains(credential) && listedBeforeFork.Count(recovery => Convert.ToHexString(recovery.CredentialId) == credential) == 1)
+            string signer = RecoveryName(AccountKeyPasskeyCheck.RpTag(envelope.Salt, envelope.RpId), entry.Signer.CredentialId!);
+            if (listed.Contains(signer) && !touched.Contains(signer))
             {
                 return true;
             }
@@ -227,17 +236,7 @@ public sealed class AccountKeyChainPush
         return false;
     }
 
-    private static IReadOnlyList<string> Branch(AccountKeyState state, long forkSeq)
-    {
-        List<string> hashes = new List<string>();
-        for (long seq = forkSeq; seq <= state.HeadSeq; seq++)
-        {
-            hashes.Add(state.HashAt(seq)!);
-        }
+    private static string RecoveryName(string rpTag, byte[] credentialId) => rpTag + ":" + Convert.ToHexString(credentialId);
 
-        return hashes;
-    }
-
-    // Only called on envelopes of a chain that verified, so both decodes succeed.
     private static AccountKeyEntry Entry(byte[] envelope) => AccountKeyEntryCodec.Decode(AccountKeyEnvelopeCodec.Decode(envelope).Value!.Payload).Value!;
 }
