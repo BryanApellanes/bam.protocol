@@ -110,7 +110,9 @@ naming rule rather than refusing the duplicate listing). Two consequences:
   envelope's part 6 and the RP id, as "Pushing a chain" does for `settle`. Never label or credit an entry by
   its signer line alone.
 - **The pair names a listing, not a key for all time.** After `remove-recovery` the same pair can be listed
-  again with another `cosekey`, by anyone holding the salt, which stays on the device. Anything that
+  again with another `cosekey`. Any current device key whose protection isn't `software` can do it: the
+  `rptag` and credential id are already in the chain, and once the passkey has signed, its salt is public
+  too (part 6 of the envelope). Anything that
   compares a recovery across points in the chain also compares its `cosekey`, or the seq that listed it.
   The push rules do this: a `settle` doesn't decide a fork when its branch has an `add-recovery` or
   `remove-recovery` of that recovery at or after the fork, up to the `settle`.
