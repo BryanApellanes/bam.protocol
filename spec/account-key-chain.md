@@ -97,6 +97,15 @@ that doesn't come back byte for byte is refused.
 | `forkseq` | The seq at which two branches of the chain first differ: a decimal, at least 1 (two branches of one account share its genesis; chains that differ at genesis are never settled). |
 | `discarded` | The envelope hash, in lowercase hex, of the losing branch's entry at `forkseq`. |
 
+**A recovery passkey is named by its `rptag` and `credential` together**, the pair `add-recovery` lists it
+under and `remove-recovery` removes it by. Its credential id alone never names it. A credential id is
+public, and `add-recovery` may list one that is already listed under another `rptag`, with a different
+`cosekey`. So whoever holds a current device key can list someone else's credential id under a fresh salt
+with a key of their own. The verifier picks the listing whose `rptag` matches the envelope's salt and RP id
+(see "Passkey-signed entries"), so signatures stay correct. Anything else that names or compares a recovery
+— the push rules, a host, a reader, a UI — must use the pair too (bam.protocol#270: this is kept as a
+naming rule rather than refusing the duplicate listing).
+
 ## Envelope
 
 An envelope is how an entry is stored and sent:
