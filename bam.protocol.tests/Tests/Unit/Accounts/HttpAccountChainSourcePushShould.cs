@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics;
 using System.Net;
 using System.Reflection;
 using System.Text;
@@ -515,7 +516,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 using Branches branches = new Branches();
                 AccountChainBuilder held = branches.Held();
                 AccountChainBuilder settled = branches.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(held.Envelopes[3])), branches.Passkey);
-                RationedPolicy policy = new RationedPolicy(branches.Policy());
+                JudgeRefusingPolicy policy = new JudgeRefusingPolicy(branches.Policy());
                 ManualClock clock = new ManualClock(Start);
                 ScriptedRepository repository = new ScriptedRepository()
                     .Then(_ => KeyHistoryFixture.Json(branches.Document(settled)))
@@ -524,8 +525,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, new DetachedSignatureVerifier(),
                     new HttpAccountChainSourceOptions { RelyingParties = policy }, clock, null);
                 source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                // A verification of the settled chain asks the policy as often as the first lookup did: allow one more, then refuse.
-                policy.Allow(policy.Asked);
+                policy.Armed = true;
                 clock.Advance(TimeSpan.FromMinutes(6));
                 AccountChainLookup judged = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
                 clock.Advance(TimeSpan.FromMinutes(6));
@@ -871,33 +871,30 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
         }
     }
 
-    /// <summary>Asks the inner policy, counting the rp ids asked about; once rationed, refuses everything past the allowance.</summary>
-    private sealed class RationedPolicy : IRelyingPartyPolicy
+    /// <summary>
+    /// Answers as the inner policy does, except that once armed it refuses when asked from inside
+    /// <see cref="AccountKeyChainPush.Judge"/>: the cached chain passes the reader's repair check and then fails Judge's own
+    /// check of it, the one way a policy that answers differently from one call to the next can reach
+    /// JudgeOrUnavailable (bam.protocol#277).
+    /// </summary>
+    private sealed class JudgeRefusingPolicy : IRelyingPartyPolicy
     {
         private readonly IRelyingPartyPolicy _inner;
-        private int? _allowance;
 
-        public RationedPolicy(IRelyingPartyPolicy inner)
+        public JudgeRefusingPolicy(IRelyingPartyPolicy inner)
         {
             _inner = inner;
         }
 
-        public int Asked { get; private set; }
+        public volatile bool Armed;
 
         public bool Refused { get; private set; }
 
         public ProcessModes? Level => _inner.Level;
 
-        public void Allow(int more)
-        {
-            _allowance = more;
-            Asked = 0;
-        }
-
         public bool AllowsRpId(string rpId)
         {
-            Asked++;
-            if (_allowance is int allowance && Asked > allowance)
+            if (Armed && InJudge())
             {
                 Refused = true;
                 return false;
@@ -906,7 +903,10 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             return _inner.AllowsRpId(rpId);
         }
 
-        public bool AllowsOrigin(string rpId, string origin) => !Refused && _inner.AllowsOrigin(rpId, origin);
+        public bool AllowsOrigin(string rpId, string origin) => !(Armed && InJudge()) && _inner.AllowsOrigin(rpId, origin);
+
+        private static bool InJudge() =>
+            new StackTrace().GetFrames().Any(frame => frame.GetMethod() is MethodBase method && method.DeclaringType == typeof(AccountKeyChainPush) && method.Name == nameof(AccountKeyChainPush.Judge));
     }
 
     private sealed class GatedVerifier : IDetachedSignatureVerifier, IDisposable
