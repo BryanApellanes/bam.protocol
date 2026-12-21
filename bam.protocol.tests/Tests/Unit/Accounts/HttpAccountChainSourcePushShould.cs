@@ -642,6 +642,36 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void HoldAReplayShortOfTheSeqAfterAFoundAnswerToMaximumStaleFor()
+    {
+        When.A<HttpAccountChainSourcePushShould>("asks for seq 10 at T0 with a 10-second staleness limit and gets head 9, then asks for seq 10 again at T0+5s and T0+12s (bam.protocol#279)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository().Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)));
+                HttpAccountChainSourceOptions tight = new HttpAccountChainSourceOptions { CacheFor = TimeSpan.FromSeconds(5), MaximumStaleFor = TimeSpan.FromSeconds(10) };
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, tight);
+                source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(5));
+                AccountChainLookup within = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(7));
+                AccountChainLookup past = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                return new ShortReplayOutcome(within, past, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<ShortReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"within the limit the replay shows head 9 ({outcome.Within})", outcome.Within is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"past it the replay is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"and neither asked the repository again ({outcome.Requests} request)", outcome.Requests == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
