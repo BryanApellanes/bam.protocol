@@ -130,6 +130,56 @@ public class SealedChannelShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void OpenExactlyOneOfTwoFramesWithTheSameNumberArrivingTogether()
+    {
+        When.A<SealedChannelShould>("opens exactly one of several simultaneous copies of one frame, and the session ends (bam.protocol#116 settlement)",
+            (test) =>
+            {
+                const int Rounds = 50;
+                const int Racers = 4;
+                int roundsWithOneOpen = 0;
+                int roundsEnded = 0;
+                for (int round = 0; round < Rounds; round++)
+                {
+                    using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                    using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                    SealedFrame frame = client.Seal("application/json", true, [1]);
+                    using Barrier start = new Barrier(Racers);
+                    bool[] opened = new bool[Racers];
+                    Thread[] threads = new Thread[Racers];
+                    for (int index = 0; index < Racers; index++)
+                    {
+                        int racer = index;
+                        threads[racer] = new Thread(() =>
+                        {
+                            start.SignalAndWait();
+                            opened[racer] = host.Open(frame).Opened;
+                        });
+                        threads[racer].Start();
+                    }
+
+                    foreach (Thread thread in threads)
+                    {
+                        thread.Join();
+                    }
+
+                    roundsWithOneOpen += opened.Count(item => item) == 1 ? 1 : 0;
+                    roundsEnded += host.Ended ? 1 : 0;
+                }
+
+                return new RaceOutcome(Rounds, roundsWithOneOpen, roundsEnded);
+            })
+            .TheTest
+            .ShouldPass<RaceOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"exactly one copy opened in every round ({outcome.RoundsWithOneOpen}/{outcome.Rounds})", outcome.RoundsWithOneOpen == outcome.Rounds);
+                because.ItsTrue($"and the session ended in every round ({outcome.RoundsEnded}/{outcome.Rounds})", outcome.RoundsEnded == outcome.Rounds);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static SealedFrameKeys Keys()
     {
         return SealedFrameKeys.FromKeyBytes(
@@ -142,6 +192,8 @@ public class SealedChannelShould : UnitTestMenuContainer
     private sealed record EndOutcome(bool FirstOpened, SealedFrameRefusal Replay, SealedFrameRefusal Afterwards, bool Ended, bool SealAfterEndThrows);
 
     private sealed record MisdirectedOutcome(SealedFrameRefusal Refusal, bool StillOpens);
+
+    private sealed record RaceOutcome(int Rounds, int RoundsWithOneOpen, int RoundsEnded);
 
     private sealed record TamperOutcome(SealedFrameRefusal Refusal, bool NoPlaintext, bool Ended);
 }

@@ -11,6 +11,13 @@ namespace Bam.Protocol.Sealed;
 /// </summary>
 public static class SealedSessionTranscript
 {
+    /// <summary>
+    /// The transcript's first line, <c>BAM-SESSION-TRANSCRIPT-1</c>. The transcript belongs to bam.protocol, so this is its
+    /// public name; the value is bam.encryption's <see cref="TaggedPayload.SessionTranscript"/>, kept in the one registry of
+    /// tags so no two signed texts share a first line. A token's signed text starts <c>ey</c> and can never begin with it.
+    /// </summary>
+    public const string Tag = TaggedPayload.SessionTranscript;
+
     /// <summary>Builds the transcript's bytes.</summary>
     /// <param name="audience">The host's canonical origin, from the builder's own configuration, never from the host's answer or a <c>Host</c> header.</param>
     /// <param name="actorKeyFingerprint">The fingerprint of the actor's registered key (the token's <c>kfp</c> claim).</param>
@@ -28,7 +35,7 @@ public static class SealedSessionTranscript
         RequireField(clientPublicKey, nameof(clientPublicKey));
         RequireField(serverPublicKey, nameof(serverPublicKey));
         DeviceKeyResult<byte[]> built = TaggedPayload.Build(
-            TaggedPayload.SessionTranscript,
+            Tag,
             audience,
             actorKeyFingerprint,
             sessionId,
