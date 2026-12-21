@@ -275,12 +275,14 @@ genesis on its own, else `Refused(code, seq)` with the verifier's code. Then, by
   2. `Settled(state, f, discarded branch)` if the pushed chain settles f: its first `settle` entry after f that
      names f and the accepted entry's hash at f is signed by a recovery passkey whose listing both branches
      share. Only that first such entry is looked at, so a push carrying many settles costs one more verify of
-     a prefix, not one per settle. The listing counts when
-     - it was added before f. This is what stops the holder of a stolen device key from listing their own
-       passkey on their branch, or removing and re-adding the owner's, and settling in their own favour;
-     - and the accepted chain still holds the same listing (same rptag, credential id, key and adding seq).
-       This honours a removal of the passkey on the accepted branch after the fork. Its cost: a device key
-       that pushed its branch first can remove the passkey there and so keep it from settling that fork.
+     a prefix, not one per settle. The listing counts when it was added before f, so both branches share it.
+     This is what stops the holder of a stolen device key from listing their own passkey on their branch, or
+     removing and re-adding the owner's, and settling in their own favour. A removal of the passkey on the
+     accepted branch after the fork doesn't stop it settling (owner ruling on bam.protocol#265, following D4
+     and Q2=a): the passkey is the arbiter, so a side of the fork can't take its power away, and a stolen
+     device that pushed first can't veto recovery. The cost: a stolen passkey the owner removed only after
+     the fork can still settle that fork. Two things bound that: a settle the accepted chain already carries
+     wins (rule 1), and removing a passkey before any fork revokes it fully.
   3. `ConflictBelowHead(f, envelope hash, signer)` if the pushed entry at f is signed by a device key the
      accepted chain removed: whoever holds it is writing at a seq the accepted branch already settled
      without it. A settle is checked first, because a removal at f can't be told from a concurrent offline

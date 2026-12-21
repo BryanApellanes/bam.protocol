@@ -83,13 +83,13 @@ public abstract record AccountKeyPushResult
 /// <see cref="AccountKeyPushResult.Behind"/> by length;</item>
 /// <item>at seq f, in this order: <see cref="AccountKeyPushResult.Fork"/> when the accepted chain already settles f against
 /// the pushed branch (the first settle wins); <see cref="AccountKeyPushResult.Settled"/> when the pushed chain's first
-/// <c>settle</c> naming f and the held entry's hash is signed by a recovery passkey listed before f and still listed in the
-/// accepted chain; <see cref="AccountKeyPushResult.ConflictBelowHead"/> when the pushed entry at f was signed by a device
+/// <c>settle</c> naming f and the held entry's hash is signed by a recovery passkey listed before f;
+/// <see cref="AccountKeyPushResult.ConflictBelowHead"/> when the pushed entry at f was signed by a device
 /// key the accepted chain removed; else <see cref="AccountKeyPushResult.Fork"/>.</item>
 /// </list>
 /// Listed before f is what stops the holder of a stolen device key adding their own recovery on their branch, or removing
-/// and re-adding the owner's, and settling in its favour. Still listed in the accepted chain honours a removal made on that
-/// branch after the fork. Delays (bam.protocol#253) will add the receipt times this judges
+/// and re-adding the owner's, and settling in its favour. A removal of the passkey on either branch after the fork doesn't
+/// stop it settling: the passkey is the arbiter (owner ruling on bam.protocol#265). Delays (bam.protocol#253) will add the receipt times this judges
 /// pending entries by; until then a passkey <c>add-device</c> is refused by the verifier anyway.
 /// </summary>
 public sealed class AccountKeyChainPush
@@ -197,16 +197,12 @@ public sealed class AccountKeyChainPush
             }
 
             // The carrier verified, so a listed recovery with this credential id signed the settle. It counts only if that
-            // listing dates from before the fork, which is what keeps out a passkey added on the carrier's own branch, and
-            // the other branch still holds the same listing, which honours a removal made on that branch.
+            // listing dates from before the fork, which keeps out a passkey added on the carrier's own branch. The other
+            // branch removing the passkey after the fork doesn't matter: the passkey is the arbiter, so a side of the fork
+            // can't take its power away (owner ruling on bam.protocol#265).
             AccountKeyState atSettle = ((AccountKeyVerification.Verified)_verifier.Verify(new AccountKeyChain(carrier.Envelopes.Take(seq)))).State;
             AccountRecoveryRecord[] signers = atSettle.Recoveries.Where(recovery => recovery.CredentialId.AsSpan().SequenceEqual(entry.Signer.CredentialId)).ToArray();
-            return signers.Length == 1
-                && signers[0].AddedSeq < forkSeq
-                && other.Recoveries.Any(recovery => recovery.RpTag == signers[0].RpTag
-                    && recovery.AddedSeq == signers[0].AddedSeq
-                    && recovery.CredentialId.AsSpan().SequenceEqual(signers[0].CredentialId)
-                    && recovery.CoseKey.AsSpan().SequenceEqual(signers[0].CoseKey));
+            return signers.Length == 1 && signers[0].AddedSeq < forkSeq;
         }
 
         return false;

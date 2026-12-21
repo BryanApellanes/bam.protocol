@@ -196,7 +196,7 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
             {
                 because.ItsTrue($"a passkey listed only on the pushed branch can't settle in its favour ({outcome.OwnPasskey})", outcome.OwnPasskey == "Fork@3");
                 because.ItsTrue($"nor can the shared passkey once the pushed branch removed and re-added it ({outcome.Readded})", outcome.Readded == "Fork@3");
-                because.ItsTrue($"nor one the held branch removed ({outcome.HeldRemoved})", outcome.HeldRemoved == "Fork@3");
+                because.ItsTrue($"but one the held branch removed after the fork still settles it: the passkey is the arbiter ({outcome.HeldRemoved})", outcome.HeldRemoved == "Settled@3");
                 because.ItsTrue($"a settle naming another entry settles nothing ({outcome.WrongEntry})", outcome.WrongEntry == "Fork@3");
                 because.ItsTrue($"and a passkey both branches listed at the fork itself isn't shared from before it ({outcome.BothAdded})", outcome.BothAdded == "Fork@3");
             })
