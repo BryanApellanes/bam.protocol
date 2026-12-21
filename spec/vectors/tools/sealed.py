@@ -364,6 +364,8 @@ def frames(base):
         refused('a last marker moved into the content type', 'The final answer frame rewritten to content type '
                 '"application/json;last" and last false. The associated data carries last on a line of its own, so '
                 'the tag does not verify.', 's2c', 0, 0, 'application/json;last', False, answer),
+        refused('a content type with a line break', 'A control character in contentType. Refused before the tag is '
+                'looked at, and the session ends.', 'c2s', 0, 0, 'application/json\nmore', True, request),
         refused('a request frame that is not the last', 'Requests are one frame: the host refuses a client-to-server '
                 'frame whose last is false, after its tag verifies, and ends the session.', 'c2s', 0, 0,
                 'application/json', False, seal('c2s', 0, 'application/json', False, body)[1]),

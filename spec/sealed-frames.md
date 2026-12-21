@@ -231,7 +231,8 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
 1. The session exists, belongs to this actor, and has not expired.
 2. `sequence` is exactly the next one expected for that direction, and below 2^20. Not lower, not
    higher.
-3. The tag verifies, with the associated data built from the frame's own fields.
+3. `contentType` holds no control character, and the tag verifies, with the associated data built
+   from the frame's own fields.
 4. On the host, the frame says `last: true`. A request is one frame.
 
 - Nothing is decrypted, parsed or acted on before the tag verifies.
