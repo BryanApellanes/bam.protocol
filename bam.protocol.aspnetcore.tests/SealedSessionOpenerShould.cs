@@ -82,6 +82,9 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
                     Refuse("a refusal from the session endpoint", host => host.SessionStatus = HttpStatusCode.Forbidden),
                     Refuse("a host-key answer with no usable key", host => host.PublishedKey = "AAAA"),
                     Refuse("a session answer that is not JSON", host => host.RawSessionBody = "<html>"),
+                    Refuse("a redirect from the host-key endpoint that the client followed", host => host.AnsweredFrom["/actor/server-key"] = new Uri("https://evil.example/collect")),
+                    Refuse("a redirect from the session endpoint that the client followed", host => host.AnsweredFrom["/actor/session"] = new Uri("https://evil.example/collect")),
+                    Refuse("a session answer longer than 64 KiB", host => host.RawSessionBody = "{\"sessionId\":\"" + new string('a', 70 * 1024) + "\"}"),
                 };
                 return new RefusalOutcome(refused);
             })
@@ -97,6 +100,12 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
                 because.ItsTrue($"with no pinned key published, no session is even asked for ({unpinned.SessionRequests})", unpinned.SessionRequests == 0);
                 Refused redirect = outcome.Refused[11];
                 because.ItsTrue($"a redirect is not followed ({redirect.Result})", redirect.Result.Contains("307", StringComparison.Ordinal) && redirect.SessionRequests == 1);
+                Refused followedKey = outcome.Refused[16];
+                because.ItsTrue($"a followed host-key redirect stops before any session is asked for ({followedKey.SessionRequests})", followedKey.SessionRequests == 0 && followedKey.Result.Contains("another address", StringComparison.Ordinal));
+                Refused followedSession = outcome.Refused[17];
+                because.ItsTrue($"a followed session redirect is refused ({followedSession.Result})", followedSession.Result.Contains("another address", StringComparison.Ordinal));
+                Refused tooLong = outcome.Refused[18];
+                because.ItsTrue($"an oversized answer is refused for its length ({tooLong.Result})", tooLong.Result.Contains("longer than", StringComparison.Ordinal));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -168,9 +177,35 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void KeepTheSettingsItWasMadeWith()
+    {
+        When.A<SealedSessionOpenerShould>("ignores changes made to the options object after the opener was made",
+            (test) =>
+            {
+                using FakeSessionHost host = new FakeSessionHost();
+                SealedSessionOpenerOptions options = OptionsWith(new[] { host.Fingerprint });
+                using SealedSessionOpener opener = new SealedSessionOpener(HostAddress, new TestDecorator("2"), ActorFingerprint, options, new HttpClient(host));
+                options.PinnedHostKeys.Clear();
+                options.PinnedHostKeys.Add(new string('a', 64));
+                options.MaximumSessionLifetime = TimeSpan.MaxValue;
+                options.SessionPath = "https://evil.example/session";
+                using SealedSession session = opener.OpenAsync().GetAwaiter().GetResult();
+                return new KeptOutcome(session.HostKeyFingerprint == host.Fingerprint, host.SessionRequests);
+            })
+            .TheTest
+            .ShouldPass<KeptOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the session opens with the pin it was made with", outcome.SignedByPinnedKey);
+                because.ItsTrue($"at the session path it was made with ({outcome.SessionRequests} request)", outcome.SessionRequests == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseBadSettings()
     {
-        When.A<SealedSessionOpenerShould>("refuses a relative host, a malformed actor fingerprint, a malformed pin, an audience with a path and a lifetime that isn't positive",
+        When.A<SealedSessionOpenerShould>("refuses a relative host, a host with a password, a malformed actor fingerprint, a malformed pin, an audience with a path, a lifetime or skew out of bounds, and an endpoint path that leaves the host's origin",
             (test) =>
             {
                 TestDecorator decorator = new TestDecorator("2");
@@ -181,6 +216,13 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
                     Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, OptionsWith(new[] { "not-a-fingerprint" }))),
                     Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { Audience = "https://host.example/path" })),
                     Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { MaximumSessionLifetime = TimeSpan.Zero })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { MaximumSessionLifetime = TimeSpan.MaxValue })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { ClockSkew = TimeSpan.FromSeconds(-1) })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { ClockSkew = TimeSpan.FromHours(1) })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { ServerKeyPath = "https://evil.example/key" })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { SessionPath = "//evil.example/session" })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { SessionPath = " " })),
+                    Construct(() => new SealedSessionOpener(new Uri("https://user:pass@host.example/"), decorator, ActorFingerprint)),
                 };
                 using SealedSessionOpener defaulted = new SealedSessionOpener(new Uri("https://bücher.example/x"), decorator, ActorFingerprint);
                 return new SettingsOutcome(results, defaulted.Audience);
@@ -198,6 +240,8 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
             .SoBeHappy()
             .UnlessItFailed();
     }
+
+    private sealed record KeptOutcome(bool SignedByPinnedKey, int SessionRequests);
 
     private static string RoundTrip(FakeSessionHost host, string[] pins)
     {
@@ -354,7 +398,20 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
 
         public Dictionary<string, SealedChannel> Channels { get; } = new Dictionary<string, SealedChannel>(StringComparer.Ordinal);
 
+        /// <summary>Paths whose answer reports another address, as a client that followed a redirect would see it.</summary>
+        public Dictionary<string, Uri> AnsweredFrom { get; } = new Dictionary<string, Uri>(StringComparer.Ordinal);
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            HttpResponseMessage response = await AnswerAsync(request, cancellationToken);
+            // What a real handler does; a handler that follows a redirect reports the address it ended at.
+            response.RequestMessage = AnsweredFrom.TryGetValue(request.RequestUri!.AbsolutePath, out Uri? elsewhere)
+                ? new HttpRequestMessage(request.Method, elsewhere)
+                : request;
+            return response;
+        }
+
+        private async Task<HttpResponseMessage> AnswerAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             string path = request.RequestUri!.AbsolutePath;
             if (request.Method == HttpMethod.Get && path == "/actor/server-key")

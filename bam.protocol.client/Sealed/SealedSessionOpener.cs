@@ -32,13 +32,24 @@ public sealed partial class SealedSessionOpener : IDisposable
     // DateTimeOffset.MaxValue in Unix seconds; a larger expiry is refused rather than thrown on.
     private const long MaxUnixSeconds = 253402300799;
 
+    // The most of an answer the opener reads: the host-key and session answers are a few hundred bytes.
+    private const int MaxResponseBodyBytes = 64 * 1024;
+
+    // Bounds on the settings, so the expiry check can't overflow and a negative skew can't tighten it past the spec.
+    private static readonly TimeSpan LongestSessionLifetime = TimeSpan.FromDays(1);
+    private static readonly TimeSpan LargestClockSkew = TimeSpan.FromMinutes(10);
+
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
-    private readonly Uri _host;
+    private readonly Uri _serverKeyEndpoint;
+    private readonly Uri _sessionEndpoint;
+    private readonly HashSet<string> _pins;
+    private readonly TimeSpan _maximumSessionLifetime;
+    private readonly TimeSpan _clockSkew;
+    private readonly TimeProvider _clock;
     private readonly IBamClientRequestDecorator _decorator;
     private readonly string _actorKeyFingerprint;
     private readonly string _audience;
-    private readonly SealedSessionOpenerOptions _options;
 
     /// <summary>Creates an opener.</summary>
     /// <param name="host">The host's address. Only its origin is used.</param>
@@ -60,17 +71,34 @@ public sealed partial class SealedSessionOpener : IDisposable
             throw new ArgumentException("The actor key fingerprint must be 64 lower-case hex characters.", nameof(actorKeyFingerprint));
         }
 
-        _options = options ?? new SealedSessionOpenerOptions();
-        _host = host;
-        _decorator = decorator;
-        _actorKeyFingerprint = actorKeyFingerprint;
-        _audience = CanonicalRequest.CanonicalOrigin(_options.Audience ?? DefaultAudience(host));
-        if (_options.MaximumSessionLifetime <= TimeSpan.Zero)
+        if (!string.IsNullOrEmpty(host.UserInfo))
         {
-            throw new ArgumentException("The maximum session lifetime must be positive.", nameof(options));
+            throw new ArgumentException("The host address must not carry a user name or password.", nameof(host));
         }
 
-        foreach (string pin in _options.PinnedHostKeys)
+        // The settings are copied here, so a change to the options object later can't undo these checks.
+        SealedSessionOpenerOptions settings = options ?? new SealedSessionOpenerOptions();
+        _decorator = decorator;
+        _actorKeyFingerprint = actorKeyFingerprint;
+        _audience = CanonicalRequest.CanonicalOrigin(settings.Audience ?? DefaultAudience(host));
+        if (settings.MaximumSessionLifetime <= TimeSpan.Zero || settings.MaximumSessionLifetime > LongestSessionLifetime)
+        {
+            throw new ArgumentException($"The maximum session lifetime must be positive and no more than {LongestSessionLifetime}.", nameof(options));
+        }
+
+        if (settings.ClockSkew < TimeSpan.Zero || settings.ClockSkew > LargestClockSkew)
+        {
+            throw new ArgumentException($"The clock skew must be between zero and {LargestClockSkew}.", nameof(options));
+        }
+
+        _maximumSessionLifetime = settings.MaximumSessionLifetime;
+        _clockSkew = settings.ClockSkew;
+        _clock = settings.Clock ?? throw new ArgumentException("The clock must not be null.", nameof(options));
+        Uri origin = new Uri(host.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));
+        _serverKeyEndpoint = EndpointOn(origin, settings.ServerKeyPath, "server key");
+        _sessionEndpoint = EndpointOn(origin, settings.SessionPath, "session");
+        _pins = new HashSet<string>(settings.PinnedHostKeys, StringComparer.Ordinal);
+        foreach (string pin in _pins)
         {
             if (!PublicKeyFingerprint.IsCanonical(pin))
             {
@@ -96,13 +124,14 @@ public sealed partial class SealedSessionOpener : IDisposable
     /// <param name="cancellationToken">Cancels the work.</param>
     /// <returns>The verified session.</returns>
     /// <exception cref="SealedSessionException">The host refused, or answered with something the client can't trust.</exception>
+    /// <exception cref="InvalidOperationException">The decorator signed the session request with a proof version other than 2.</exception>
     public async Task<SealedSession> OpenAsync(CancellationToken cancellationToken = default)
     {
         IReadOnlyList<HostKey> trusted = await GetTrustedHostKeysAsync(cancellationToken).ConfigureAwait(false);
         using EphemeralEcdh clientKey = EphemeralEcdh.Generate();
         string clientPublicKey = SealedPublicKey.Encode(clientKey.PublicKeySpki);
         SessionAnswer answer = await RequestSessionAsync(clientPublicKey, cancellationToken).ConfigureAwait(false);
-        DateTimeOffset now = _options.Clock.GetUtcNow();
+        DateTimeOffset now = _clock.GetUtcNow();
 
         if (answer.SessionId is null || !SessionIdPattern().IsMatch(answer.SessionId))
         {
@@ -130,9 +159,9 @@ public sealed partial class SealedSessionOpener : IDisposable
             throw new SealedSessionException($"The session expired at {expires:O}, at or before {now:O}. Check the host's clock.", 0);
         }
 
-        if (expires > now + _options.MaximumSessionLifetime + _options.ClockSkew)
+        if (expires > now + _maximumSessionLifetime + _clockSkew)
         {
-            throw new SealedSessionException($"The session would last until {expires:O}, more than {_options.MaximumSessionLifetime} from {now:O}.", 0);
+            throw new SealedSessionException($"The session would last until {expires:O}, more than {_maximumSessionLifetime} from {now:O}.", 0);
         }
 
         byte[] transcript = SealedSessionTranscript.Build(
@@ -141,7 +170,7 @@ public sealed partial class SealedSessionOpener : IDisposable
         if (signer is null)
         {
             throw new SealedSessionException(
-                _options.PinnedHostKeys.Count > 0
+                _pins.Count > 0
                     ? "The session's signature does not verify with a pinned host key. Do not use the session."
                     : "The session's signature does not verify with the host key the host publishes. Do not use the session.",
                 0);
@@ -173,9 +202,9 @@ public sealed partial class SealedSessionOpener : IDisposable
 
     private async Task<IReadOnlyList<HostKey>> GetTrustedHostKeysAsync(CancellationToken cancellationToken)
     {
-        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, new Uri(_host, _options.ServerKeyPath));
-        using HttpResponseMessage response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        RefuseRedirect(response, "host-key");
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, _serverKeyEndpoint);
+        using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        RefuseRedirect(response, _serverKeyEndpoint, "host-key");
         if (!response.IsSuccessStatusCode)
         {
             throw new SealedSessionException($"The host did not publish its key ({(int)response.StatusCode}).", (int)response.StatusCode);
@@ -197,12 +226,12 @@ public sealed partial class SealedSessionOpener : IDisposable
             throw new SealedSessionException("The host published no P-256 key in the expected encoding.", (int)response.StatusCode);
         }
 
-        if (_options.PinnedHostKeys.Count == 0)
+        if (_pins.Count == 0)
         {
             return published;
         }
 
-        List<HostKey> pinned = published.Where(key => _options.PinnedHostKeys.Contains(key.Fingerprint)).ToList();
+        List<HostKey> pinned = published.Where(key => _pins.Contains(key.Fingerprint)).ToList();
         if (pinned.Count == 0)
         {
             throw new SealedSessionException(
@@ -216,7 +245,7 @@ public sealed partial class SealedSessionOpener : IDisposable
     private async Task<SessionAnswer> RequestSessionAsync(string clientPublicKey, CancellationToken cancellationToken)
     {
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(new SessionRequest(clientPublicKey), JsonOptions);
-        Uri endpoint = new Uri(_host, _options.SessionPath);
+        Uri endpoint = _sessionEndpoint;
         for (int attempt = 0; ; attempt++)
         {
             using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -232,8 +261,8 @@ public sealed partial class SealedSessionOpener : IDisposable
                     "A session request needs a BAM-REQUEST-PROOF-2 proof, and the decorator signed another version. Set ProofVersion = 2 on the decorator's options.");
             }
 
-            using HttpResponseMessage response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            RefuseRedirect(response, "session");
+            using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            RefuseRedirect(response, endpoint, "session");
             if (attempt == 0 && await _decorator.ShouldResendAsync(request, response, cancellationToken).ConfigureAwait(false))
             {
                 continue;
@@ -250,7 +279,7 @@ public sealed partial class SealedSessionOpener : IDisposable
         }
     }
 
-    private static void RefuseRedirect(HttpResponseMessage response, string endpoint)
+    private static void RefuseRedirect(HttpResponseMessage response, Uri sent, string endpoint)
     {
         int status = (int)response.StatusCode;
         if (status >= 300 && status < 400)
@@ -259,12 +288,44 @@ public sealed partial class SealedSessionOpener : IDisposable
                 $"The host's {endpoint} endpoint answered with a redirect ({status}). It is not followed; configure the address the host answers on.",
                 status);
         }
+
+        Uri? answeredFrom = response.RequestMessage?.RequestUri;
+        if (answeredFrom == null || Uri.Compare(answeredFrom, sent, UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.Unescaped, StringComparison.Ordinal) != 0)
+        {
+            // A supplied client followed a redirect: the answer (and, for a 307 or 308, the signed request) went elsewhere.
+            throw new SealedSessionException(
+                $"The host's {endpoint} answer came from another address than the one asked; a supplied HttpClient must not follow redirects.",
+                status);
+        }
+    }
+
+    private static Uri EndpointOn(Uri origin, string path, string name)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException($"The {name} path must not be empty.", "options");
+        }
+
+        Uri endpoint = new Uri(origin, path);
+        if (Uri.Compare(endpoint, origin, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0
+            || !string.IsNullOrEmpty(endpoint.UserInfo))
+        {
+            // An absolute or scheme-relative path would send the session request, and its signed proof, to another origin.
+            throw new ArgumentException($"The {name} path must resolve to a path on the host's own origin.", "options");
+        }
+
+        return endpoint;
     }
 
     private static async Task<T?> ReadJsonAsync<T>(HttpResponseMessage response, string endpoint, CancellationToken cancellationToken)
         where T : class
     {
-        string json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        byte[]? json = await BoundedResponseReader.ReadAsync(response, MaxResponseBodyBytes, cancellationToken).ConfigureAwait(false);
+        if (json is null)
+        {
+            throw new SealedSessionException($"The host's {endpoint} answer is longer than {MaxResponseBodyBytes} bytes.", (int)response.StatusCode);
+        }
+
         try
         {
             return JsonSerializer.Deserialize<T>(json, JsonOptions);

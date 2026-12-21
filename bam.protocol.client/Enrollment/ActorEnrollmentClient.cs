@@ -207,11 +207,11 @@ public sealed class ActorEnrollmentClient : IDisposable
 
         if (response.StatusCode != HttpStatusCode.OK)
         {
-            IReadOnlyList<string> messages = MessagesOf(await ReadBoundedAsync(response, cancellationToken).ConfigureAwait(false));
+            IReadOnlyList<string> messages = MessagesOf(await BoundedResponseReader.ReadAsync(response, MaxResponseBodyBytes, cancellationToken).ConfigureAwait(false));
             throw new ActorEnrollmentException(step, status, messages, RetryAfterOf(response));
         }
 
-        byte[]? content = await ReadBoundedAsync(response, cancellationToken).ConfigureAwait(false);
+        byte[]? content = await BoundedResponseReader.ReadAsync(response, MaxResponseBodyBytes, cancellationToken).ConfigureAwait(false);
         if (content == null || content.Length == 0)
         {
             throw new ActorEnrollmentException(step, 0, Array.Empty<string>());
@@ -226,29 +226,6 @@ public sealed class ActorEnrollmentClient : IDisposable
         {
             throw new ActorEnrollmentException(step, 0, Array.Empty<string>());
         }
-    }
-
-    // Reads the body, or returns null when it's longer than MaxResponseBodyBytes (by its Content-Length, or by what
-    // arrives when it has none). The response was read headers-only, so nothing past the cap is buffered.
-    private static async Task<byte[]?> ReadBoundedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
-    {
-        if (response.Content.Headers.ContentLength > MaxResponseBodyBytes)
-        {
-            return null;
-        }
-
-        byte[] buffer = new byte[MaxResponseBodyBytes + 1];
-        int read = 0;
-        using (Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
-        {
-            int n;
-            while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read), cancellationToken).ConfigureAwait(false)) > 0)
-            {
-                read += n;
-            }
-        }
-
-        return read > MaxResponseBodyBytes ? null : buffer.AsSpan(0, read).ToArray();
     }
 
     // The spec says a refusal's body may not be JSON (a 400, 401 or 415 before the handler), so only a body that parses
