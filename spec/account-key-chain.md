@@ -112,8 +112,8 @@ naming rule rather than refusing the duplicate listing). Two consequences:
 - **The pair names a listing, not a key for all time.** After `remove-recovery` the same pair can be listed
   again with another `cosekey`, by anyone holding the salt, which stays on the device. Anything that
   compares a recovery across points in the chain also compares its `cosekey`, or the seq that listed it.
-  The push rules do this by refusing any `add-recovery` or `remove-recovery` of the recovery between the
-  fork and its `settle`.
+  The push rules do this: a `settle` doesn't decide a fork when its branch has an `add-recovery` or
+  `remove-recovery` of that recovery at or after the fork, up to the `settle`.
 
 ## Envelope
 
