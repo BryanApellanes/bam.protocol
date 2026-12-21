@@ -8,7 +8,7 @@ Profile management, key management, certificate authority, and encrypted profile
 
 The project also provides `EncryptedProfileRepository`, an `IProfileRepository` implementation that stores all profile data (persons, profiles, public key sets, certificates) in an AES-encrypted object data repository backed by the filesystem. The `ProfileRepositoryServiceRegistration` extension method registers all necessary services into a `ServiceRegistry` to wire up the full encrypted profile storage pipeline.
 
-X.509 certificate generation is handled by `CertificateAuthority`, which extends `CertificateIssuer` and uses configurable `IX509NameProvider` implementations for X.500 distinguished name construction. Two OID provider implementations (`OIDProvider` and `ThreeHeadzPenOidProvider`) support custom OID fields in certificates via IANA Private Enterprise Numbers.
+X.509 certificate generation is handled by `CertificateAuthority`, which extends `CertificateIssuer` and uses configurable `IX509NameProvider` implementations for X.500 distinguished name construction. `CustomFieldProvider` writes custom certificate fields under an OID from an `IOidProvider`; the OID providers themselves live in `bam.protocol` (`Bam.Protocol.Profile`, `bam.protocol/Profile/`), with the registry of bam OIDs in `spec/oids.md`.
 
 ## Key Classes
 
@@ -35,11 +35,6 @@ X.509 certificate generation is handled by `CertificateAuthority`, which extends
 | `IX509NameProvider` | Interface for constructing `X509Name` from actor or string subject. |
 | `X509NameProvider` | Default `IX509NameProvider` implementation. |
 | `BamX509NameProvider` | Bam-specific X.500 name provider. |
-| `IOidProvider` | Interface for OID field providers. |
-| `OIDProvider` | Base OID provider for custom certificate fields. |
-| `PenOidProvider` | OID provider using IANA Private Enterprise Numbers. |
-| `ThreeHeadzPenOidProvider` | Three Headz specific PEN OID provider (PEN 63498). |
-| `ThreeHeadzPen` | Constants for Three Headz IANA PEN. |
 | `ICustomFieldProvider` | Interface for providing custom fields to certificates. |
 | `CustomFieldProvider` | Default custom field provider implementation. |
 | `IHandleProvider` | Interface for generating unique handles. |

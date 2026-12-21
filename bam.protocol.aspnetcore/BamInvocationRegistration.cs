@@ -41,7 +41,8 @@ public static class BamInvocationRegistration
     /// <paramref name="dispatchRegistry"/>, whose type list also holds everything it has constructed.
     /// </remarks>
     /// <exception cref="ArgumentException">
-    /// <see cref="BamInvocationOptions.InvocableTypes"/> is null or empty, or lists a type that is not registered.
+    /// <see cref="BamInvocationOptions.InvocableTypes"/> is null or empty, or lists a type that is not registered; or
+    /// <see cref="BamInvocationOptions.MaxBodyBytes"/> is not positive or is over 100 MiB.
     /// </exception>
     /// <exception cref="InvalidOperationException">The bridge was already added to <paramref name="services"/>.</exception>
     public static IServiceCollection AddBamInvocation(this IServiceCollection services, ServiceRegistry dispatchRegistry, BamInvocationOptions options)
@@ -59,6 +60,12 @@ public static class BamInvocationRegistration
         if (effective.InvocableTypes is null || effective.InvocableTypes.Count == 0)
         {
             throw new ArgumentException("BamInvocationOptions.InvocableTypes must list every type the bridge may dispatch to; the allow-list is never derived from the registry.", nameof(options));
+        }
+
+        string? sizeProblem = effective.MaxBodyBytesProblem();
+        if (sizeProblem is not null)
+        {
+            throw new ArgumentException(sizeProblem, nameof(options));
         }
 
         AmbientActorContext ambient = new AmbientActorContext();
@@ -83,7 +90,9 @@ public static class BamInvocationRegistration
     /// <returns>The route handler, for chaining.</returns>
     /// <exception cref="InvalidOperationException">
     /// <see cref="AddBamInvocation"/> or <c>AddActorAuthentication</c> was not called, or actor authentication is
-    /// not enabled, so the bridge would run without authentication.
+    /// not enabled, so the bridge would run without authentication; or
+    /// <see cref="ActorAuthenticationOptions.MaxRequestBodyBytes"/> is below <see cref="BamInvocationOptions.MaxBodyBytes"/>,
+    /// so the middleware would answer 413 to bodies the endpoint accepts (bam.protocol#184).
     /// </exception>
     public static RouteHandlerBuilder MapBamInvocation(this IEndpointRouteBuilder routes, string? pattern = null)
     {
@@ -104,6 +113,13 @@ public static class BamInvocationRegistration
         if (!authentication.Enabled)
         {
             throw new InvalidOperationException("MapBamInvocation requires ActorAuthenticationOptions.Enabled = true: without the middleware no request to the invocation endpoint can succeed.");
+        }
+
+        if (authentication.MaxRequestBodyBytes < options.MaxBodyBytes)
+        {
+            // The middleware ends every request with a body over its own cap with 413 before any endpoint runs
+            // (bam.protocol#126), so a smaller cap silently shrinks the invocation limit clients size requests to.
+            throw new InvalidOperationException($"MapBamInvocation requires ActorAuthenticationOptions.MaxRequestBodyBytes (ActorAuth:MaxRequestBodyBytes, {authentication.MaxRequestBodyBytes} bytes) to be at least BamInvocationOptions.MaxBodyBytes ({options.MaxBodyBytes} bytes): the actor middleware answers 413 to any body over its cap before the invocation endpoint runs. Raise the actor cap or lower the invocation limit.");
         }
 
         // Resolve the handler only once both prerequisites are known present, so a missing registration surfaces

@@ -17,11 +17,43 @@ jobs:
   test:
     uses: BryanApellanes/bamtk/.github/workflows/framework-test.yml@bamtk
 
+  # The vectors GitGuardian skips (.gitguardian.yaml) must be exactly what spec/vectors/tools/generate.py writes, so
+  # nothing hand-written, such as a real key, can sit in an unscanned file (bam.protocol#166).
+  vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Delete every file GitGuardian skips first, so one the generator doesn't really write shows as deleted below,
+      # whatever generate.py prints.
+      - name: Delete the skipped files
+        shell: bash
+        run: sed -nE 's#^    - (spec/vectors/[a-z0-9-]+\.json)$#\1#p' .gitguardian.yaml | xargs -r rm -f --
+      - name: Regenerate the vectors
+        shell: bash
+        run: python3 spec/vectors/tools/generate.py | tee "$RUNNER_TEMP/wrote.txt"
+      - name: The committed vectors are the generated ones
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain -- spec/vectors)" ]; then
+            git status --porcelain -- spec/vectors
+            git diff --stat -- spec/vectors
+            echo "::error::spec/vectors differs from what generate.py writes; rerun it and commit the result"
+            exit 1
+          fi
+      - name: GitGuardian skips only generated files
+        shell: bash
+        run: bash spec/vectors/tools/check-gitguardian.sh .gitguardian.yaml "$RUNNER_TEMP/wrote.txt"
+      - name: The skip-list check refuses every widening
+        shell: bash
+        run: bash spec/vectors/tools/check-gitguardian-selftest.sh .gitguardian.yaml "$RUNNER_TEMP/wrote.txt"
+
   # The one check the ruleset requires. It stands for every job above, so the required check name stays the same
   # when jobs are added.
   ci-ok:
     if: always()
-    needs: [test]
+    needs: [test, vectors]
     runs-on: ubuntu-latest
     steps:
       - name: Every required job passed

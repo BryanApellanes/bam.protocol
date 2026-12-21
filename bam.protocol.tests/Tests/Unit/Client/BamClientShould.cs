@@ -144,7 +144,7 @@ public class BamClientShould : UnitTestMenuContainer
     [UnitTest]
     public async Task Receive400HttpResponseSessionRequired()
     {
-        BamServer server = new BamServer();
+        BamServer server = new BamServer(new BamServerOptions().UseFreePorts());
         BamServerInfo info = server.GetInfo();
         Message.PrintLine(info.ToJson(true), ConsoleColor.Cyan);
         await server.StartAsync();
@@ -178,7 +178,7 @@ public class BamClientShould : UnitTestMenuContainer
     [UnitTest]
     public async Task EstablishSessionAsyncPopulatesSessionState()
     {
-        BamServer server = new BamServer();
+        BamServer server = new BamServer(new BamServerOptions().UseFreePorts());
         BamServerInfo info = server.GetInfo();
         Message.PrintLine(info.ToJson(true), ConsoleColor.Cyan);
         await server.StartAsync();
@@ -209,7 +209,7 @@ public class BamClientShould : UnitTestMenuContainer
     [UnitTest]
     public async Task StartSession()
     {
-        BamServer server = new BamServer();
+        BamServer server = new BamServer(new BamServerOptions().UseFreePorts());
         BamServerInfo info = server.GetInfo();
         Message.PrintLine(info.ToJson(true), ConsoleColor.Cyan);
         await server.StartAsync();

@@ -112,6 +112,7 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
             throw new InvalidPublicKeySetException(handle,
                 $"Each public key may be at most {Options.MaxKeyLength} characters.", null);
         }
+        KeySetHandles.ThrowIfInvalid(handle);
         if (string.IsNullOrEmpty(publicKeySetData.PublicRsaKey) && string.IsNullOrEmpty(publicKeySetData.PublicEccKey))
         {
             throw new InvalidPublicKeySetException(handle,
@@ -150,8 +151,9 @@ public sealed class BoundedMemoryKeySetStore : IPublicKeySetResolver, IPublicKey
                 throw new KeySetCapacityExceededException(handle, Options.Capacity, EarliestExpiry() - now);
             }
 
-            if (_byHandle.ContainsKey(handle))
+            if (_byHandle.ContainsKey(handle) || _byHandle.Keys.Any(registered => KeySetHandles.AreCaseVariants(handle, registered)))
             {
+                // A case variant of a registered handle is refused like the handle itself (bam.protocol#169).
                 throw new PublicKeySetConflictException(handle);
             }
 

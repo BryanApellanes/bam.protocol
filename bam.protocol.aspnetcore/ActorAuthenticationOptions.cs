@@ -89,6 +89,32 @@ public sealed record ActorAuthenticationOptions
     /// </summary>
     public TimeSpan RequestProofMaxAge { get; init; } = TimeSpan.FromMinutes(5);
 
+    /// <summary>The largest <see cref="MaxRequestBodyBytes"/> a host may configure: 100 MiB.</summary>
+    public const long MaximumRequestBodyBytesLimit = 100L * 1024 * 1024;
+
+    /// <summary>
+    /// The largest request body <see cref="ActorAuthenticationMiddleware"/> lets through, in bytes, on every request it
+    /// gates, anonymous routes included. A larger <c>Content-Length</c> is refused with 413 before the body is read,
+    /// and a body without one is cut off with 413 once it passes the limit, so neither buffering nor the request
+    /// proof's digest reads more than this (bam.protocol#126). It also sets the server's own limit
+    /// (<c>IHttpMaxRequestBodySizeFeature</c>) to <see cref="ActorAuthenticationMiddleware.ServerLimitFor"/>: lowered
+    /// when that is higher, and raised when nothing earlier in the pipeline set it
+    /// (<see cref="ActorAuthenticationMiddleware.ShouldSetServerLimit"/>, bam.protocol#187). Defaults to 1 MiB. Must be positive and at most
+    /// <see cref="MaximumRequestBodyBytesLimit"/>; anything else refuses start-up.
+    /// </summary>
+    public long MaxRequestBodyBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
+    /// Describes what is wrong with <see cref="MaxRequestBodyBytes"/>, or returns null when it is in range.
+    /// </summary>
+    /// <returns>The problem, or null.</returns>
+    public string? MaxRequestBodyBytesProblem()
+    {
+        return MaxRequestBodyBytes <= 0 || MaxRequestBodyBytes > MaximumRequestBodyBytesLimit
+            ? $"ActorAuth:MaxRequestBodyBytes must be positive and at most {MaximumRequestBodyBytesLimit} bytes (100 MiB); it is {MaxRequestBodyBytes}."
+            : null;
+    }
+
     /// <summary>
     /// How long a client is told to wait, in the <c>Retry-After</c> header, when a request proof is refused with 503
     /// (the nonce store is unavailable or full) or 429 (the signing key is over its own nonce quota); see
@@ -131,10 +157,26 @@ public sealed record ActorAuthenticationOptions
     /// This host's canonical origin, the audience a version 2 request proof must be signed for (bam.protocol#112), for
     /// example <c>https://www.bamapps.net</c>. It is compared with the origin the client signed, never with the request's
     /// <c>Host</c> header, so a proof made for another host fails here even when the same key is admitted at both.
-    /// Required when <see cref="AcceptedProofVersions"/> includes 2; it must be an origin (see
-    /// <see cref="CanonicalRequest.CanonicalOrigin"/>), and is compared in canonical form.
+    /// Required when <see cref="AcceptedProofVersions"/> includes 2, unless <see cref="RequestProofAudiences"/> is set
+    /// instead; it must be an origin (see <see cref="CanonicalRequest.CanonicalOrigin"/>), and is compared in canonical
+    /// form. With this single audience the request's <c>Host</c> header plays no part, so a proxy that rewrites it is fine.
     /// </summary>
     public string? RequestProofAudience { get; init; }
+
+    /// <summary>
+    /// The origins this host answers to, for a host reachable under more than one name (bam.protocol#142). Use it instead
+    /// of <see cref="RequestProofAudience"/>, never with it. Each entry must be an origin and is compared in canonical
+    /// form; two entries that are the same origin once canonical refuse start-up.
+    /// <para>
+    /// Per request, the origin built from the request's scheme and <c>Host</c> header only picks an entry from this
+    /// list: the proof is then checked against that entry. A request whose origin is not listed is refused, so an origin
+    /// not on the list can never be signed for. Behind a proxy, forward the original scheme and host
+    /// (<c>ForwardedHeadersOptions</c>), or no entry will match. A list of one behaves exactly like
+    /// <see cref="RequestProofAudience"/> and ignores the <c>Host</c> header.
+    /// </para>
+    /// </summary>
+    /// <remarks>No default list, for the reason given on <see cref="AcceptedProofVersions"/>.</remarks>
+    public IReadOnlyList<string>? RequestProofAudiences { get; init; }
 
     /// <summary>
     /// The canonical-request versions this host accepts in request proofs: 1, 2, or both. Unset (null or empty) means 1,

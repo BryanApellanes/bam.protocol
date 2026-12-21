@@ -30,7 +30,7 @@ public class AnonymousAccessRoundtripShould : UnitTestMenuContainer
         mockAccessLevelProvider.GetAccessLevel(Arg.Any<IBamServerContext>()).Returns(BamAccess.Read);
 
         BamServerOptions options = new BamServerOptions();
-        options.UseNameBasedPort = true;
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);
@@ -164,7 +164,7 @@ public class AnonymousAccessRoundtripShould : UnitTestMenuContainer
         mockAccessLevelProvider.GetAccessLevel(Arg.Any<IBamServerContext>()).Returns(BamAccess.Read);
 
         BamServerOptions options = new BamServerOptions();
-        options.UseNameBasedPort = true;
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);

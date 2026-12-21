@@ -43,7 +43,7 @@ public class SecureTransportRoundtripShould : UnitTestMenuContainer
 
         // 4. Build server with overridden dependencies and unique ports
         BamServerOptions options = new BamServerOptions();
-        options.UseNameBasedPort = true;
+        options.UseFreePorts();
         options.ComponentRegistry.For<IProfileManager>().UseSingleton(mockProfileManager);
         options.ComponentRegistry.For<IAccessLevelProvider>().UseSingleton(mockAccessLevelProvider);
         BamServer server = new BamServer(options);
