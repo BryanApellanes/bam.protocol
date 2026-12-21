@@ -193,7 +193,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         {
             DateTimeOffset now = _time.GetUtcNow();
             _cache.TryGetValue(accountId, out cached);
-            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now - cached.FetchedAt < _options.CacheFor)
+            // A chain fetched "after now" means the clock moved back; its age can't be known, so it isn't fresh (bam.protocol#280).
+            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now >= cached.FetchedAt && now - cached.FetchedAt < _options.CacheFor)
             {
                 return FoundIn(cached);
             }
@@ -660,7 +661,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         if (Stale(cached, now) is TimeSpan stale)
         {
-            return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).");
+            return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, not within MaximumStaleFor ({stale}) of now ({now:O}).");
         }
 
         return FoundIn(cached);
@@ -673,12 +674,15 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// </summary>
     private AccountChainLookup Short(CachedChain cached, string message, DateTimeOffset now) =>
         Stale(cached, now) is TimeSpan stale
-            ? new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).")
+            ? new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, not within MaximumStaleFor ({stale}) of now ({now:O}).")
             : FoundIn(cached);
 
-    /// <summary>The staleness limit, when the cached chain was confirmed at least that long ago; otherwise null.</summary>
+    /// <summary>
+    /// The staleness limit, when the cached chain was confirmed at least that long ago, or "after now" because the clock
+    /// moved back, so its age can't be known (bam.protocol#280); otherwise null.
+    /// </summary>
     private TimeSpan? Stale(CachedChain cached, DateTimeOffset now) =>
-        _options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt >= stale ? stale : null;
+        _options.MaximumStaleFor is TimeSpan stale && (now < cached.FetchedAt || now - cached.FetchedAt >= stale) ? stale : null;
 
     private static AccountChainLookup.Found FoundIn(CachedChain cached) =>
         new AccountChainLookup.Found(cached.Chain, cached.State, true) { FetchedAt = cached.FetchedAt };

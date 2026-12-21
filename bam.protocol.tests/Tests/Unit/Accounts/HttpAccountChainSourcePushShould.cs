@@ -672,6 +672,34 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void TreatAChainConfirmedAfterNowAsStale()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9, has its clock set back 48 hours, and finds the repository down (bam.protocol#280)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => null);
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromHours(-48));
+                AccountChainLookup backwards = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new BackwardsOutcome(backwards, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<BackwardsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the cached chain isn't served as fresh: the repository was asked ({outcome.Requests} requests)", outcome.Requests == 2);
+                because.ItsTrue($"and with it down, a chain confirmed after now is too stale to stand in ({outcome.Backwards})", outcome.Backwards is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
@@ -926,6 +954,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     private sealed record UndecidedOutcome(AccountChainLookup Judged, bool PolicyRefused, AccountChainLookup Offline);
 
     private sealed record ChangingOutcome(AccountChainLookup Judged, int Replaced, AccountChainLookup Offline);
+
+    private sealed record BackwardsOutcome(AccountChainLookup Backwards, int Requests);
 
     private sealed record ShortReplayOutcome(AccountChainLookup Within, AccountChainLookup Past, int Requests);
 

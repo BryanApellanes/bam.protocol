@@ -148,7 +148,8 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
 - When neither answers, the reader uses the chain it holds now if it reaches the seq and the repository
   or the home domain confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
   a host may remove the limit). It can't see a removal made since then (Q13), and the limit bounds how
-  long an outage can hide one. With no such chain the answer is *unavailable*, which a verifier reads as
+  long an outage can hide one. A chain confirmed later than the reader's clock now reads (the clock moved
+  back) has no known age, so it is neither fresh nor within the limit (bam.protocol#280). With no such chain the answer is *unavailable*, which a verifier reads as
   unverified, never as valid.
 - The same limit applies when a source answers with an older chain than the one held (a lagging
   repository, or a home domain restored from a backup; `Behind` in step 8): the reader answers with the chain
