@@ -9,7 +9,9 @@ namespace Bam.Protocol.Sealed;
 /// <summary>
 /// Seals and opens single frames (spec/sealed-frames.md sections 5 and 7). It keeps no state: the caller supplies the
 /// key, the direction and the sequence number, and <see cref="SealedChannel"/> keeps those for a live session. Both
-/// the client and the host use this one definition of the nonce and the associated data.
+/// the client and the host use this one definition of the nonce and the associated data. Section 7 check 1 (the
+/// session belongs to this actor and hasn't reached <c>expires</c>) is the caller's: the host's session store and
+/// the client's session own it.
 /// </summary>
 public static class SealedFrameCodec
 {
@@ -29,6 +31,9 @@ public static class SealedFrameCodec
     public const ulong FrameLimit = SequenceNonce.SessionFrameLimit;
 
     /// <summary>Seals one frame.</summary>
+    /// <remarks>Never call this with a live session's keys: only <see cref="SealedChannel"/> seals live frames, because
+    /// it alone spends each sequence number once under a lock. A number sealed twice under one key reuses a GCM nonce.
+    /// This is public for vectors and tests.</remarks>
     /// <param name="key">The key for <paramref name="direction"/>.</param>
     /// <param name="sessionId">The session id.</param>
     /// <param name="direction">Who is sending.</param>

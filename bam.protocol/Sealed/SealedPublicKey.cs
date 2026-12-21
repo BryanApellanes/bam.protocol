@@ -65,7 +65,8 @@ public static class SealedPublicKey
         return true;
     }
 
-    private static bool IsAccepted(byte[] spki)
+    /// <summary>True when the SubjectPublicKeyInfo is the accepted form: named-curve, uncompressed, on P-256.</summary>
+    internal static bool IsAccepted(byte[] spki)
     {
         if (spki.Length != Length || !spki.AsSpan(0, Prefix.Length).SequenceEqual(Prefix) || spki[Prefix.Length] != 0x04)
         {
