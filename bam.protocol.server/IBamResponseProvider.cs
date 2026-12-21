@@ -11,11 +11,4 @@ public interface IBamResponseProvider
     /// <param name="initialization">The initialization context.</param>
     /// <returns>The created response.</returns>
     IBamResponse CreateResponse(BamServerInitializationContext initialization);
-
-    /// <summary>
-    /// Creates a response for a fully initialized server context.
-    /// </summary>
-    /// <param name="serverContext">The server context.</param>
-    /// <returns>The created response.</returns>
-    IBamResponse CreateResponse(IBamServerContext serverContext);
 }

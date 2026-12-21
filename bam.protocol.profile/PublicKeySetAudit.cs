@@ -58,6 +58,31 @@ public class PublicKeySetAudit : IPublicKeySetAudit
     }
 
     /// <inheritdoc />
+    public IReadOnlyList<PublicKeySetCaseVariantGroup> FindCaseVariants()
+    {
+        List<PublicKeySetData> rows = Repository.RetrieveAll<PublicKeySetData>().Where(keySet => keySet.KeySetHandle != null).ToList();
+        HashSet<string> activeHandles = new HashSet<string>(rows.Where(keySet => keySet.RevokedUtc == null).Select(keySet => keySet.KeySetHandle), StringComparer.Ordinal);
+        // A handle with no active row still claims itself when its governing revocation binds a successor, and an
+        // active case variant would lock that successor out of registering, so it is reported too.
+        IEnumerable<PublicKeySetData> reserved = rows
+            .Where(keySet => keySet.RevokedUtc != null && !activeHandles.Contains(keySet.KeySetHandle))
+            .Select(keySet => keySet.KeySetHandle)
+            .Distinct(StringComparer.Ordinal)
+            .Select(handle => PublicKeySetRegistrar.FindGoverningTombstone(handle, () => rows))
+            .Where(governing => governing?.AuthorizedSuccessorFingerprint != null)
+            .Select(governing => governing!);
+        return rows
+            .Where(keySet => keySet.RevokedUtc == null)
+            .Concat(reserved)
+            .GroupBy(keySet => keySet.KeySetHandle.ToLowerInvariant(), StringComparer.Ordinal)
+            .Where(group => group.Select(keySet => keySet.KeySetHandle).Distinct(StringComparer.Ordinal).Count() > 1)
+            .Select(group => new PublicKeySetCaseVariantGroup(group.Key,
+                group.OrderBy(keySet => keySet.KeySetHandle, StringComparer.Ordinal).ThenBy(keySet => keySet.Created).ToList()))
+            .OrderBy(group => group.FoldedHandle, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <inheritdoc />
     public PublicKeySetRepairResult Repair(PublicKeySetDuplicateReport report)
     {
         ArgumentNullException.ThrowIfNull(report);

@@ -25,6 +25,11 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
                 KeysFile keys = Vectors.Read<KeysFile>("keys.json");
                 SealedSessionFile file = Vectors.Read<SealedSessionFile>("sealed-session.json");
                 List<string> failures = new List<string>();
+                if (file.TranscriptTag != SealedSessionTranscript.Tag)
+                {
+                    failures.Add($"the transcript tag is {SealedSessionTranscript.Tag}, the vectors say {file.TranscriptTag}");
+                }
+
                 int count = 0;
                 foreach (SealedSessionCase session in file.Cases)
                 {
@@ -218,7 +223,7 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
     private sealed record VectorOutcome(int Checked, string Failures);
 }
 
-internal sealed record SealedSessionFile(IReadOnlyList<SealedSessionCase> Cases, IReadOnlyList<RefusedSession> Refused);
+internal sealed record SealedSessionFile(string TranscriptTag, IReadOnlyList<SealedSessionCase> Cases, IReadOnlyList<RefusedSession> Refused);
 
 internal sealed record SealedSessionCase(
     string Name, string Audience, string ActorKeyFingerprint, string SessionId, string ClientPrivateScalarHex, string ClientPublicKey,

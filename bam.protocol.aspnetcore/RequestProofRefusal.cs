@@ -6,7 +6,8 @@ namespace Bam.Protocol.AspNetCore;
 /// <summary>
 /// Turns a refused <see cref="RequestProofResult"/> into the HTTP answer, in one place, so every caller of
 /// <see cref="RequestProofEvaluator"/> in this library answers the same way: 401 for a proof that is itself
-/// unacceptable; 503 with <c>Retry-After</c> when the host could not check it (a nonce-store outage) or could not
+/// unacceptable; 413 with <see cref="ActorAuthenticationMiddleware.BodyTooLargeMessage"/> when the body is over the
+/// limit, the answer the middleware gives when it sees the size first (bam.protocol#176); 503 with <c>Retry-After</c> when the host could not check it (a nonce-store outage) or could not
 /// record it (the store is full); and 429 with <c>Retry-After</c> when one signing key is over its own nonce
 /// quota. A proof in a version the host does not accept is a 401 that also lists the accepted versions in
 /// <c>Bam-Proof-Versions</c> (bam.protocol#112). Without the distinction a client reads an outage as "my key is bad" and a 401-rate alert reads it as an
@@ -19,7 +20,7 @@ public static class RequestProofRefusal
     /// <summary>The status code a refused proof is answered with.</summary>
     /// <param name="result">The evaluator's outcome; must be a failure.</param>
     /// <returns>
-    /// 429 for <see cref="RequestProofFailure.KeyQuota"/>, 503 for <see cref="RequestProofFailure.Unavailable"/> and
+    /// 413 for <see cref="RequestProofFailure.BodyTooLarge"/>, 429 for <see cref="RequestProofFailure.KeyQuota"/>, 503 for <see cref="RequestProofFailure.Unavailable"/> and
     /// <see cref="RequestProofFailure.Capacity"/>, otherwise 401.
     /// </returns>
     /// <exception cref="ArgumentException"><paramref name="result"/> is a success.</exception>
@@ -33,6 +34,8 @@ public static class RequestProofRefusal
 
         switch (result.Failure)
         {
+            case RequestProofFailure.BodyTooLarge:
+                return StatusCodes.Status413PayloadTooLarge;
             case RequestProofFailure.KeyQuota:
                 return StatusCodes.Status429TooManyRequests;
             case RequestProofFailure.Unavailable:
@@ -72,6 +75,13 @@ public static class RequestProofRefusal
         {
             // Diagnosis only: clients never retry at a lower version because of it (bam.protocol#112).
             http.Response.Headers[CanonicalRequest.AcceptedVersionsHeader] = string.Join(", ", options.ProofVersionsInEffect().Select(v => v.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (result.Failure == RequestProofFailure.BodyTooLarge)
+        {
+            // The same plain answer the middleware gives for an over-limit body, so a client sees one 413 whichever
+            // layer met the size first. The reason, which names the configured limit, is for the host's log.
+            return Results.Text(ActorAuthenticationMiddleware.BodyTooLargeMessage, "text/plain", statusCode: status);
         }
 
         return Results.Problem(detail: result.Reason ?? "Request proof failed.", statusCode: status);

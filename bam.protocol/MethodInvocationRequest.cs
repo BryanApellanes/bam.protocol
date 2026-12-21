@@ -68,17 +68,16 @@ public class MethodInvocationRequest : IInvocationRequest
     /// <param name="methodName">The name of the method to invoke.</param>
     /// <param name="arguments">The arguments to pass to the method.</param>
     /// <returns>A new <see cref="MethodInvocationRequest"/> instance.</returns>
+    /// <exception cref="OperationResolutionException">Thrown when the method is missing or its name is overloaded.</exception>
     public static MethodInvocationRequest For(object instance, string methodName, params object[] arguments)
     {
         Args.ThrowIfNull(instance, nameof(instance));
-        Type type = instance.GetType();
-        MethodInfo? methodInfo = type.GetMethod(methodName);
-        Args.ThrowIfNull(methodInfo, nameof(methodInfo));
+        MethodInfo methodInfo = Protocol.OperationIdentifier.ResolveMethod(instance.GetType(), methodName);
 
-        string operationIdentifier = Protocol.OperationIdentifier.For(methodInfo!);
+        string operationIdentifier = Protocol.OperationIdentifier.For(methodInfo);
         return new MethodInvocationRequest(instance, operationIdentifier)
         {
-            Arguments = Argument.ForValues(methodInfo!, arguments)
+            Arguments = Argument.ForValues(methodInfo, arguments)
         };
     }
 
@@ -101,9 +100,10 @@ public class MethodInvocationRequest : IInvocationRequest
     /// <param name="methodName">The name of the method to invoke.</param>
     /// <param name="arguments">The arguments to pass to the method.</param>
     /// <returns>A new <see cref="MethodInvocationRequest"/> instance.</returns>
+    /// <exception cref="OperationResolutionException">Thrown when the method is missing or its name is overloaded.</exception>
     public static MethodInvocationRequest For(Type type, string methodName, params object[] arguments)
     {
-        return For(type.GetMethod(methodName)!, arguments);
+        return For(Protocol.OperationIdentifier.ResolveMethod(type, methodName), arguments);
     }
 
     /// <summary>

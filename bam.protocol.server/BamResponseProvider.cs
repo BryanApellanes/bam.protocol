@@ -43,54 +43,56 @@ public abstract class BamResponseProvider : IBamResponseProvider
 
 
     /// <summary>
-    /// Creates a response for the specified server context based on the authorization access level.
+    /// Creates the response for a successfully initialized request from its authorization access level. The
+    /// initialization travels with the call, never through provider state: one provider answers every request a
+    /// server handles, concurrently (bam.protocol#227).
     /// </summary>
-    /// <param name="serverContext">The server context to create a response for.</param>
+    /// <param name="initialization">The request's initialization context; its server context carries the access level.</param>
     /// <returns>The created response.</returns>
-    public IBamResponse CreateResponse(IBamServerContext serverContext)
+    protected IBamResponse CreateAccessResponse(BamServerInitializationContext initialization)
     {
-        switch (serverContext.AuthorizationCalculation.Access)
+        switch (initialization.ServerContext.AuthorizationCalculation.Access)
         {
             case BamAccess.Read:
-                return CreateReadResponse(serverContext);
+                return CreateReadResponse(initialization);
             case BamAccess.Execute:
-                return CreateExecuteResponse(serverContext);
+                return CreateExecuteResponse(initialization);
             case BamAccess.Write:
-                return CreateWriteResponse(serverContext);
+                return CreateWriteResponse(initialization);
             default:
             case BamAccess.Denied:
-                LogAccessDenied(serverContext);
-                return CreateDeniedResponse(serverContext);
+                LogAccessDenied(initialization.ServerContext);
+                return CreateDeniedResponse(initialization);
         }
     }
 
     /// <summary>
     /// Creates a response for a denied access request.
     /// </summary>
-    /// <param name="serverContext">The server context for the denied request.</param>
+    /// <param name="initialization">The initialization context of the denied request.</param>
     /// <returns>The denied response.</returns>
-    public abstract IBamResponse CreateDeniedResponse(IBamServerContext serverContext);
+    public abstract IBamResponse CreateDeniedResponse(BamServerInitializationContext initialization);
 
     /// <summary>
     /// Creates a response for a read access request.
     /// </summary>
-    /// <param name="serverContext">The server context for the read request.</param>
+    /// <param name="initialization">The initialization context of the read request.</param>
     /// <returns>The read response.</returns>
-    public abstract IBamResponse CreateReadResponse(IBamServerContext serverContext);
+    public abstract IBamResponse CreateReadResponse(BamServerInitializationContext initialization);
 
     /// <summary>
     /// Creates a response for an execute access request.
     /// </summary>
-    /// <param name="serverContext">The server context for the execute request.</param>
+    /// <param name="initialization">The initialization context of the execute request.</param>
     /// <returns>The execute response.</returns>
-    public abstract IBamResponse CreateExecuteResponse(IBamServerContext serverContext);
+    public abstract IBamResponse CreateExecuteResponse(BamServerInitializationContext initialization);
 
     /// <summary>
     /// Creates a response for a write access request.
     /// </summary>
-    /// <param name="serverContext">The server context for the write request.</param>
+    /// <param name="initialization">The initialization context of the write request.</param>
     /// <returns>The write response.</returns>
-    public abstract IBamResponse CreateWriteResponse(IBamServerContext serverContext);
+    public abstract IBamResponse CreateWriteResponse(BamServerInitializationContext initialization);
 
     /// <summary>
     /// Logs information when access is denied for a request.

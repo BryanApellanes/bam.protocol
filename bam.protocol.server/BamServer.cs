@@ -16,7 +16,7 @@ namespace Bam.Protocol.Server
     /// </summary>
     public class BamServer: Loggable, IAsyncManagedServer, IConfigurable, IDisposable
     {
-        private bool _stopRequested;
+        private volatile bool _stopRequested;
         
         /// <summary>
         /// The default HTTP port.
@@ -300,36 +300,87 @@ namespace Bam.Protocol.Server
         }
         
         /// <summary>
-        /// Starts the server, initializing HTTP, TCP, and UDP listeners.
+        /// Starts the server: binds the HTTP, TCP and UDP listeners in turn, synchronously, then serves them.
+        /// <see cref="Started"/> fires only when every listener bound.
         /// </summary>
+        /// <exception cref="BamServerStartException">A listener didn't bind, for example because its port is in use. Any
+        /// listener that had bound is closed first, <see cref="StartExceptionThrown"/> and <see cref="ServerStartException"/>
+        /// fire, and <see cref="LastExceptionMessage"/> names the listener and the cause (bam.protocol#205).</exception>
         public void Start()
         {
+            FireEvent(Starting);
+            LastExceptionMessage = null!;
+            HttpServer? httpServer = null;
+            TcpListener? tcpListener = null;
+            UdpClient? udpClient = null;
+            string binding = "nothing";
             try
             {
-                FireEvent(Starting);
-                try
+                if (Options.EnableHttpListener)
                 {
-                    if (Options.EnableHttpListener)
-                    {
-                        HttpServer = new HttpServer(HandleHttpRequests);
-                        HttpServer.Start(HttpHostBinding);
-                    }
-                    TcpListener = new TcpListener(TcpIPAddress, TcpPort);
-                    TcpListener.Start();
-                    Task.Run(HandleTcpRequests);
-                    Task.Run(HandleUdpRequests);
+                    binding = $"HTTP {HttpHostBinding}";
+                    httpServer = new HttpServer(HandleHttpRequests);
+                    httpServer.Start(HttpHostBinding);
                 }
-                catch (Exception ex)
-                {
-                    LastExceptionMessage = ex.Message;
-                    FireEvent(StartExceptionThrown, new ErrorEventArgs(ex));
-                }
-                FireEvent(Started);
+
+                binding = $"TCP {TcpIPAddress}:{TcpPort}";
+                tcpListener = new TcpListener(TcpIPAddress, TcpPort);
+                tcpListener.Start();
+                binding = $"UDP {UdpIPAddress}:{UdpPort}";
+                udpClient = new UdpClient(new IPEndPoint(UdpIPAddress, UdpPort));
             }
             catch (Exception ex)
             {
-                LastExceptionMessage = ex.Message;
+                // Close only what this call bound: a second Start on a running server must leave it running.
+                LastExceptionMessage = $"{binding}: {ex.Message}";
+                CloseListeners(httpServer, tcpListener, udpClient);
+                FireEvent(StartExceptionThrown, new ErrorEventArgs(ex));
                 FireEvent(ServerStartException, new ErrorEventArgs(ex));
+                throw new BamServerStartException(ServerName, $"couldn't bind {binding}", ex);
+            }
+
+            HttpServer = httpServer!;
+            TcpListener = tcpListener;
+            UdpClient = udpClient;
+            // A server stopped and started again serves again (bam.protocol#212). Each loop is handed the listener this
+            // call bound, so a loop left over from before the stop can't pick up the new one.
+            _stopRequested = false;
+            Task.Run(() => HandleTcpRequests(tcpListener));
+            Task.Run(() => HandleUdpRequests(udpClient));
+            FireEvent(Started);
+        }
+
+        /// <summary>
+        /// Closes the listeners one call to <see cref="Start"/> bound before it failed, without firing
+        /// <see cref="Stopping"/> or <see cref="Stopped"/>: that start never happened.
+        /// </summary>
+        private void CloseListeners(HttpServer? httpServer, TcpListener? tcpListener, UdpClient? udpClient)
+        {
+            try
+            {
+                udpClient?.Close();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Exception closing the UDP listener after a failed start ({0})", ServerName, ex);
+            }
+
+            try
+            {
+                tcpListener?.Stop();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Exception closing the TCP listener after a failed start ({0})", ServerName, ex);
+            }
+
+            try
+            {
+                httpServer?.Stop();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Exception closing the HTTP listener after a failed start ({0})", ServerName, ex);
             }
         }
 
@@ -338,12 +389,34 @@ namespace Bam.Protocol.Server
         protected UdpClient UdpClient { get; set; } = null!;
         protected ILogger Logger { get; set; } = null!;
 
+        /// <summary>
+        /// The body of the 500 response an HTTP request that threw gets: fixed text and a correlation id, never the
+        /// exception's message, which can carry paths, connection details or internal state (bam.protocol#213). The
+        /// exception is logged with the same correlation id and raised through <see cref="RequestExceptionThrown"/>.
+        /// </summary>
+        /// <param name="correlationId">The id from <see cref="NewCorrelationId"/>.</param>
+        /// <returns>The response body.</returns>
+        public static string InternalErrorBody(string correlationId)
+        {
+            return $"Internal server error (CorrelationId={correlationId})";
+        }
+
+        /// <summary>
+        /// A correlation id for a client-facing error: 16 random bytes from a CSPRNG, as hex. Unlike the request's
+        /// <see cref="Cuid"/>, it encodes no process id, host, clock or counter (bam.protocol#225 security review).
+        /// </summary>
+        /// <returns>32 lowercase hex characters.</returns>
+        public static string NewCorrelationId()
+        {
+            return Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        }
+
         protected void HandleHttpRequests(HttpListenerContext listenerContext)
         {
+            string? requestId = null;
             try
             {
-                string requestId = Cuid.Generate();
-
+                requestId = Cuid.Generate();
                 FireEvent(HttpRequestReceived, new BamServerEventArgs() { Server = this });
                 
                 FireEvent(CreateContextStarted, new BamServerEventArgs() { Server = this });
@@ -366,10 +439,20 @@ namespace Bam.Protocol.Server
             {
                 LastExceptionMessage = ex.Message;
                 FireEvent(RequestExceptionThrown, new ErrorEventArgs(ex));
+                string correlationId = NewCorrelationId();
+                try
+                {
+                    Logger?.AddEntry("Error processing http request (CorrelationId={0}, RequestId={1}): {2}", ex, correlationId, requestId ?? "none", ex.Message);
+                }
+                catch
+                {
+                    // A logger that throws must not stop the client getting its 500.
+                }
+
                 try
                 {
                     listenerContext.Response.StatusCode = 500;
-                    listenerContext.Response.OutputStream.Write(Encoding.UTF8.GetBytes(ex.Message));
+                    listenerContext.Response.OutputStream.Write(Encoding.UTF8.GetBytes(InternalErrorBody(correlationId)));
                     listenerContext.Response.Close();
                 }
                 catch (Exception innerEx)
@@ -379,13 +462,27 @@ namespace Bam.Protocol.Server
             }
         }
 
-        protected void HandleUdpRequests()
+        /// <summary>
+        /// Receives datagrams on <paramref name="udpClient"/> until <see cref="Stop"/> is called or the client is closed.
+        /// </summary>
+        /// <param name="udpClient">The client one call to <see cref="Start"/> bound.</param>
+        protected void HandleUdpRequests(UdpClient udpClient)
         {
-            UdpClient = new UdpClient(UdpPort);
+            // Start binds the client, at UdpIPAddress, before Started fires (bam.protocol#205).
             IPEndPoint groupEndpoint = new IPEndPoint(UdpIPAddress, UdpPort);
-            while (UdpClient != null && !_stopRequested)
+            while (!_stopRequested)
             {
-                byte[] data = UdpClient.Receive(ref groupEndpoint);
+                byte[] data;
+                try
+                {
+                    data = udpClient.Receive(ref groupEndpoint);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException || (ex is SocketException && (_stopRequested || !ReferenceEquals(udpClient, UdpClient))))
+                {
+                    // Stop closed the client, maybe before a later Start bound another.
+                    return;
+                }
+
                 Task.Run(() =>
                 {
                     string requestId = Cuid.Generate();
@@ -404,11 +501,26 @@ namespace Bam.Protocol.Server
             }
         }
         
-        protected virtual void HandleTcpRequests()
+        /// <summary>
+        /// Accepts connections on <paramref name="tcpListener"/> until <see cref="Stop"/> is called or the listener is
+        /// stopped.
+        /// </summary>
+        /// <param name="tcpListener">The listener one call to <see cref="Start"/> bound.</param>
+        protected virtual void HandleTcpRequests(TcpListener tcpListener)
         {
-            while (TcpListener != null && !_stopRequested)
+            while (!_stopRequested)
             {
-                TcpClient client = TcpListener.AcceptTcpClient();
+                TcpClient client;
+                try
+                {
+                    client = tcpListener.AcceptTcpClient();
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException || ex is InvalidOperationException || (ex is SocketException && (_stopRequested || !ReferenceEquals(tcpListener, TcpListener))))
+                {
+                    // Stop stopped the listener, maybe before a later Start bound another.
+                    return;
+                }
+
                 Task.Run(() =>
                 {
                     string requestId = Cuid.Generate();

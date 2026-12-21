@@ -1,6 +1,7 @@
 using System.Net;
 using Bam.DependencyInjection;
 using Bam.Services;
+using Bam.Server;
 
 namespace Bam.Protocol.Server;
 
@@ -38,6 +39,18 @@ public class BamServerBuilder
     public BamServerBuilder TcpPort(int port)
     {
         _options.TcpPort = port;
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the HTTP port for the server, binding <c>http://localhost:{port}</c>.
+    /// </summary>
+    /// <param name="port">The HTTP port number.</param>
+    /// <returns>This builder for fluent chaining.</returns>
+    public BamServerBuilder HttpPort(int port)
+    {
+        _options.HttpPort = port;
+        _options.HttpHostBinding = new HostBinding(port);
         return this;
     }
 

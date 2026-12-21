@@ -59,6 +59,75 @@ public class PublicKeySetAuditShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void ReportCaseVariantHandlesWithoutCountingThemAsDuplicates()
+    {
+        AuditFixture fixture = CreateFixture(nameof(ReportCaseVariantHandlesWithoutCountingThemAsDuplicates));
+        DateTime baseline = DateTime.UtcNow;
+
+        When.A<PublicKeySetAudit>("audits a store holding alice, Alice, bob, and a revoked BOB",
+            () => fixture.Audit,
+            (audit) =>
+            {
+                PlantKeySet(fixture.Repository, "alice", "material-a", baseline);
+                PlantKeySet(fixture.Repository, "Alice", "material-b", baseline.AddSeconds(1));
+                PlantKeySet(fixture.Repository, "bob", "material-c", baseline);
+                PublicKeySetData revoked = PlantKeySet(fixture.Repository, "BOB", "material-d", baseline);
+                revoked.RevokedUtc = baseline;
+                fixture.Repository.Update(revoked);
+
+                IReadOnlyList<PublicKeySetCaseVariantGroup> groups = audit.FindCaseVariants();
+                return new CaseVariantReportOutcome(
+                    groups.Select(group => group.FoldedHandle + ":" + string.Join(",", group.KeySets.Select(keySet => keySet.KeySetHandle))).ToArray(),
+                    audit.FindDuplicates().HasDuplicates);
+            })
+        .TheTest
+        .ShouldPass<CaseVariantReportOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"one group: alice with Alice then alice ({string.Join(" | ", outcome.Groups)})", outcome.Groups.SequenceEqual(new[] { "alice:Alice,alice" }));
+            because.ItsFalse("case variants are not duplicates, so repair leaves them", outcome.HasDuplicates);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReportAnActiveCaseVariantOfAHandleReservedForASuccessor()
+    {
+        AuditFixture fixture = CreateFixture(nameof(ReportAnActiveCaseVariantOfAHandleReservedForASuccessor));
+        DateTime baseline = DateTime.UtcNow;
+
+        When.A<PublicKeySetAudit>("audits a store holding active bound with a successor-bound tombstone for Bound, and active free with an unbound tombstone for Free",
+            () => fixture.Audit,
+            (audit) =>
+            {
+                PlantKeySet(fixture.Repository, "bound", "material-a", baseline);
+                PublicKeySetData reserved = PlantKeySet(fixture.Repository, "Bound", "material-b", baseline);
+                reserved.RevokedUtc = baseline;
+                reserved.RevokedBy = "admin";
+                reserved.AuthorizedSuccessorFingerprint = "successor-fingerprint";
+                fixture.Repository.Update(reserved);
+                PlantKeySet(fixture.Repository, "free", "material-c", baseline);
+                PublicKeySetData freed = PlantKeySet(fixture.Repository, "Free", "material-d", baseline);
+                freed.RevokedUtc = baseline;
+                freed.RevokedBy = "admin";
+                fixture.Repository.Update(freed);
+
+                IReadOnlyList<PublicKeySetCaseVariantGroup> groups = audit.FindCaseVariants();
+                return new CaseVariantReportOutcome(
+                    groups.Select(group => group.FoldedHandle + ":" + string.Join(",", group.KeySets.Select(keySet => keySet.KeySetHandle + (keySet.RevokedUtc == null ? "" : "(reserved)")))).ToArray(),
+                    audit.FindDuplicates().HasDuplicates);
+            })
+        .TheTest
+        .ShouldPass<CaseVariantReportOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"bound is reported against the reserved Bound, whose successor it would lock out; free is not ({string.Join(" | ", outcome.Groups)})",
+                outcome.Groups.SequenceEqual(new[] { "bound:Bound(reserved),bound" }));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void ReportCleanStoreAsHavingNoDuplicates()
     {
         AuditFixture fixture = CreateFixture(nameof(ReportCleanStoreAsHavingNoDuplicates));
@@ -244,6 +313,8 @@ public class PublicKeySetAuditShould : UnitTestMenuContainer
     }
 
     private sealed record RestampOutcome(string LegacyStamp, string? Restamped, int StampedFirstPass, int StampedSecondPass);
+
+    private sealed record CaseVariantReportOutcome(string[] Groups, bool HasDuplicates);
 
     private sealed record CleanStoreOutcome(bool HasDuplicates, int HandleGroupCount, int MaterialGroupCount);
 

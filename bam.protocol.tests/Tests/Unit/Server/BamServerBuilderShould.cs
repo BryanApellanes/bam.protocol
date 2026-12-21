@@ -1,3 +1,4 @@
+using Bam.Server;
 using Bam.Protocol.Server;
 using System.Net;
 using Bam.Test;
@@ -51,6 +52,22 @@ public class BamServerBuilderShould : UnitTestMenuContainer
             because.ItsTrue("TcpIPAddress equals expected", IPAddress.Parse(tcpIpAddress).ToString().Equals(info.TcpIPAddress));
             because.ItsTrue("UdpIPAddress equals expected", IPAddress.Parse(udpIpAddress).ToString().Equals(info.UdpIPAddress));
             because.ItsTrue("HttpHostBinding equals expected", server.HttpHostBinding.Equals(info.HttpHostBinding));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SetTheHttpPortAndItsHostBinding()
+    {
+        int httpPort = RandomNumber.Between(20000, 30000);
+        When.A<BamServerBuilder>("builds a server with an HTTP port",
+            () => new BamServerBuilder().HttpPort(httpPort),
+            (builder) => builder.Build().HttpHostBinding)
+        .TheTest
+        .ShouldPass<HostBinding>((because, binding) =>
+        {
+            because.ItsTrue($"the HTTP binding is http://localhost:{httpPort} ({binding})", binding.ToString() == $"http://localhost:{httpPort}");
         })
         .SoBeHappy()
         .UnlessItFailed();

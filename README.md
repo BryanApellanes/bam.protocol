@@ -12,7 +12,7 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 
 ## Wire specification
 
-[`spec/actor-auth.md`](spec/actor-auth.md) describes the actor-auth wire exactly enough to write a client in another language, and [`spec/vectors/`](spec/vectors/README.md) holds the known-answer vectors every implementation is tested against. [`spec/sealed-frames.md`](spec/sealed-frames.md) is the draft of the encrypted channel that goes on top of it; no host implements it yet.
+[`spec/actor-auth.md`](spec/actor-auth.md) describes the actor-auth wire exactly enough to write a client in another language, and [`spec/vectors/`](spec/vectors/README.md) holds the known-answer vectors every implementation is tested against. [`spec/sealed-frames.md`](spec/sealed-frames.md) specifies the encrypted channel that goes on top of it; no host implements it yet.
 
 ## Key Classes
 
@@ -46,6 +46,13 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 | `BamClientProtocols` | Enum: `Http`, `Tcp`, `Udp`. |
 | `SecretExchange` | Legacy secret exchange via AES-encrypted cipher (deprecated). |
 | `ISecretExchange` | Deprecated interface for AES-based secret sharing between server and client. |
+| `AccountChainRef` / `AccountChainRefCodec` | The `chainRef` X.509 extension: which account key chain entry listed a certificate's key (`spec/account-key-chain.md`, "chainRef"). `AccountKeyState.ResolveChainRef` checks one against a verified chain. |
+| `KeyHistoryDocument` / `KeyHistoryDocumentCodec` | An account's published key history at one level: the chain's envelopes plus a display projection of every key's status (`spec/key-history.md`, bam.protocol#124). |
+| `KeyHistoryProjection` | Builds a `KeyHistoryDocument` from a verified chain; `Agrees` checks a received document against the projection of its own envelopes. |
+| `HttpAccountChainSource` / `RepositoryLevel` | Reads documents from a level's key repository, re-verifies them from genesis, refuses another level, a disagreeing projection or a rewound chain, and caches by `chainRef` seq and `ETag`. Registered with `AddAccountChainSource(level)`. |
+| `IAccountKeyChainSource` | Where a verifier gets an account's chain (`Bam.Protocol.ContentSignatures`; moved from socialkeyinfrastructure.io's library). |
+| `IOidProvider` / `OidProvider` / `PenOidProvider` | OIDs under an IANA private enterprise number: `GetIdentifier(arcs)` gives `1.3.6.1.4.1.<PEN>.<arcs>`. Namespace `Bam.Protocol.Profile`. |
+| `ThreeHeadzPen` / `ThreeHeadzPenOidProvider` | The Three Headz PEN (64015) and its provider. Every bam OID is registered in `spec/oids.md`. |
 
 ## Dependencies
 
@@ -58,7 +65,7 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 - `bam.storage.encryption` -- Encrypted storage abstractions
 
 ### Package References
-None (relies entirely on project references and .NET 10 SDK).
+- `BouncyCastle.Cryptography` -- `OidProvider.GetObjectIdentifier` returns its `DerObjectIdentifier`. Pinned to the version `bam.encryption` uses.
 
 ## Usage Examples
 
@@ -120,6 +127,42 @@ public class OrderService
     public void PlaceOrder(Order order) { ... } // Inherits class-level Write access
 }
 ```
+
+### Hosting actor authentication with persistent stores
+
+An ASP.NET host that serves enrollment, tokens and `/invoke` composes its durable state with one call and bridges it with
+another (bam.protocol#140):
+
+```csharp
+ActorAuthenticationOptions actorOptions = builder.Configuration.GetSection("ActorAuth").Get<ActorAuthenticationOptions>()!;
+ServiceRegistry actorStores = new ServiceRegistry().AddPersistentActorStores(
+    new ActorStoreOptions { DataRoot = "/data/actor", ServerName = "www.example.com", AdmitConfirmedActors = true },
+    actorOptions);
+builder.Services.AddActorAuthentication(actorStores);
+builder.Services.AddBamInvocation(webServices, new BamInvocationOptions { InvocableTypes = new[] { typeof(MyService) } });
+
+app.UseRouting();
+app.UseActorAuthentication();
+app.MapActorEnrollment();   // /actor/register|challenge|confirm
+app.MapActorToken();        // /actor/token
+app.MapBamInvocation();     // /invoke
+```
+
+Everything persists under `DataRoot`:
+- `keys/`: the stores' AES key, HMAC keys and the server signing key;
+- `keys/private/`: the issuer's private keys;
+- `profile/`: key sets, profiles, pending challenges and confirmations.
+
+Back the directory up as one unit: the stores are unreadable without their keys. With `AdmitConfirmedActors`, an actor is
+admitted once `/actor/confirm` succeeds, and only with the ECC key it held then (`ConfirmedActorAdmission`). That is
+open enrollment gated on proof of possession: registration and confirmation are anonymous. It replaces the configured
+admission, so `OpenEnrollment` has no effect, and composing throws if `ActorAuth:AdmittedHandles` lists any handle. An
+allowlist host leaves it off. An `IActorAdmission` or `IRequestProofNonceStore` the host registers in the registry first
+is kept.
+
+Request-proof nonces are held in memory (`MemoryRequestProofNonceStore`), not under `DataRoot`. After a restart, a proof
+captured just before it can be replayed until it passes `RequestProofMaxAge`. Register a shared `IRequestProofNonceStore`
+first to keep replay protection across restarts (bam.protocol#145).
 
 ## Known Gaps / Not Yet Implemented
 
