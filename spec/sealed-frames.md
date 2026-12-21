@@ -214,16 +214,19 @@ Content-Type: application/bam-sealed+json
   fingerprint (`kfp`) is the session's. A frame for another actor's session is refused, the same way
   as a frame for a session id the host doesn't know.
 - Once the host has opened a request's frame, every answer to that request is sealed, whatever
-  its status: the next `s2c` frame or frames of the session, as one frame with
+  its status, unless the session ends first (see "A session that ends mid-answer"): the next `s2c` frame or frames of the session, as one frame with
   `Content-Type: application/bam-sealed+json`, or, for a stream, `text/event-stream` with one frame
   per event in its `data:` line. An error is a sealed problem document
   (`application/problem+json`), not an unsealed one.
-- Only a request refused before its frame opened gets an unsealed answer: a refusal of actor auth
-  (`401`, `403`, `429`, `503`) or a refused frame (`401`, section 7).
-- **One request at a time.** A session carries one request and its answer before the next request:
-  the client sends a request only after the previous answer's `last` frame, and the host refuses a
-  frame that arrives before it has sent that frame (section 7). So the `s2c` frames after request `n`
-  are request `n`'s answer, and an answer can't be passed off as another request's.
+- Apart from that, only a request refused before its frame opened gets an unsealed answer: a refusal
+  of actor auth (`401`, `403`, `429`, `503`) or a refused frame (`401`, section 7). An unsealed `401`
+  never shows that a request wasn't acted on: it may be the end of a session whose request was opened.
+- **One request at a time.** A session carries one request and its answer before the next request.
+  The client's session itself refuses to seal a request until the previous answer's `last` frame has
+  opened, and the host refuses a frame that arrives before it has sent that frame (section 7). So,
+  for a client that keeps this rule, the `s2c` frames after request `n` are request `n`'s answer, and
+  an answer can't be passed off as another request's. The host's check alone doesn't bind them: an
+  in-path party can hold back a request until the host has answered the one before it.
 - **A session that ends mid-answer.** The session can end after the host opened a request's frame and
   before it sealed the answer's `last` frame: another frame arrived, the session reached `expires`,
   the host changed its key, evicted the session or restarted. The host can seal nothing more. A single
@@ -298,9 +301,10 @@ The host keeps its open sessions in one store per host process.
   `Content-Type` (a `200 application/json` included), is a failure, never data: end the session and
   open a new one. Take the outcome from the sealed content type and plaintext, never from the
   status line.
-- Keep one request in flight per session: send the next request only after the previous answer's
-  `last` frame. A second request before then ends the session, so a client that sends in parallel
-  (several `fetch` calls, several threads) opens a separate session for each concurrent stream.
+- Keep one request in flight per session, enforced by the session object itself, not left to its
+  callers: it refuses (fails or queues) a request while the previous answer's `last` frame hasn't
+  opened. This is what binds each answer to its request. A client that sends in parallel (several
+  `fetch` calls, several threads) opens a separate session for each concurrent stream.
 - When an answer is cut short (an unsealed `401`, or a stream with no `last` frame), treat the
   request as possibly acted on, and open a new session.
 - Open a new session when a frame is refused with `401`: the session may have expired, been ended,
