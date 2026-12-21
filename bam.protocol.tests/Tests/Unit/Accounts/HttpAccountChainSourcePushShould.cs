@@ -317,20 +317,19 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     [UnitTest]
     public void CutACachedChainThatNoLongerVerifiesBackToTheEntriesThatDo()
     {
-        When.A<HttpAccountChainSourcePushShould>("caches a settled chain (the settle at seq 4), stops allowing the passkey's relying party, then is served the chain up to seq 3",
+        When.A<HttpAccountChainSourcePushShould>("caches a settled chain (the settle at seq 4), stops allowing the passkey's relying party, then is served the laptop's branch, which forks from what is left at seq 3",
             () => this,
             _ =>
             {
                 using Branches branches = new Branches();
                 using WarningLogger logger = new WarningLogger();
                 AccountChainBuilder held = branches.Held();
-                AccountChainBuilder pushed = branches.Pushed();
                 AccountChainBuilder settled = branches.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(held.Envelopes[3])), branches.Passkey);
                 SwitchedPolicy policy = new SwitchedPolicy(branches.Policy());
                 ManualClock clock = new ManualClock(Start);
                 ScriptedRepository repository = new ScriptedRepository()
                     .Then(_ => KeyHistoryFixture.Json(branches.Document(settled)))
-                    .Then(_ => KeyHistoryFixture.Json(branches.Document(pushed)));
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held)));
                 HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, new DetachedSignatureVerifier(),
                     new HttpAccountChainSourceOptions { RelyingParties = policy }, clock, logger);
                 source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
@@ -342,9 +341,48 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<RepairOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the cached chain is cut back to seq 3, which the fetched chain matches ({outcome.After})", outcome.After is AccountChainLookup.Found { State.HeadSeq: 3, FromCache: false });
+                because.ItsTrue($"the cached chain is cut back to seq 3 and still anchors the account: the laptop's branch is rewound ({outcome.After})", outcome.After is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound, Message: var message } && message.Contains("head 3"));
                 because.ItsTrue($"and the cut is logged as a warning naming the account and seq 4 ({string.Join(" | ", outcome.Warnings)})",
                     outcome.Warnings.Count == 1 && outcome.Warnings[0].Contains(outcome.AccountId) && outcome.Warnings[0].Contains("seq 4"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTheRepositorysETagWhenTheHomeDomainServesTheSameChain()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9 with the repository's ETag, gets the same head 9 from the home domain during an outage, then asks the repository again",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                int repositoryCalls = 0;
+                ScriptedRepository repository = new ScriptedRepository().Then(request =>
+                {
+                    if (KeyHistoryFixture.ToHome(request))
+                    {
+                        return KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9), "\"home9\"");
+                    }
+
+                    repositoryCalls++;
+                    return repositoryCalls == 2 ? KeyHistoryFixture.Status(HttpStatusCode.ServiceUnavailable) : KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9), "\"p9\"");
+                });
+                HttpAccountChainSource source = KeyHistoryFixture.SourceWithHome(repository, clock);
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup viaHome = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                List<SeenRequest> toRepository = repository.Seen.Where(seen => seen.Uri.Host != KeyHistoryFixture.Home.Host).ToList();
+                return new KeptETagOutcome(viaHome, toRepository.Count > 2 ? toRepository[2].IfNoneMatch : null);
+            })
+            .TheTest
+            .ShouldPass<KeptETagOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the home domain's same chain renews the cached one ({outcome.ViaHome})", outcome.ViaHome is AccountChainLookup.Found { State.HeadSeq: 9 } found && found.FetchedAt == Start + TimeSpan.FromMinutes(6));
+                because.ItsTrue($"and the repository is still sent its own ETag, so it can answer 304 ({outcome.NextIfNoneMatch})", outcome.NextIfNoneMatch == "\"p9\"");
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -551,6 +589,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     private sealed record FlipBackOutcome(AccountChainLookup Settled, AccountChainLookup FlippedBack, AccountChainLookup Revalidated, string? IfNoneMatch);
 
     private sealed record RepairOutcome(AccountChainLookup After, List<string> Warnings, string AccountId);
+
+    private sealed record KeptETagOutcome(AccountChainLookup ViaHome, string? NextIfNoneMatch);
 
     private sealed record GateOutcome(bool Entered, bool OtherDone, AccountChainLookup? Other, AccountChainLookup Judged);
 
