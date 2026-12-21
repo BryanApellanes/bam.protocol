@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Bam.Encryption;
@@ -117,6 +118,60 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void VerifyOnlyWithAnAcceptedHostKey()
+    {
+        When.A<SealedFrameVectorsShould>("refuses, without throwing, a signature checked against an off-curve key or a key on another 256-bit curve",
+            (test) =>
+            {
+                KeysFile keys = Vectors.Read<KeysFile>("keys.json");
+                SealedSessionFile file = Vectors.Read<SealedSessionFile>("sealed-session.json");
+                SealedSessionCase good = file.Cases[0];
+                byte[] transcript = SealedSessionTranscript.Build(
+                    good.Audience, good.ActorKeyFingerprint, good.SessionId, good.ClientPublicKey, good.ServerPublicKey, good.Expires);
+                byte[] hostKey = Convert.FromBase64String(keys.Find(good.SigningKey).SpkiNamedCurveBase64);
+                bool control = SealedSessionTranscript.VerifySignature(transcript, good.Signature, hostKey);
+
+                // The off-curve key from the refused list, as raw bytes, so it never passes through TryDecode.
+                RefusedSession offCurve = file.Refused.Single(refused => refused.Name == "a server key that is not on the curve");
+                string offCurveOutcome = Verify(transcript, good.Signature, FromBase64Url(offCurve.ServerPublicKey));
+
+                // A key on brainpoolP256r1 that really did sign the transcript: only the curve check can refuse it.
+                using ECDsa brainpool = ECDsa.Create(ECCurve.NamedCurves.brainpoolP256r1);
+                string brainpoolSignature = Convert.ToBase64String(brainpool.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
+                    .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+                string otherCurveOutcome = Verify(transcript, brainpoolSignature, brainpool.ExportSubjectPublicKeyInfo());
+                return new HostKeyOutcome(control, offCurveOutcome, otherCurveOutcome);
+            })
+            .TheTest
+            .ShouldPass<HostKeyOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the signing key verifies its own signature", outcome.Control);
+                because.ItsTrue($"an off-curve key is refused ({outcome.OffCurve})", outcome.OffCurve == "refused");
+                because.ItsTrue($"a brainpoolP256r1 key is refused even with its own good signature ({outcome.OtherCurve})", outcome.OtherCurve == "refused");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static string Verify(byte[] transcript, string signature, byte[] spki)
+    {
+        try
+        {
+            return SealedSessionTranscript.VerifySignature(transcript, signature, spki) ? "verified" : "refused";
+        }
+        catch (Exception ex)
+        {
+            return "threw " + ex.GetType().Name;
+        }
+    }
+
+    private static byte[] FromBase64Url(string text)
+    {
+        string padded = text.Replace('-', '+').Replace('_', '/');
+        return Convert.FromBase64String(padded.PadRight(padded.Length + ((4 - (padded.Length % 4)) % 4), '='));
+    }
+
+    [UnitTest]
     public void SealEachFrameAsRecorded()
     {
         When.A<SealedFrameVectorsShould>("seals every frame in sealed-frames.json to its ciphertext and JSON, and opens it again",
@@ -221,6 +276,8 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
     }
 
     private sealed record VectorOutcome(int Checked, string Failures);
+
+    private sealed record HostKeyOutcome(bool Control, string OffCurve, string OtherCurve);
 }
 
 internal sealed record SealedSessionFile(string TranscriptTag, IReadOnlyList<SealedSessionCase> Cases, IReadOnlyList<RefusedSession> Refused);
