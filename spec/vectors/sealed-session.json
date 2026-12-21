@@ -124,6 +124,19 @@
       "signature": "MEYCIQDdjLyOw2CX4H5hmR3w6QEYqrfYPMfnEFX8GV8oGxSUJwIhALpArWVnONOnfyjwfpe5EFY_6PXh_JjniyZbrTk6ikk9"
     },
     {
+      "name": "a server key that is not on the curve",
+      "why": "Well encoded, but the point is not on P-256. A receiver checks the point before using it.",
+      "pinnedKey": "server",
+      "audience": "https://api.example.test",
+      "actorKeyFingerprint": "c8449ca1a637dfe26203b4057660ae8c5f2faaa31300501319db1195b581914c",
+      "sessionId": "00112233445566778899aabbccddeeff",
+      "clientPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtWxGdVBqi166J9jjoO2q2Eb26_39jy7jhLPdw4ifez_JddO_MKrzfqte-uggMeREvWkJuaYyGXBdwco_c97WUg",
+      "serverPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIcQs86GrKxnhtMB6LJimphC2AtKCPFmUlSlyEcoNeR3Rue-K6ewwYUj4fjlH544lmETrnAwH36Mxi1OqR-UCvg",
+      "expires": 1790003600,
+      "signingKey": "server",
+      "signature": "MEYCIQDdjLyOw2CX4H5hmR3w6QEYqrfYPMfnEFX8GV8oGxSUJwIhALpArWVnONOnfyjwfpe5EFY_6PXh_JjniyZbrTk6ikk9"
+    },
+    {
       "name": "an empty signature",
       "why": "No signature.",
       "pinnedKey": "server",
