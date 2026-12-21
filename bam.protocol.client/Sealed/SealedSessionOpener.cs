@@ -65,6 +65,11 @@ public sealed partial class SealedSessionOpener : IDisposable
         _decorator = decorator;
         _actorKeyFingerprint = actorKeyFingerprint;
         _audience = CanonicalRequest.CanonicalOrigin(_options.Audience ?? DefaultAudience(host));
+        if (_options.MaximumSessionLifetime <= TimeSpan.Zero)
+        {
+            throw new ArgumentException("The maximum session lifetime must be positive.", nameof(options));
+        }
+
         foreach (string pin in _options.PinnedHostKeys)
         {
             if (!PublicKeyFingerprint.IsCanonical(pin))
@@ -125,9 +130,9 @@ public sealed partial class SealedSessionOpener : IDisposable
             throw new SealedSessionException($"The session expired at {expires:O}, at or before {now:O}. Check the host's clock.", 0);
         }
 
-        if (expires > now + SealedSessionOpenerOptions.MaxSessionLifetime + _options.ClockSkew)
+        if (expires > now + _options.MaximumSessionLifetime + _options.ClockSkew)
         {
-            throw new SealedSessionException($"The session would last until {expires:O}, more than an hour from {now:O}.", 0);
+            throw new SealedSessionException($"The session would last until {expires:O}, more than {_options.MaximumSessionLifetime} from {now:O}.", 0);
         }
 
         byte[] transcript = SealedSessionTranscript.Build(

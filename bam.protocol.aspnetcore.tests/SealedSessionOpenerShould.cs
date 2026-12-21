@@ -103,6 +103,28 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void TrustASignedExpiryOnlyWithinItsOwnLimit()
+    {
+        When.A<SealedSessionOpenerShould>("opens a properly signed session that lasts longer than the host default but within the client's limit, and refuses one past it",
+            (test) =>
+            {
+                string longerThanDefault = AttemptWithLifetime(TimeSpan.FromMinutes(45), new SealedSessionOpenerOptions());
+                string pastDefaultLimit = AttemptWithLifetime(TimeSpan.FromHours(2), new SealedSessionOpenerOptions());
+                string pastTightLimit = AttemptWithLifetime(TimeSpan.FromMinutes(30), new SealedSessionOpenerOptions { MaximumSessionLifetime = TimeSpan.FromMinutes(10) });
+                return new LifetimeOutcome(longerThanDefault, pastDefaultLimit, pastTightLimit);
+            })
+            .TheTest
+            .ShouldPass<LifetimeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a 45-minute session opens under the default one-hour limit ({outcome.LongerThanDefault})", outcome.LongerThanDefault == "opened");
+                because.ItsTrue($"a signed two-hour session is refused for its lifetime, not its signature ({outcome.PastDefaultLimit})", outcome.PastDefaultLimit.StartsWith("refused: The session would last until", StringComparison.Ordinal));
+                because.ItsTrue($"a 30-minute session is refused under a 10-minute limit ({outcome.PastTightLimit})", outcome.PastTightLimit.StartsWith("refused: The session would last until", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void SendOnlyVersionTwoProofsAndResendOnceAfterA401()
     {
         When.A<SealedSessionOpenerShould>("refuses to send with a version 1 proof, resends once after a 401, and stops after a second 401",
@@ -148,7 +170,7 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
     [UnitTest]
     public void RefuseBadSettings()
     {
-        When.A<SealedSessionOpenerShould>("refuses a relative host, a malformed actor fingerprint, a malformed pin and an audience with a path",
+        When.A<SealedSessionOpenerShould>("refuses a relative host, a malformed actor fingerprint, a malformed pin, an audience with a path and a lifetime that isn't positive",
             (test) =>
             {
                 TestDecorator decorator = new TestDecorator("2");
@@ -158,6 +180,7 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
                     Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint.ToUpperInvariant())),
                     Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, OptionsWith(new[] { "not-a-fingerprint" }))),
                     Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { Audience = "https://host.example/path" })),
+                    Construct(() => new SealedSessionOpener(HostAddress, decorator, ActorFingerprint, new SealedSessionOpenerOptions { MaximumSessionLifetime = TimeSpan.Zero })),
                 };
                 using SealedSessionOpener defaulted = new SealedSessionOpener(new Uri("https://bücher.example/x"), decorator, ActorFingerprint);
                 return new SettingsOutcome(results, defaulted.Audience);
@@ -206,6 +229,21 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
         catch (SealedSessionException refused)
         {
             return "refused: " + refused.Message + " (" + refused.StatusCode + ")";
+        }
+    }
+
+    private static string AttemptWithLifetime(TimeSpan lifetime, SealedSessionOpenerOptions options)
+    {
+        using FakeSessionHost host = new FakeSessionHost { Lifetime = lifetime };
+        using SealedSessionOpener opener = new SealedSessionOpener(HostAddress, new TestDecorator("2"), ActorFingerprint, options, new HttpClient(host));
+        try
+        {
+            opener.OpenAsync().GetAwaiter().GetResult().Dispose();
+            return "opened";
+        }
+        catch (SealedSessionException refused)
+        {
+            return "refused: " + refused.Message;
         }
     }
 
@@ -290,6 +328,9 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
         public string SignedAudience { get; set; } = HostAudience;
 
         public bool SignWithOtherKey { get; set; }
+
+        /// <summary>How far ahead the expiry it signs is: 30 minutes, the spec's default session lifetime.</summary>
+        public TimeSpan Lifetime { get; set; } = TimeSpan.FromMinutes(30);
 
         public bool EchoClientKey { get; set; }
 
@@ -378,7 +419,7 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
             using EphemeralEcdh serverKey = EphemeralEcdh.Generate();
             string serverPublicKey = EchoClientKey ? clientPublicKey : SealedPublicKey.Encode(serverKey.PublicKeySpki);
             string sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            long expires = DateTimeOffset.UtcNow.AddMinutes(30).ToUnixTimeSeconds();
+            long expires = DateTimeOffset.UtcNow.Add(Lifetime).ToUnixTimeSeconds();
             byte[] transcript = SealedSessionTranscript.Build(SignedAudience, ActorFingerprint, sessionId, clientPublicKey, serverPublicKey, expires);
             byte[] signature = (SignWithOtherKey ? _otherKey : _hostKey).SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
             EcdhAgreementResult agreed = serverKey.Agree(clientSpki);
@@ -403,6 +444,8 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
             return new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
         }
     }
+
+    private sealed record LifetimeOutcome(string LongerThanDefault, string PastDefaultLimit, string PastTightLimit);
 
     private sealed record SessionAnswer(string? SessionId, string? ServerPublicKey, long? Expires, string? Signature);
 

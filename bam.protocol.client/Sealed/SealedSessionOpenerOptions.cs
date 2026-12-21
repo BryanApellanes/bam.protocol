@@ -3,9 +3,6 @@ namespace Bam.Protocol.Client.Sealed;
 /// <summary>Settings for a <see cref="SealedSessionOpener"/> (spec/sealed-frames.md, sections 1 to 4).</summary>
 public sealed class SealedSessionOpenerOptions
 {
-    /// <summary>The longest a host may make a session last, from the spec: one hour.</summary>
-    public static readonly TimeSpan MaxSessionLifetime = TimeSpan.FromHours(1);
-
     /// <summary>
     /// Gets or sets the host's canonical origin, the audience line of the transcript. Null uses the host address's origin,
     /// written as <see cref="CanonicalRequest.CanonicalOrigin"/> writes it. Set it to the same value the decorator's
@@ -27,8 +24,17 @@ public sealed class SealedSessionOpenerOptions
     public string SessionPath { get; set; } = "/actor/session";
 
     /// <summary>
-    /// Gets or sets how far the host's clock may be ahead of this one when the session's expiry is checked against the
-    /// one-hour limit. Defaults to one minute.
+    /// Gets or sets the furthest ahead a session's expiry may be for this client to use it. The spec bounds a session by
+    /// the bearer token's expiry and the host's session lifetime (30 minutes unless the host is configured otherwise;
+    /// spec/sealed-frames.md section 2); this is the client's own cap on what it trusts, so a host can't hand it a
+    /// session that outlives every rotation. Defaults to one hour, which leaves room for a host that lengthens its
+    /// lifetime. Must be positive.
+    /// </summary>
+    public TimeSpan MaximumSessionLifetime { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Gets or sets how far the host's clock may be ahead of this one when the session's expiry is checked against
+    /// <see cref="MaximumSessionLifetime"/>. Defaults to one minute.
     /// </summary>
     public TimeSpan ClockSkew { get; set; } = TimeSpan.FromMinutes(1);
 
