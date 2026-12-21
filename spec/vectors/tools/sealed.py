@@ -258,10 +258,15 @@ def sessions():
     zero = session('a shared secret with a leading zero byte', zero_client, zero_server, 'ffeeddccbbaa99887766554433221100')
     assert zero['sharedHex'].startswith('00')
 
-    def refused(name, why, base=first, **changes):
+    def refused(name, why, base=first, resign=False, **changes):
         case = {key: base[key] for key in ('audience', 'actorKeyFingerprint', 'sessionId', 'clientPublicKey',
                                            'serverPublicKey', 'expires', 'signingKey', 'signature')}
         case.update(changes)
+        if resign:
+            # Signed over the changed fields, so only the check the case is about refuses it (bam.protocol#118 review).
+            case['signature'] = sign_transcript(g.SERVER, transcript(case['audience'], case['actorKeyFingerprint'],
+                                                                     case['sessionId'], case['clientPublicKey'],
+                                                                     case['serverPublicKey'], case['expires']))
         return dict({'name': name, 'why': why, 'pinnedKey': 'server'}, **case)
 
     by_other = session('x', 'session client 1', 'session server 1', first['sessionId'], signer=g.OTHER)
@@ -291,9 +296,9 @@ def sessions():
             refused('another actor than the one signed for', 'The transcript names the actor key. A session opened '
                     'by one actor is not valid for another.', actorKeyFingerprint=g.OTHER.fingerprint()),
             refused('a server key in compressed form', 'Only the named-curve, uncompressed encoding is accepted on '
-                    'this wire.', serverPublicKey=compressed_key),
+                    'this wire. Signed over this text, so only the encoding refuses it.', resign=True, serverPublicKey=compressed_key),
             refused('a server key that is not on the curve', 'Well encoded, but the point is not on P-256. A '
-                    'receiver checks the point before using it.', serverPublicKey=off_curve_key),
+                    'receiver checks the point before using it. Signed over this text, so only the point check refuses it.', resign=True, serverPublicKey=off_curve_key),
             refused('an empty signature', 'No signature.', signature=''),
         ],
     })
