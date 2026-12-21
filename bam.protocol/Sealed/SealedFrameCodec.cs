@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using Bam.Encryption;
 using Bam.Encryption.DeviceKeys;
@@ -18,8 +19,11 @@ public static class SealedFrameCodec
     /// <summary>The associated-data line for server-to-client frames.</summary>
     public const string ServerToClientLabel = "s2c";
 
-    /// <summary>What is appended to the content type line when a frame is the last of its message.</summary>
-    public const string LastMarker = ";last";
+    /// <summary>The associated data's last line on the final frame of a message.</summary>
+    public const string LastLine = "last";
+
+    /// <summary>The associated data's last line on every other frame.</summary>
+    public const string MoreLine = "more";
 
     /// <summary>The most frames one direction of a session carries: sequence numbers run below this.</summary>
     public const ulong FrameLimit = SequenceNonce.SessionFrameLimit;
@@ -56,8 +60,9 @@ public static class SealedFrameCodec
     }
 
     /// <summary>
-    /// Opens one frame, checking in the spec's order: the session, then the sequence number, then the tag. Nothing is
-    /// decrypted before the session and sequence checks pass, and no plaintext is returned unless the tag verifies.
+    /// Opens one frame, checking in the spec's order: the session, then the sequence number, then the content type and the
+    /// tag, then, for a client-to-server frame, that it is the last of its message (a request is one frame). Nothing is
+    /// decrypted before the session and sequence checks pass, and no plaintext is returned unless every check passes.
     /// </summary>
     /// <param name="key">The key for <paramref name="direction"/>.</param>
     /// <param name="sessionId">The session the receiver holds.</param>
@@ -118,12 +123,20 @@ public static class SealedFrameCodec
             return SealedFrameOpenResult.Refused(opened.Status == AeadOpenStatus.Tampered ? SealedFrameRefusal.Tampered : SealedFrameRefusal.Malformed);
         }
 
+        if (direction == FrameDirection.ClientToServer && !frame.Last)
+        {
+            // Requests aren't streamed: a request frame that isn't the last is refused even though its tag verifies.
+            CryptographicOperations.ZeroMemory(opened.Plaintext);
+            return SealedFrameOpenResult.Refused(SealedFrameRefusal.NotLast);
+        }
+
         return SealedFrameOpenResult.Success(opened.Plaintext, contentType, frame.Last);
     }
 
     /// <summary>
-    /// The associated data of a frame: five lines under <c>BAM-SEALED-FRAME-1</c>, with <see cref="LastMarker"/>
-    /// appended to the content type line of a last frame.
+    /// The associated data of a frame: six lines under <c>BAM-SEALED-FRAME-1</c>, the last of them <see cref="LastLine"/>
+    /// or <see cref="MoreLine"/>. <c>last</c> has a line of its own so that no content type can stand in for it
+    /// (bam.protocol#118 review).
     /// </summary>
     /// <param name="sessionId">The session id.</param>
     /// <param name="direction">Who is sending.</param>
@@ -143,7 +156,8 @@ public static class SealedFrameCodec
             sessionId,
             Label(direction),
             sequence.ToString(CultureInfo.InvariantCulture),
-            last ? contentType + LastMarker : contentType,
+            contentType,
+            last ? LastLine : MoreLine,
         ];
         foreach (string field in fields)
         {

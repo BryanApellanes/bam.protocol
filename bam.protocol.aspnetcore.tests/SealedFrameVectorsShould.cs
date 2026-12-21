@@ -111,7 +111,7 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
                 return new VectorOutcome(count, string.Join("; ", failures));
             })
             .TheTest
-            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 7))
+            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 8))
             .SoBeHappy()
             .UnlessItFailed();
     }
@@ -190,7 +190,7 @@ public class SealedFrameVectorsShould : UnitTestMenuContainer
                 return new VectorOutcome(count, string.Join("; ", failures));
             })
             .TheTest
-            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 13))
+            .ShouldPass<VectorOutcome>((because, outcome) => Agree(because, outcome, 16))
             .SoBeHappy()
             .UnlessItFailed();
     }

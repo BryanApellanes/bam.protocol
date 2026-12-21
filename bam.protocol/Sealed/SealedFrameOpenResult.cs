@@ -23,6 +23,9 @@ public enum SealedFrameRefusal
 
     /// <summary>The session already ended, after an earlier refusal or when it was closed.</summary>
     SessionEnded,
+
+    /// <summary>A client-to-server frame that isn't the last of its message: a request is one frame.</summary>
+    NotLast,
 }
 
 /// <summary>The outcome of opening a <see cref="SealedFrame"/>.</summary>
