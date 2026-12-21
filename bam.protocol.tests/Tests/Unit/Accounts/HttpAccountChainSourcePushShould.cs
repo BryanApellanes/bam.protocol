@@ -227,6 +227,170 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void KeepASettledChainWhenTheDiscardedBranchComesBack()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches the laptop's branch, takes the phone's settled branch, then is served the laptop's branch again, then a 304",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder settled = branches.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(held.Envelopes[3])), branches.Passkey);
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held), "\"held\""))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled), "\"settled\""))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held), "\"held\""))
+                    .Then(_ => KeyHistoryFixture.Status(HttpStatusCode.NotModified));
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), new DetachedSignatureVerifier(),
+                    new HttpAccountChainSourceOptions { RelyingParties = branches.Policy() }, clock);
+                List<AccountChainLookup> answers = new List<AccountChainLookup>();
+                for (int fetch = 0; fetch < 4; fetch++)
+                {
+                    answers.Add(source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult());
+                    clock.Advance(TimeSpan.FromMinutes(6));
+                }
+
+                return new FlipBackOutcome(answers[1], answers[2], answers[3], repository.Seen.Count > 3 ? repository.Seen[3].IfNoneMatch : null);
+            })
+            .TheTest
+            .ShouldPass<FlipBackOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the settled branch replaced the laptop's ({outcome.Settled})", outcome.Settled is AccountChainLookup.Found { State.HeadSeq: 4 });
+                because.ItsTrue($"the discarded branch served again is rewound ({outcome.FlippedBack})", outcome.FlippedBack is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
+                because.ItsTrue($"and the settled chain is still the one cached: its ETag is sent ({outcome.IfNoneMatch})", outcome.IfNoneMatch == "\"settled\"");
+                because.ItsTrue($"and the 304 renews it ({outcome.Revalidated})", outcome.Revalidated is AccountChainLookup.Found { State.HeadSeq: 4 });
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseARemovedDeviceRewritingHistory()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches a chain where the phone removed the laptop at seq 3, then is served one where the laptop wrote seq 3",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                AccountChainBuilder removed = branches.Start().Add(new RemoveDeviceOperation(branches.Laptop.Fingerprint, AccountKeyRemovalReason.Compromised, 1764633600), branches.Phone);
+                AccountChainBuilder rewritten = branches.Held();
+                return Second(branches, removed, rewritten, new HttpAccountChainSourceOptions());
+            })
+            .TheTest
+            .ShouldPass<AccountChainLookup>((because, lookup) =>
+            {
+                because.ItsTrue($"the removed laptop's entry at seq 3 is rewound ({lookup})", lookup is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound, Message: var message } && message.Contains("removed"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseARelyingPartyPolicyForAnotherLevel()
+    {
+        When.A<HttpAccountChainSourcePushShould>("builds a dev source with a test-level relying-party policy",
+            () => this,
+            _ =>
+            {
+                IRelyingPartyPolicy testLevel = RelyingPartyPolicy.For(ProcessModes.Test, new[] { new RelyingPartyEntry("whoiam.is", new[] { "https://test.whoiam.is" }) });
+                try
+                {
+                    _ = KeyHistoryFixture.Source(new ScriptedRepository(), new ManualClock(Start), new HttpAccountChainSourceOptions { RelyingParties = testLevel });
+                    return "no exception";
+                }
+                catch (ArgumentException ex)
+                {
+                    return ex.ParamName ?? "no ParamName";
+                }
+            })
+            .TheTest
+            .ShouldPass<string>((because, paramName) =>
+            {
+                because.ItsTrue($"the constructor refuses it, naming options ({paramName})", paramName == "options");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void CutACachedChainThatNoLongerVerifiesBackToTheEntriesThatDo()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches a settled chain (the settle at seq 4), stops allowing the passkey's relying party, then is served the chain up to seq 3",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                using WarningLogger logger = new WarningLogger();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder pushed = branches.Pushed();
+                AccountChainBuilder settled = branches.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(held.Envelopes[3])), branches.Passkey);
+                SwitchedPolicy policy = new SwitchedPolicy(branches.Policy());
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled)))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(pushed)));
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, new DetachedSignatureVerifier(),
+                    new HttpAccountChainSourceOptions { RelyingParties = policy }, clock, logger);
+                source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                policy.On = false;
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup after = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new RepairOutcome(after, logger.Warnings.ToList(), held.AccountId);
+            })
+            .TheTest
+            .ShouldPass<RepairOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the cached chain is cut back to seq 3, which the fetched chain matches ({outcome.After})", outcome.After is AccountChainLookup.Found { State.HeadSeq: 3, FromCache: false });
+                because.ItsTrue($"and the cut is logged as a warning naming the account and seq 4 ({string.Join(" | ", outcome.Warnings)})",
+                    outcome.Warnings.Count == 1 && outcome.Warnings[0].Contains(outcome.AccountId) && outcome.Warnings[0].Contains("seq 4"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void JudgeOutsideTheGateEveryAccountShares()
+    {
+        When.A<HttpAccountChainSourcePushShould>("holds the laptop branch's signature check while a fork of it is judged, and looks another account up meanwhile",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder fork = branches.Pushed();
+                string other = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                int branchFetches = 0;
+                ScriptedRepository repository = new ScriptedRepository().Then(request =>
+                    request.RequestUri!.AbsolutePath.EndsWith(other, StringComparison.Ordinal) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9))
+                    : KeyHistoryFixture.Json(branches.Document(++branchFetches == 1 ? held : fork)));
+                using GatedVerifier verifier = new GatedVerifier(Encoding.UTF8.GetBytes(AccountChainBuilder.Tag("domain laptop")));
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), verifier, new HttpAccountChainSourceOptions(), clock);
+                source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                verifier.Armed = true;
+                Task<AccountChainLookup> judging = Task.Run(() => source.LookupAsync(held.AccountId, 0, CancellationToken.None));
+                bool entered = verifier.Entered.Wait(TimeSpan.FromSeconds(10));
+                Task<AccountChainLookup> meanwhile = Task.Run(() => source.LookupAsync(other, 0, CancellationToken.None));
+                bool otherDone = meanwhile.Wait(TimeSpan.FromSeconds(10));
+                verifier.Armed = false;
+                verifier.Release.Set();
+                AccountChainLookup judged = judging.GetAwaiter().GetResult();
+                return new GateOutcome(entered, otherDone, otherDone ? meanwhile.Result : null, judged);
+            })
+            .TheTest
+            .ShouldPass<GateOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the fork's judging reached the cached chain's signature check", outcome.Entered);
+                because.ItsTrue($"another account's lookup finished while it was held ({outcome.Other})", outcome.OtherDone && outcome.Other is AccountChainLookup.Found { State.HeadSeq: 9 });
+                because.ItsTrue($"and the fork was then rewound ({outcome.Judged})", outcome.Judged is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
@@ -260,6 +424,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
         public TestDevice Phone { get; }
 
         public TestRecoveryPasskey Passkey { get; }
+
+        public AccountChainBuilder Start() => _start.Fork(3);
 
         public AccountChainBuilder Held() => _start.Fork(3).Add(Link("laptop"), Laptop);
 
@@ -320,6 +486,60 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
         public void Dispose() => StopLoggingThread();
     }
 
+    /// <summary>A relying-party policy that can be switched off, as a host's changed configuration would.</summary>
+    private sealed class SwitchedPolicy : IRelyingPartyPolicy
+    {
+        private readonly IRelyingPartyPolicy _inner;
+
+        public SwitchedPolicy(IRelyingPartyPolicy inner)
+        {
+            _inner = inner;
+        }
+
+        public bool On { get; set; } = true;
+
+        public ProcessModes? Level => _inner.Level;
+
+        public bool AllowsRpId(string rpId) => On && _inner.AllowsRpId(rpId);
+
+        public bool AllowsOrigin(string rpId, string origin) => On && _inner.AllowsOrigin(rpId, origin);
+    }
+
+    /// <summary>Holds any signature check over a payload containing the marker while armed, until released.</summary>
+    private sealed class GatedVerifier : IDetachedSignatureVerifier, IDisposable
+    {
+        private readonly DetachedSignatureVerifier _inner = new DetachedSignatureVerifier();
+        private readonly byte[] _marker;
+
+        public GatedVerifier(byte[] marker)
+        {
+            _marker = marker;
+        }
+
+        public volatile bool Armed;
+
+        public ManualResetEventSlim Entered { get; } = new ManualResetEventSlim(false);
+
+        public ManualResetEventSlim Release { get; } = new ManualResetEventSlim(false);
+
+        public ISignatureVerification Verify(byte[] payload, byte[] signature, IPublicKey signerPublicKey, string algorithm)
+        {
+            if (Armed && payload.AsSpan().IndexOf(_marker) >= 0)
+            {
+                Entered.Set();
+                Release.Wait(TimeSpan.FromSeconds(20));
+            }
+
+            return _inner.Verify(payload, signature, signerPublicKey, algorithm);
+        }
+
+        public void Dispose()
+        {
+            Entered.Dispose();
+            Release.Dispose();
+        }
+    }
+
     private sealed record SettleOutcome(AccountChainLookup Fork, AccountChainLookup Settled, AccountChainLookup WithoutPolicy);
 
     private sealed record RenewOutcome(AccountChainLookup Again, AccountChainLookup Offline, string? LaterIfNoneMatch);
@@ -327,6 +547,12 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     private sealed record LaggingOutcome(bool AllHeld, int RequestsWithin, int RequestsAfter);
 
     private sealed record HomeETagOutcome(string? RepositoryIfNoneMatch, int HomeRequests, string? HomeIfNoneMatch);
+
+    private sealed record FlipBackOutcome(AccountChainLookup Settled, AccountChainLookup FlippedBack, AccountChainLookup Revalidated, string? IfNoneMatch);
+
+    private sealed record RepairOutcome(AccountChainLookup After, List<string> Warnings, string AccountId);
+
+    private sealed record GateOutcome(bool Entered, bool OtherDone, AccountChainLookup? Other, AccountChainLookup Judged);
 
     private sealed record HomeMalformedOutcome(AccountChainLookup MalformedWithCache, AccountChainLookup TooLargeNoCache, AccountChainLookup FromRepository, List<string> Warnings);
 }

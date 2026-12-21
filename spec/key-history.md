@@ -108,8 +108,8 @@ returns a chain only when every step passes:
    - `Extended`: the new chain replaces the cached one, with this fetch's time and `ETag`.
    - `Settled`: a recovery passkey listed before the fork settled it for the new chain, which replaces the
      cached one the same way.
-   - `AlreadyHeld` (the same chain): the cached chain is renewed with this fetch's time and `ETag`, as a
-     `304` renews it.
+   - `AlreadyHeld` (the same chain): the cached chain is renewed with this fetch's time and `ETag` (or the
+     cached `ETag`, when this answer carries none the reader keeps), as a `304` renews it.
    - `Behind` (the repository, or a lagging replica, served a prefix): the answer is the cached chain,
      which is kept with the time it was last confirmed.
    - `Fork` or `ConflictBelowHead`: `Rewound`, and the cached chain is kept.
@@ -117,8 +117,11 @@ returns a chain only when every step passes:
    This decision is made against the cached chain at the moment of writing, not the one the lookup started
    with, so overlapping lookups can't rewind it. Passkey-signed entries, a `settle` among them, verify only
    for a reader configured with its level's relying parties; any other reader refuses them in step 5.
-   Should the cached chain itself no longer verify, it is dropped and the new chain is stored as if none
-   were cached.
+   Should the cached chain itself no longer verify (its relying parties changed, say), it is cut back to the
+   entries before the one refused, which still verify and still anchor the account, and the reader logs a
+   warning; the new chain is judged against what is left. When genesis itself is refused nothing is left,
+   and the new chain is judged as if none were cached. A chain identical to the cached one is renewed
+   without being verified again.
 
 ### Cache
 
