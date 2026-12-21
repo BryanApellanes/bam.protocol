@@ -297,7 +297,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 IRelyingPartyPolicy testLevel = RelyingPartyPolicy.For(ProcessModes.Test, new[] { new RelyingPartyEntry("whoiam.is", new[] { "https://test.whoiam.is" }) });
                 try
                 {
-                    _ = KeyHistoryFixture.Source(new ScriptedRepository(), new ManualClock(Start), new HttpAccountChainSourceOptions { RelyingParties = testLevel });
+                    HttpAccountChainSource built = KeyHistoryFixture.Source(new ScriptedRepository(), new ManualClock(Start), new HttpAccountChainSourceOptions { RelyingParties = testLevel });
+                    GC.KeepAlive(built);
                     return "no exception";
                 }
                 catch (ArgumentException ex)
@@ -402,7 +403,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 ManualClock clock = new ManualClock(Start);
                 int branchFetches = 0;
                 ScriptedRepository repository = new ScriptedRepository().Then(request =>
-                    request.RequestUri!.AbsolutePath.EndsWith(other, StringComparison.Ordinal) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9))
+                    request.RequestUri!.AbsoluteUri.Contains(other, StringComparison.Ordinal) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9))
                     : KeyHistoryFixture.Json(branches.Document(++branchFetches == 1 ? held : fork)));
                 using GatedVerifier verifier = new GatedVerifier(Encoding.UTF8.GetBytes(AccountChainBuilder.Tag("domain laptop")));
                 HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), verifier, new HttpAccountChainSourceOptions(), clock);
