@@ -238,5 +238,17 @@ public sealed class AccountKeyChainPush
 
     private static string RecoveryName(string rpTag, byte[] credentialId) => rpTag + ":" + Convert.ToHexString(credentialId);
 
+    private static IReadOnlyList<string> Branch(AccountKeyState state, long forkSeq)
+    {
+        List<string> hashes = new List<string>();
+        for (long seq = forkSeq; seq <= state.HeadSeq; seq++)
+        {
+            hashes.Add(state.HashAt(seq)!);
+        }
+
+        return hashes;
+    }
+
+    // Only called on envelopes of a chain that verified, so both decodes succeed.
     private static AccountKeyEntry Entry(byte[] envelope) => AccountKeyEntryCodec.Decode(AccountKeyEnvelopeCodec.Decode(envelope).Value!.Payload).Value!;
 }
