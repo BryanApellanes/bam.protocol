@@ -15,10 +15,11 @@ public enum SealedChannelRole
 /// <summary>
 /// One end of a live sealed session. It numbers what it sends, expects exactly the next number of what it receives,
 /// and ends the session on the first frame that fails the sequence or tag check (spec/sealed-frames.md section 7):
-/// the keys are forgotten and every later frame is refused. It carries one request at a time (section 6): the client
-/// end won't seal a request before the previous answer's last frame has opened, and the host end refuses, and ends the
-/// session on, a request that arrives before it has sealed the previous answer's last frame. Safe to use from several
-/// threads.
+/// the keys are forgotten and every later frame is refused. It carries one request at a time (section 6), at both ends:
+/// the client end seals a request (always one frame, <c>last</c>) only after the previous answer's last frame has
+/// opened, and refuses, and ends the session on, an answer frame when no request is outstanding; the host end seals
+/// answer frames only while a request is outstanding, and refuses, and ends the session on, a request that arrives
+/// before it has sealed the previous answer's last frame. Safe to use from several threads.
 /// </summary>
 public sealed class SealedChannel : IDisposable
 {
@@ -77,9 +78,10 @@ public sealed class SealedChannel : IDisposable
     /// <param name="last">True on the final frame of a message.</param>
     /// <param name="plaintext">The body.</param>
     /// <returns>The frame.</returns>
-    /// <exception cref="InvalidOperationException">The session has ended or has sent its last allowed frame, or, on the
+    /// <exception cref="InvalidOperationException">The session has ended or has sent its last allowed frame; on the
     /// client end, the previous request's answer hasn't ended yet (one request at a time; open another session to send in
-    /// parallel).</exception>
+    /// parallel); on the host end, no request is waiting for an answer.</exception>
+    /// <exception cref="ArgumentException">On the client end, <paramref name="last"/> is false: a request is one frame.</exception>
     public SealedFrame Seal(string contentType, bool last, ReadOnlySpan<byte> plaintext)
     {
         lock (_lock)
@@ -89,9 +91,21 @@ public sealed class SealedChannel : IDisposable
                 throw new InvalidOperationException("The sealed session has ended; open a new one.");
             }
 
-            if (_role == SealedChannelRole.Client && _answerPending)
+            if (_role == SealedChannelRole.Client)
             {
-                throw new InvalidOperationException("The previous request's answer hasn't ended; a session carries one request at a time. Open another session to send in parallel.");
+                if (!last)
+                {
+                    throw new ArgumentException("A request is one frame, so it is always the last of its message.", nameof(last));
+                }
+
+                if (_answerPending)
+                {
+                    throw new InvalidOperationException("The previous request's answer hasn't ended (or was lost in transit); a session carries one request at a time. Open another session.");
+                }
+            }
+            else if (!_answerPending)
+            {
+                throw new InvalidOperationException("No request is waiting for an answer on this session.");
             }
 
             if (_nextSend >= SealedFrameCodec.FrameLimit)
@@ -100,8 +114,10 @@ public sealed class SealedChannel : IDisposable
                 throw new InvalidOperationException("The sealed session has sent its last allowed frame; open a new one.");
             }
 
-            ulong sequence = _nextSend++;
-            SealedFrame frame = SealedFrameCodec.Seal(_sendKey, SessionId, _sendDirection, sequence, contentType, last, plaintext);
+            // The number is spent only once the codec has sealed the frame: a content type it refuses throws before
+            // anything is sent, so the next frame still carries the number the other end expects.
+            SealedFrame frame = SealedFrameCodec.Seal(_sendKey, SessionId, _sendDirection, _nextSend, contentType, last, plaintext);
+            _nextSend++;
             if (_role == SealedChannelRole.Client)
             {
                 _answerPending = true;
@@ -136,6 +152,15 @@ public sealed class SealedChannel : IDisposable
                 System.Security.Cryptography.CryptographicOperations.ZeroMemory(result.Plaintext);
                 EndLocked();
                 return SealedFrameOpenResult.Refused(SealedFrameRefusal.AnswerPending);
+            }
+
+            if (result.Opened && _role == SealedChannelRole.Client && !_answerPending)
+            {
+                // An answer frame with no request outstanding: it can't be bound to a request, so it is refused and the
+                // session ends.
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(result.Plaintext);
+                EndLocked();
+                return SealedFrameOpenResult.Refused(SealedFrameRefusal.NoRequestPending);
             }
 
             if (result.Opened)

@@ -29,6 +29,9 @@ public enum SealedFrameRefusal
 
     /// <summary>A request that arrived before the host sealed the previous request's answer: one request at a time.</summary>
     AnswerPending,
+
+    /// <summary>An answer frame that arrived when the client had no request outstanding.</summary>
+    NoRequestPending,
 }
 
 /// <summary>The outcome of opening a <see cref="SealedFrame"/>.</summary>

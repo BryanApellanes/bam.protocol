@@ -58,13 +58,15 @@ public static class SealedSessionTranscript
     /// <param name="transcript">The transcript's bytes, built from the client's own audience.</param>
     /// <param name="signature">The <c>signature</c> field of the host's answer.</param>
     /// <param name="hostPublicKeySpki">A host key's SubjectPublicKeyInfo.</param>
-    /// <returns>True when the signature verifies with that key.</returns>
+    /// <returns>True when the key is the accepted P-256 form (<see cref="SealedPublicKey"/>) and the signature verifies
+    /// with it.</returns>
     public static bool VerifySignature(byte[] transcript, string? signature, byte[] hostPublicKeySpki)
     {
         ArgumentNullException.ThrowIfNull(transcript);
         ArgumentNullException.ThrowIfNull(hostPublicKeySpki);
-        if (string.IsNullOrEmpty(signature))
+        if (string.IsNullOrEmpty(signature) || !SealedPublicKey.IsAccepted(hostPublicKeySpki))
         {
+            // Another 256-bit curve (brainpoolP256r1, secp256k1) or an off-curve point never verifies.
             return false;
         }
 
@@ -73,8 +75,7 @@ public static class SealedSessionTranscript
             byte[] der = Base64UrlEncoder.Default.Decode(signature);
             using ECDsa key = ECDsa.Create();
             key.ImportSubjectPublicKeyInfo(hostPublicKeySpki, out _);
-            return key.KeySize == 256
-                && key.VerifyData(transcript, der, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+            return key.VerifyData(transcript, der, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
         }
         catch (FormatException)
         {

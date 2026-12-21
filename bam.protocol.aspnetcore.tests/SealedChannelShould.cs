@@ -133,6 +133,29 @@ public class SealedChannelShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void SpendNoNumberOnAFrameTheCodecRefuses()
+    {
+        When.A<SealedChannelShould>("refuses to seal a content type with a control character, and the next frame still opens at the other end",
+            (test) =>
+            {
+                using SealedChannel client = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                using SealedChannel host = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                bool refused = Throws<ArgumentException>(() => client.Seal("application/json\nx", true, [1]));
+                bool nextOpened = host.Open(client.Seal("application/json", true, [2])).Opened;
+                return new RefusedSealOutcome(refused, client.Ended, nextOpened);
+            })
+            .TheTest
+            .ShouldPass<RefusedSealOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the bad content type is refused", outcome.Refused);
+                because.ItsTrue("without ending the session", !outcome.Ended);
+                because.ItsTrue("and the next frame opens at the other end", outcome.NextOpened);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void CarryOneRequestAtATime()
     {
         When.A<SealedChannelShould>("won't seal a second request before the answer ends, refuses one that arrives early, and carries the next after a streamed answer (spec section 6)",
@@ -174,7 +197,18 @@ public class SealedChannelShould : UnitTestMenuContainer
                 using SealedChannel strictHost = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
                 bool earlyFirstOpened = strictHost.Open(SealedFrameCodec.Seal(keys.ClientToServer, SessionId, FrameDirection.ClientToServer, 0, "application/json", true, [7])).Opened;
                 SealedFrameOpenResult early = strictHost.Open(SealedFrameCodec.Seal(keys.ClientToServer, SessionId, FrameDirection.ClientToServer, 1, "application/json", true, [8]));
-                return new OneAtATimeOutcome(clientRefusedEarly, client.Ended, firstOpened && partOpened && lastOpened, sealBeforeLastRefused, nextOpened, earlyFirstOpened, early.Refusal, early.Plaintext is null, strictHost.Ended);
+                // A host won't seal an answer with no request waiting, and a client won't seal a request that isn't last.
+                using SealedChannel idleHost = new SealedChannel(SessionId, Keys(), SealedChannelRole.Server);
+                bool idleHostRefused = Throws<InvalidOperationException>(() => idleHost.Seal("text/plain", true, [10]));
+                using SealedChannel fresh = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                bool notLastRefused = Throws<ArgumentException>(() => fresh.Seal("application/json", false, [11]));
+                bool freshStillSeals = !fresh.Ended && fresh.Seal("application/json", true, [12]).Sequence == 0;
+
+                // A client refuses an answer frame when no request is outstanding, and the session ends.
+                using SealedChannel waiting = new SealedChannel(SessionId, Keys(), SealedChannelRole.Client);
+                SealedFrameOpenResult unrequested = waiting.Open(SealedFrameCodec.Seal(keys.ServerToClient, SessionId, FrameDirection.ServerToClient, 0, "text/plain", true, [13]));
+                return new OneAtATimeOutcome(clientRefusedEarly, client.Ended, firstOpened && partOpened && lastOpened, sealBeforeLastRefused, nextOpened, earlyFirstOpened, early.Refusal, early.Plaintext is null, strictHost.Ended,
+                    idleHostRefused, notLastRefused, freshStillSeals, unrequested.Refusal, unrequested.Plaintext is null, waiting.Ended);
             })
             .TheTest
             .ShouldPass<OneAtATimeOutcome>((because, outcome) =>
@@ -188,6 +222,12 @@ public class SealedChannelShould : UnitTestMenuContainer
                 because.ItsTrue($"and refuses a second one before answering ({outcome.EarlyRefusal})", outcome.EarlyRefusal == SealedFrameRefusal.AnswerPending);
                 because.ItsTrue("without giving its plaintext", outcome.EarlyNoPlaintext);
                 because.ItsTrue("and the session ends", outcome.StrictHostEnded);
+                because.ItsTrue("a host won't seal an answer with no request waiting", outcome.IdleHostRefused);
+                because.ItsTrue("a client won't seal a request that isn't last", outcome.NotLastRefused);
+                because.ItsTrue("and that refusal spends no frame number", outcome.FreshStillSeals);
+                because.ItsTrue($"a client refuses an answer with no request outstanding ({outcome.UnrequestedRefusal})", outcome.UnrequestedRefusal == SealedFrameRefusal.NoRequestPending);
+                because.ItsTrue("without giving its plaintext", outcome.UnrequestedNoPlaintext);
+                because.ItsTrue("and that session ends", outcome.WaitingEnded);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -256,7 +296,24 @@ public class SealedChannelShould : UnitTestMenuContainer
 
     private sealed record MisdirectedOutcome(SealedFrameRefusal Refusal, bool StillOpens);
 
-    private sealed record OneAtATimeOutcome(bool ClientRefusedEarly, bool ClientEnded, bool ConversationOpened, bool SealBeforeLastRefused, bool NextOpened, bool EarlyFirstOpened, SealedFrameRefusal EarlyRefusal, bool EarlyNoPlaintext, bool StrictHostEnded);
+    private sealed record OneAtATimeOutcome(bool ClientRefusedEarly, bool ClientEnded, bool ConversationOpened, bool SealBeforeLastRefused, bool NextOpened, bool EarlyFirstOpened, SealedFrameRefusal EarlyRefusal, bool EarlyNoPlaintext, bool StrictHostEnded,
+        bool IdleHostRefused, bool NotLastRefused, bool FreshStillSeals, SealedFrameRefusal UnrequestedRefusal, bool UnrequestedNoPlaintext, bool WaitingEnded);
+
+    private sealed record RefusedSealOutcome(bool Refused, bool Ended, bool NextOpened);
+
+    private static bool Throws<TException>(Action action)
+        where TException : Exception
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (TException)
+        {
+            return true;
+        }
+    }
 
     private sealed record RaceOutcome(int Rounds, int RoundsWithOneOpen, int RoundsEnded);
 
