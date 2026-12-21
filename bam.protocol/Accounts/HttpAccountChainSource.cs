@@ -398,9 +398,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         return asked.Miss switch
         {
-            null when asked.Behind => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached)
+            null when asked.Behind => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? Short(cached, $"An older chain than the one held was served at {asked.At:O}.", now)
                 : Usable(cached, minimumHeadSeq, $"An older chain than the one held was served at {asked.At:O}.", now),
-            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached) : null,
+            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? Short(cached, $"The repository's chain ended at seq {cached.State.HeadSeq} at {asked.At:O}.", now) : null,
             AccountChainLookup.Unavailable unavailable => Usable(cached, minimumHeadSeq, unavailable.Message, now),
             _ => asked.Miss,
         };
@@ -658,13 +658,27 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             return new AccountChainLookup.Unavailable(message);
         }
 
-        if (_options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt >= stale)
+        if (Stale(cached, now) is TimeSpan stale)
         {
             return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).");
         }
 
         return FoundIn(cached);
     }
+
+    /// <summary>
+    /// A replayed answer short of the seq asked for: the cached chain as the repository last confirmed it, so the caller
+    /// sees how far it reaches, held to <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/> like every answer from
+    /// the cache (bam.protocol#279).
+    /// </summary>
+    private AccountChainLookup Short(CachedChain cached, string message, DateTimeOffset now) =>
+        Stale(cached, now) is TimeSpan stale
+            ? new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).")
+            : FoundIn(cached);
+
+    /// <summary>The staleness limit, when the cached chain was confirmed at least that long ago; otherwise null.</summary>
+    private TimeSpan? Stale(CachedChain cached, DateTimeOffset now) =>
+        _options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt >= stale ? stale : null;
 
     private static AccountChainLookup.Found FoundIn(CachedChain cached) =>
         new AccountChainLookup.Found(cached.Chain, cached.State, true) { FetchedAt = cached.FetchedAt };

@@ -609,6 +609,39 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void HoldAReplayShortOfTheSeqAskedForToMaximumStaleFor()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9 at T0 with a one-hour staleness limit, is served head 7 at T0+3590s, and is asked for seq 10 at T0+3595s and T0+3602s (bam.protocol#279)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(3590));
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(5));
+                AccountChainLookup within = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromSeconds(7));
+                AccountChainLookup past = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                return new ShortReplayOutcome(within, past, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<ShortReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"within the limit the replay shows how far the cached chain reaches ({outcome.Within})", outcome.Within is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
+                because.ItsTrue($"past it the replay is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"and neither asked the repository again ({outcome.Requests} requests)", outcome.Requests == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
@@ -863,6 +896,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     private sealed record UndecidedOutcome(AccountChainLookup Judged, bool PolicyRefused, AccountChainLookup Offline);
 
     private sealed record ChangingOutcome(AccountChainLookup Judged, int Replaced, AccountChainLookup Offline);
+
+    private sealed record ShortReplayOutcome(AccountChainLookup Within, AccountChainLookup Past, int Requests);
 
     private sealed record BehindReplayOutcome(AccountChainLookup Behind, AccountChainLookup Replayed, int Requests);
 
