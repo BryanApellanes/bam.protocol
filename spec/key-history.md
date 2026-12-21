@@ -117,11 +117,12 @@ returns a chain only when every step passes:
    This decision is made against the cached chain at the moment of writing, not the one the lookup started
    with, so overlapping lookups can't rewind it. Passkey-signed entries, a `settle` among them, verify only
    for a reader configured with its level's relying parties; any other reader refuses them in step 5.
-   Should the cached chain itself no longer verify (its relying parties changed, say), it is cut back to the
-   entries before the one refused, which still verify and still anchor the account, and the reader logs a
-   warning; the new chain is judged against what is left. When genesis itself is refused nothing is left,
-   and the new chain is judged as if none were cached. A chain identical to the cached one is renewed
-   without being verified again.
+   The cached chain is verified again on every fetch, a `304` included, before anything is decided. Should it
+   no longer verify (its relying parties changed, say), it is cut back to the entries before the one refused,
+   which still verify and still anchor the account, and the reader logs a warning; the new chain is judged
+   against what is left, so a `304` or the same chain served again is then refused, never renewed. When no
+   part of it verifies, it is dropped with a warning, and the new chain is verified on its own and stored
+   only if it verifies.
 
 ### Cache
 

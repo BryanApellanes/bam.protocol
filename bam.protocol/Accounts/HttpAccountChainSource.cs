@@ -399,7 +399,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         return asked.Miss switch
         {
             null when asked.Behind => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached)
-                : Usable(cached, minimumHeadSeq, $"The repository at {_level.BaseUri} served an older chain than the one held at {asked.At:O}.", now),
+                : Usable(cached, minimumHeadSeq, $"An older chain than the one held was served at {asked.At:O}.", now),
             null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached) : null,
             AccountChainLookup.Unavailable unavailable => Usable(cached, minimumHeadSeq, unavailable.Message, now),
             _ => asked.Miss,
@@ -488,8 +488,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <item><see cref="AccountKeyPushResult.Fork"/> and <see cref="AccountKeyPushResult.ConflictBelowHead"/> are
     /// <see cref="AccountChainLookupRefusal.Rewound"/>, and the cached chain is kept.</item>
     /// </list>
-    /// <c>Judge</c> verifies chains, so it runs outside the gate, which every account shares; the same chain short-cuts to
-    /// AlreadyHeld without it. The answer is applied under the gate only if the cached entry is still the one it was judged
+    /// The cached chain is verified again first (<see cref="Verifiable"/>), on every fetch, a 304 included, so a chain
+    /// that stopped verifying is never renewed. <c>Judge</c> verifies chains too, so both run outside the gate, which
+    /// every account shares; a fetched chain with the cached head short-cuts to AlreadyHeld without <c>Judge</c>. The answer is applied under the gate only if the cached entry is still the one it was judged
     /// against, and otherwise judged again. Fetches for one account share one request, so that doesn't happen today: it is
     /// defence in depth against a later change that lets them overlap.
     /// </summary>
@@ -498,10 +499,10 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         for (int attempt = 0; attempt < MaximumSettleAttempts; attempt++)
         {
             CachedChain? current = Cached(accountId);
-            CachedChain? anchor = current is null || Same(current, found) ? current : Verifiable(accountId, current);
-            AccountKeyPushResult judged = anchor is null ? new AccountKeyPushResult.Extended(found.State, 0)
+            CachedChain? anchor = current is null ? null : Verifiable(accountId, current);
+            AccountKeyPushResult judged = anchor is null ? Fresh(current, found)
                 : Same(anchor, found) ? new AccountKeyPushResult.AlreadyHeld()
-                : _push.Judge(anchor.Chain, found.Chain);
+                : JudgeOrUnavailable(anchor, found);
             lock (_gate)
             {
                 _cache.TryGetValue(accountId, out CachedChain? live);
@@ -510,10 +511,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
                     continue;
                 }
 
-                if (anchor is not null && !ReferenceEquals(anchor, current))
+                if (!ReferenceEquals(anchor, current))
                 {
-                    Store(accountId, current, anchor);
-                    current = anchor;
+                    current = Replace(accountId, current!, anchor);
                 }
 
                 return Apply(accountId, current, judged, found, etag, now);
@@ -541,6 +541,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
                 return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain's entry at seq {conflict.Seq} is signed by a device the chain already verified (head {current!.State.HeadSeq}) removed."), false);
             case AccountKeyPushResult.Refused refused:
                 return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.Unverified, $"The chain was refused at seq {refused.Seq}: {refused.Code}."), false);
+            case Undecided undecided:
+                return new Fetched(new AccountChainLookup.Unavailable(undecided.Message), false);
             default:
                 throw new InvalidOperationException($"Unexpected push result {judged.GetType().Name}.");
         }
@@ -560,17 +562,78 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             return cached;
         }
 
-        _logger?.AddEntry("The cached chain for account {0} no longer verifies at seq {1} ({2}); it is cut back to the {3} entries before it.", LogEventType.Warning,
-            accountId, refused.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture), refused.Code.ToString(), refused.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        if (refused.Seq <= 0)
+        string seq = refused.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (refused.Seq > 0)
         {
-            return null;
+            AccountKeyChain prefix = new AccountKeyChain(cached.Chain.Envelopes.Take((int)refused.Seq));
+            if (_verifier.Verify(prefix) is AccountKeyVerification.Verified verified)
+            {
+                _logger?.AddEntry("The cached chain for account {0} no longer verifies at seq {1} ({2}); it is cut back to the {3} entries before it.", LogEventType.Warning,
+                    accountId, seq, refused.Code.ToString(), seq);
+                return new CachedChain(prefix, verified.State, null, cached.FetchedAt, Bytes(prefix));
+            }
         }
 
-        AccountKeyChain prefix = new AccountKeyChain(cached.Chain.Envelopes.Take((int)refused.Seq));
-        return _verifier.Verify(prefix) is AccountKeyVerification.Verified verified
-            ? new CachedChain(prefix, verified.State, null, cached.FetchedAt, Bytes(prefix))
-            : null;
+        _logger?.AddEntry("The cached chain for account {0} no longer verifies at seq {1} ({2}), and no part of it does; it is dropped, and the account has no anchor until a chain verifies.", LogEventType.Warning,
+            accountId, seq, refused.Code.ToString());
+        return null;
+    }
+
+    /// <summary>
+    /// The answer when no cached chain anchors the fetched one: Extended when nothing was cached. When the cached chain
+    /// was dropped (see <see cref="Verifiable"/>), the fetched chain is verified first, because a 304 or a same-head
+    /// answer is the cached chain itself, which hasn't been checked under the verifier as it is now.
+    /// </summary>
+    private AccountKeyPushResult Fresh(CachedChain? current, AccountChainLookup.Found found)
+    {
+        if (current is null)
+        {
+            return new AccountKeyPushResult.Extended(found.State, 0);
+        }
+
+        return _verifier.Verify(found.Chain) switch
+        {
+            AccountKeyVerification.Verified verified => new AccountKeyPushResult.Extended(verified.State, 0),
+            AccountKeyVerification.Refused refused => new AccountKeyPushResult.Refused(refused.Code, refused.Seq, refused.Message),
+            _ => throw new InvalidOperationException("Unexpected verification result."),
+        };
+    }
+
+    /// <summary>
+    /// <see cref="AccountKeyChainPush.Judge"/>, which throws <see cref="ArgumentException"/> when the anchor doesn't verify.
+    /// It just did in <see cref="Verifiable"/>, so this can only happen with a verifier or policy that answers differently
+    /// from one call to the next; the lookup is then unavailable and the cache is left as it is.
+    /// </summary>
+    private AccountKeyPushResult JudgeOrUnavailable(CachedChain anchor, AccountChainLookup.Found found)
+    {
+        try
+        {
+            return _push.Judge(anchor.Chain, found.Chain);
+        }
+        catch (ArgumentException ex)
+        {
+            return new Undecided($"The cached chain verified and then didn't, so the fetched chain couldn't be judged: {ex.Message}");
+        }
+    }
+
+    /// <summary>Puts the repaired anchor in place of the cached entry, or removes the entry when nothing of it verified. Called under the gate.</summary>
+    private CachedChain? Replace(string accountId, CachedChain current, CachedChain? anchor)
+    {
+        if (anchor is not null)
+        {
+            Store(accountId, current, anchor);
+            return anchor;
+        }
+
+        _cache.Remove(accountId);
+        _cachedBytes -= current.Bytes;
+        return null;
+    }
+
+    /// <summary>A judgement that couldn't be made; <see cref="Apply"/> answers it as unavailable.</summary>
+    private sealed record Undecided(string Message) : AccountKeyPushResult
+    {
+        public override bool Accepted => false;
     }
 
     private static bool Same(CachedChain cached, AccountChainLookup.Found found) =>

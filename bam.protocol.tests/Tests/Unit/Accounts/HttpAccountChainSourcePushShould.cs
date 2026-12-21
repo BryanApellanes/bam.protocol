@@ -390,9 +390,47 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseACachedChainThatStoppedVerifyingWhenThe304ComesBack()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches a settled chain (the settle at seq 4), stops allowing the passkey's relying party, then gets a 304, then the same chain as a 200",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                using WarningLogger logger = new WarningLogger();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder settled = branches.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(held.Envelopes[3])), branches.Passkey);
+                SwitchedPolicy policy = new SwitchedPolicy(branches.Policy());
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled), "\"settled\""))
+                    .Then(_ => KeyHistoryFixture.Status(HttpStatusCode.NotModified))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled), "\"settled\""));
+                HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, new DetachedSignatureVerifier(),
+                    new HttpAccountChainSourceOptions { RelyingParties = policy }, clock, logger);
+                source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                policy.On = false;
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup revalidated = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup again = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new StoppedVerifyingOutcome(revalidated, again, repository.Seen.Count > 2 ? repository.Seen[2].IfNoneMatch : null);
+            })
+            .TheTest
+            .ShouldPass<StoppedVerifyingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the 304 doesn't renew a chain that stopped verifying ({outcome.Revalidated})", outcome.Revalidated is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Unverified });
+                because.ItsTrue($"the same chain served again is refused against the cut-back anchor too ({outcome.Again})", outcome.Again is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Unverified });
+                because.ItsTrue($"and the cut-back chain carries no ETag, so the dropped head's isn't sent again ({outcome.ThirdIfNoneMatch})", outcome.ThirdIfNoneMatch == string.Empty);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void JudgeOutsideTheGateEveryAccountShares()
     {
-        When.A<HttpAccountChainSourcePushShould>("holds the laptop branch's signature check while a fork of it is judged, and looks another account up meanwhile",
+        When.A<HttpAccountChainSourcePushShould>("holds Judge's check of the cached laptop branch (its second, after the repair check) while a fork of it is judged, and looks another account up meanwhile",
             () => this,
             _ =>
             {
@@ -405,7 +443,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 ScriptedRepository repository = new ScriptedRepository().Then(request =>
                     request.RequestUri!.AbsoluteUri.Contains(other, StringComparison.Ordinal) ? KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9))
                     : KeyHistoryFixture.Json(branches.Document(++branchFetches == 1 ? held : fork)));
-                using GatedVerifier verifier = new GatedVerifier(Encoding.UTF8.GetBytes(AccountChainBuilder.Tag("domain laptop")));
+                using GatedVerifier verifier = new GatedVerifier(Encoding.UTF8.GetBytes(AccountChainBuilder.Tag("domain laptop")), 2);
                 HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), verifier, new HttpAccountChainSourceOptions(), clock);
                 source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
                 clock.Advance(TimeSpan.FromMinutes(6));
@@ -422,7 +460,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<GateOutcome>((because, outcome) =>
             {
-                because.ItsTrue("the fork's judging reached the cached chain's signature check", outcome.Entered);
+                because.ItsTrue("Judge's check of the cached chain was reached and held", outcome.Entered);
                 because.ItsTrue($"another account's lookup finished while it was held ({outcome.Other})", outcome.OtherDone && outcome.Other is AccountChainLookup.Found { State.HeadSeq: 9 });
                 because.ItsTrue($"and the fork was then rewound ({outcome.Judged})", outcome.Judged is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
             })
@@ -544,16 +582,22 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
         public bool AllowsOrigin(string rpId, string origin) => On && _inner.AllowsOrigin(rpId, origin);
     }
 
-    /// <summary>Holds any signature check over a payload containing the marker while armed, until released.</summary>
+    /// <summary>Holds the Nth signature check, while armed, over a payload containing the marker, until released.</summary>
     private sealed class GatedVerifier : IDetachedSignatureVerifier, IDisposable
     {
         private readonly DetachedSignatureVerifier _inner = new DetachedSignatureVerifier();
         private readonly byte[] _marker;
 
-        public GatedVerifier(byte[] marker)
+        private int _hits;
+
+        public GatedVerifier(byte[] marker, int holdOnHit)
         {
             _marker = marker;
+            HoldOnHit = holdOnHit;
         }
+
+        /// <summary>Which armed hit of the marker to hold: 1 for the first.</summary>
+        public int HoldOnHit { get; }
 
         public volatile bool Armed;
 
@@ -563,7 +607,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
 
         public ISignatureVerification Verify(byte[] payload, byte[] signature, IPublicKey signerPublicKey, string algorithm)
         {
-            if (Armed && payload.AsSpan().IndexOf(_marker) >= 0)
+            if (Armed && payload.AsSpan().IndexOf(_marker) >= 0 && Interlocked.Increment(ref _hits) == HoldOnHit)
             {
                 Entered.Set();
                 Release.Wait(TimeSpan.FromSeconds(20));
@@ -592,6 +636,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     private sealed record RepairOutcome(AccountChainLookup After, List<string> Warnings, string AccountId);
 
     private sealed record KeptETagOutcome(AccountChainLookup ViaHome, string? NextIfNoneMatch);
+
+    private sealed record StoppedVerifyingOutcome(AccountChainLookup Revalidated, AccountChainLookup Again, string? ThirdIfNoneMatch);
 
     private sealed record GateOutcome(bool Entered, bool OtherDone, AccountChainLookup? Other, AccountChainLookup Judged);
 
