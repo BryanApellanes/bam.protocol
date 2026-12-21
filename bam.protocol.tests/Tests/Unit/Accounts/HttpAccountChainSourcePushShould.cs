@@ -700,6 +700,61 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void HoldAnOlderChainServedAfterTheClockMovedBack()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9, has its clock set back 48 hours, and is served head 7 (bam.protocol#280)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(7)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromHours(-48));
+                return source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+            })
+            .TheTest
+            .ShouldPass<AccountChainLookup>((because, lookup) =>
+            {
+                because.ItsTrue($"nothing confirmed the cached chain, and its age can't be known, so it doesn't stand in ({lookup})", lookup is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void HoldASeqPastTheHeadWhenTheClockMovedBackDuringTheFetch()
+    {
+        When.A<HttpAccountChainSourcePushShould>("asks for seq 10 and gets head 9 while its clock is set back 48 hours, then asks for seq 10 again (bam.protocol#280)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository().Then(_ =>
+                {
+                    clock.Advance(TimeSpan.FromHours(-48));
+                    return KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9));
+                });
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                AccountChainLookup replayed = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                return new ShortReplayOutcome(replayed, replayed, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<ShortReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the replay of a chain confirmed after now is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"without asking again ({outcome.Requests} request)", outcome.Requests == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
