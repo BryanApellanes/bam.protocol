@@ -34,7 +34,8 @@ ECDSA signature is ASN.1 DER.
 
 A public key on this wire is base64url of its **named-curve, uncompressed SubjectPublicKeyInfo**: 91
 bytes, the prefix `3059301306072a8648ce3d020106082a8648ce3d030107034200` and then the 65-byte point.
-A receiver refuses any other encoding here. (The host's own key is published the same way.)
+A receiver refuses any other encoding here, and a point that is not on P-256. (The host's own key is
+published the same way.)
 
 ## 1. Learn and pin the host key
 
@@ -61,8 +62,9 @@ No authentication.
   holds the key. Changing the host key ends every open session, and a client that pins re-pins.
 - **Pinning.** This answer is only as trustworthy as the connection it came over. A client that
   wants more than TLS gives it is configured with the fingerprint by its operator, out of band, and
-  refuses a session signed by any other key. A client may add a `next` fingerprint to its pins only
-  when it learned it over a sealed session signed by a key it already pins, or from its operator.
+  refuses a session signed by any other key. A client adds a `next` fingerprint to its pins only when
+  its operator gives it, the same way as the first pin. (`/actor/server-key` is not sealed, so what it
+  publishes adds nothing a client should pin.)
 - A client with no pin accepts `current` and `next` as published. It is then protected against
   someone who can read the traffic, and not against someone who can stand in for the host.
 
@@ -160,19 +162,22 @@ A frame is sealed with AES-256-GCM.
 ```
 nonce = direction (4 bytes) ‖ sequence (8 bytes, big-endian)
         direction is 00 00 00 01 from the client, 00 00 00 02 from the host
-aad   = UTF-8 of five lines joined by "\n", no trailing newline:
+aad   = UTF-8 of six lines joined by "\n", no trailing newline:
           BAM-SEALED-FRAME-1
           <sessionId>
           <c2s or s2c>
           <sequence in decimal>
           <content type>
+          <last or more>
 sealed = AES-256-GCM(key, nonce, plaintext, aad)   ciphertext with its 16-byte tag appended
 ```
 
 - `sequence` starts at 0 for each direction and goes up by one for each frame. The two directions
   count separately.
 - `content type` is the media type of the plaintext, as it would have been in `Content-Type`, in
-  lower case with no parameters (`application/json`). It may be empty.
+  lower case with no parameters (`application/json`). It may be empty. It holds no control character,
+  so it is always one line.
+- The last line is `last` on the final frame of a message and `more` on every other frame.
 - A sender sends at most 2^20 frames in one direction in one session. To send more, open a new
   session.
 
@@ -184,9 +189,10 @@ On the wire a frame is JSON:
 
 - `last` is `true` on the final frame of a message. A single request or a single answer is one
   frame with `last: true`. A streamed answer is several frames, and only the final one says `true`.
-- `last` is protected too: when it is `true`, the text `;last` is appended to the content type
-  line of the associated data (`application/json;last`, or `;last` for an empty content type). So a
-  stream cut short cannot be passed off as complete.
+- `last` is protected by the associated data's last line, so a stream cut short can't be passed off
+  as complete, and a final frame can't be passed off as one that isn't. It has a line of its own so
+  that no content type can stand in for it.
+- A request is always one frame: a frame from the client has `last: true`.
 
 ## 6. Sending a sealed request
 
@@ -200,17 +206,23 @@ Content-Type: application/bam-sealed+json
 ```
 
 - The plaintext is the body the request would have carried unsealed.
-- The request proof is a `BAM-REQUEST-PROOF-2` proof whose audience is the host's canonical origin.
-  Its body digest covers the sealed body, the bytes actually sent. That body names `sessionId`, so
+- The request proof is a `BAM-REQUEST-PROOF-2` proof whose audience is the host's canonical origin,
+  even while the host still accepts `BAM-REQUEST-PROOF-1` elsewhere. Its body digest covers the sealed
+  body, the bytes actually sent. That body names `sessionId`, so
   the proof binds the session without a field of its own.
 - The session must belong to the actor the token names: the host checks that the token's actor key
   fingerprint (`kfp`) is the session's. A frame for another actor's session is refused, the same way
   as a frame for a session id the host doesn't know.
-- An endpoint that accepts sealed requests answers with a sealed body: one frame,
+- Once the host has opened a request's frame, every answer to that request is sealed, whatever
+  its status: the next `s2c` frame or frames of the session, as one frame with
   `Content-Type: application/bam-sealed+json`, or, for a stream, `text/event-stream` with one frame
-  per event in its `data:` line.
-- The status line and headers are not sealed. A host that seals answers puts nothing in a header
-  that the sealed body should hide.
+  per event in its `data:` line. An error is a sealed problem document
+  (`application/problem+json`), not an unsealed one.
+- Only a request refused before its frame opened gets an unsealed answer: a refusal of actor auth
+  (`401`, `403`, `429`, `503`) or a refused frame (`401`, section 7).
+- The status line and headers are not sealed and not protected. A host that seals answers puts
+  nothing in a header that the sealed body should hide, and a client takes nothing from them but
+  whether there is a body to open.
 
 ## 7. What a receiver refuses
 
@@ -220,9 +232,10 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
 2. `sequence` is exactly the next one expected for that direction, and below 2^20. Not lower, not
    higher.
 3. The tag verifies, with the associated data built from the frame's own fields.
+4. On the host, the frame says `last: true`. A request is one frame.
 
 - Nothing is decrypted, parsed or acted on before the tag verifies.
-- When 2 or 3 fails, the receiver ends the session: it forgets the keys and refuses every later
+- When 2, 3 or 4 fails, the receiver ends the session: it forgets the keys and refuses every later
   frame for that session id. The client opens a new session.
 - The host answers a refused frame with `401` and a problem document, and does not say which
   check failed.
@@ -231,8 +244,10 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
   costs the client one round trip to open another.
 - Checking the sequence number, opening the frame and advancing the sequence are one step for each
   session and direction. When two requests on one session arrive together with the same sequence
-  number, exactly one is opened and the session ends. The host numbers its answers in the order it
-  sends them.
+  number, exactly one is opened and the session ends. The opened request may already have been acted
+  on, but its answer can't be sealed once the session has ended: the host answers it with `401`, as
+  it answers the other, and the client treats it as a request lost in transit. The host numbers its
+  answers in the order it sends them.
 
 ## The session store
 
@@ -264,9 +279,14 @@ The host keeps its open sessions in one store per host process.
 - Never use a session key pair twice.
 - Treat a failed tag as the end of the session, not as a retry.
 - Refuse an answer whose final frame does not say `last`.
-- Keep one request in flight per session. Two requests at once on one session end it, so a client
-  that sends in parallel (several `fetch` calls, several threads) opens a separate session for
-  each concurrent stream.
+- After sending a sealed request, accept a result only from a body that opens as the session's next
+  `s2c` frame or frames and ends with `last`. Any other answer, whatever its status or
+  `Content-Type` (a `200 application/json` included), is a failure, never data: end the session and
+  open a new one. Take the outcome from the sealed content type and plaintext, never from the
+  status line.
+- Keep one request in flight per session. Two requests at once on one session may end it, so a
+  client that sends in parallel (several `fetch` calls, several threads) opens a separate session
+  for each concurrent stream.
 - Open a new session when a frame is refused with `401`: the session may have expired, been ended,
   or been lost to a host restart.
 

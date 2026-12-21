@@ -203,7 +203,9 @@ def nonce(direction, sequence):
 
 
 def associated_data(session_id, direction, sequence, content_type, last):
-    return '\n'.join([FRAME_TAG, session_id, direction, str(sequence), content_type + (';last' if last else '')])
+    # `last` is a line of its own (bam.protocol#118 review): folded into the content type line, a final frame of
+    # type t and a non-final frame of type "t;last" had the same associated data.
+    return '\n'.join([FRAME_TAG, session_id, direction, str(sequence), content_type, 'last' if last else 'more'])
 
 
 def frame_json(session_id, sequence, content_type, last, ciphertext):
@@ -266,6 +268,8 @@ def sessions():
     for_elsewhere = session('x', 'session client 1', 'session server 1', first['sessionId'], audience='https://elsewhere.example.test')
     compressed = g.Key('session server 1', '')
     compressed_key = g.b64url(g.SPKI_COMPRESSED + bytes([2 + (compressed.y & 1)]) + g.b32(compressed.x))
+    # A well-encoded uncompressed point that is not on P-256: the server key's y plus one.
+    off_curve_key = g.b64url(g.SPKI_NAMED + b'\x04' + g.b32(compressed.x) + g.b32((compressed.y + 1) % g.P))
     g.write('sealed-session.json', {
         'description': 'Sealed-frame sessions (spec/sealed-frames.md, sections 2 to 4). Each case gives both session '
                        'private keys so either side can be checked: build the transcript from the fields, verify '
@@ -288,6 +292,8 @@ def sessions():
                     'by one actor is not valid for another.', actorKeyFingerprint=g.OTHER.fingerprint()),
             refused('a server key in compressed form', 'Only the named-curve, uncompressed encoding is accepted on '
                     'this wire.', serverPublicKey=compressed_key),
+            refused('a server key that is not on the curve', 'Well encoded, but the point is not on P-256. A '
+                    'receiver checks the point before using it.', serverPublicKey=off_curve_key),
             refused('an empty signature', 'No signature.', signature=''),
         ],
     })
@@ -355,6 +361,12 @@ def frames(base):
         refused('a ciphertext too short to hold a tag', 'Fewer than 16 bytes.', 'c2s', 0, 0, 'application/json', True, request[-15:]),
         refused('a frame for another session', 'The session id is not this session.', 'c2s', 0, 0, 'application/json',
                 True, request, session='00112233445566778899aabbccddeef0'),
+        refused('a last marker moved into the content type', 'The final answer frame rewritten to content type '
+                '"application/json;last" and last false. The associated data carries last on a line of its own, so '
+                'the tag does not verify.', 's2c', 0, 0, 'application/json;last', False, answer),
+        refused('a request frame that is not the last', 'Requests are one frame: the host refuses a client-to-server '
+                'frame whose last is false, after its tag verifies, and ends the session.', 'c2s', 0, 0,
+                'application/json', False, seal('c2s', 0, 'application/json', False, body)[1]),
         refused('a sequence number past the limit', 'A session carries at most 2^20 frames in a direction.', 'c2s',
                 2 ** 20, 2 ** 20, 'application/json', True, seal('c2s', 2 ** 20, 'application/json', True, b'{}')[1]),
     ]
