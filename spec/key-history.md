@@ -176,7 +176,8 @@ chooses both the account id and the seq (bam.protocol#260):
   for the others, within the fetch timeout.
 - For a short interval after the repository answers about an account (default 15 seconds), the reader
   answers that account again without asking. A lookup for a seq past the head it was just served gets
-  that head, which the verifier finds has no entry at the seq. After a chain answer, a cached chain that
+  that head, which the verifier finds has no entry at the seq, as long as the head was confirmed within
+  `maximumStaleFor`; past that it gets *unavailable*, still without asking (bam.protocol#279). After a chain answer, a cached chain that
   reaches the seq is never answered this way once it is past the freshness window. A lookup after an
   error gets the cached chain if it reaches the seq, even past the freshness window, and otherwise
   *unavailable*, so a repository error can delay seeing a removal by up to the interval (on top of the
