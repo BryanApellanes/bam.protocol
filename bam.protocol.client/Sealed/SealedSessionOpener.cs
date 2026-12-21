@@ -19,7 +19,8 @@ namespace Bam.Protocol.Client.Sealed;
 /// Every request the opener sends goes through the given <see cref="IBamClientRequestDecorator"/>, which must sign
 /// <c>BAM-REQUEST-PROOF-2</c> proofs (an <see cref="ActorAuthRequestDecorator"/> with <c>ProofVersion = 2</c>). A host
 /// refuses version 1 here, so the opener checks before it sends. Redirects are refused, not followed: the session
-/// request carries the bearer token.
+/// request carries the bearer token. A supplied <see cref="HttpClient"/> must not follow redirects either; an answer
+/// that came from another address than the one asked is refused.
 /// </remarks>
 public sealed partial class SealedSessionOpener : IDisposable
 {
@@ -56,7 +57,7 @@ public sealed partial class SealedSessionOpener : IDisposable
     /// <param name="decorator">Adds the bearer token and a version 2 request proof to the session request.</param>
     /// <param name="actorKeyFingerprint">The fingerprint of the actor's registered key, the <c>kfp</c> claim of its server token.</param>
     /// <param name="options">Settings; null uses the defaults.</param>
-    /// <param name="http">The client to send with; null makes one that doesn't follow redirects. A supplied client is not disposed.</param>
+    /// <param name="http">The client to send with; null makes one that doesn't follow redirects. A supplied client must not follow redirects (an answer from another address is refused), and is not disposed.</param>
     public SealedSessionOpener(Uri host, IBamClientRequestDecorator decorator, string actorKeyFingerprint, SealedSessionOpenerOptions? options = null, HttpClient? http = null)
     {
         ArgumentNullException.ThrowIfNull(host);
@@ -346,7 +347,8 @@ public sealed partial class SealedSessionOpener : IDisposable
             : host.Scheme + "://" + name + ":" + host.Port.ToString(CultureInfo.InvariantCulture);
     }
 
-    [GeneratedRegex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant)]
+    // \z, not $: $ also matches before a final line break, so "<32 hex>\n" would pass.
+    [GeneratedRegex("^[0-9a-f]{32}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex SessionIdPattern();
 
     private sealed record HostKey(byte[] Spki, string Fingerprint);

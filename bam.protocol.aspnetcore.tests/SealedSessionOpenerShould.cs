@@ -84,6 +84,8 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
                     Refuse("a session answer that is not JSON", host => host.RawSessionBody = "<html>"),
                     Refuse("a redirect from the host-key endpoint that the client followed", host => host.AnsweredFrom["/actor/server-key"] = new Uri("https://evil.example/collect")),
                     Refuse("a redirect from the session endpoint that the client followed", host => host.AnsweredFrom["/actor/session"] = new Uri("https://evil.example/collect")),
+                    Refuse("a signed upper-case session id", host => host.SignedSessionId = new string('A', 32)),
+                    Refuse("a session id with a line break after 32 hex characters", host => host.SignedSessionId = new string('a', 32) + "\n"),
                     Refuse("a session answer longer than 64 KiB", host => host.RawSessionBody = "{\"sessionId\":\"" + new string('a', 70 * 1024) + "\"}"),
                 };
                 return new RefusalOutcome(refused);
@@ -104,7 +106,12 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
                 because.ItsTrue($"a followed host-key redirect stops before any session is asked for ({followedKey.SessionRequests})", followedKey.SessionRequests == 0 && followedKey.Result.Contains("another address", StringComparison.Ordinal));
                 Refused followedSession = outcome.Refused[17];
                 because.ItsTrue($"a followed session redirect is refused ({followedSession.Result})", followedSession.Result.Contains("another address", StringComparison.Ordinal));
-                Refused tooLong = outcome.Refused[18];
+                foreach (Refused badId in new[] { outcome.Refused[18], outcome.Refused[19] })
+                {
+                    because.ItsTrue($"{badId.Case} is refused by the session id check ({badId.Result})", badId.Result.Contains("session id", StringComparison.Ordinal));
+                }
+
+                Refused tooLong = outcome.Refused[20];
                 because.ItsTrue($"an oversized answer is refused for its length ({tooLong.Result})", tooLong.Result.Contains("longer than", StringComparison.Ordinal));
             })
             .SoBeHappy()
@@ -378,6 +385,9 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
 
         public bool EchoClientKey { get; set; }
 
+        /// <summary>A session id the host signs instead of a fresh one, so only the client's own id check can refuse it.</summary>
+        public string? SignedSessionId { get; set; }
+
         public Func<SessionAnswer, SessionAnswer>? Tamper { get; set; }
 
         public HttpStatusCode SessionStatus { get; set; } = HttpStatusCode.OK;
@@ -475,9 +485,19 @@ public class SealedSessionOpenerShould : UnitTestMenuContainer
             SealedPublicKey.TryDecode(clientPublicKey, out byte[] clientSpki);
             using EphemeralEcdh serverKey = EphemeralEcdh.Generate();
             string serverPublicKey = EchoClientKey ? clientPublicKey : SealedPublicKey.Encode(serverKey.PublicKeySpki);
-            string sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            string sessionId = SignedSessionId ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
             long expires = DateTimeOffset.UtcNow.Add(Lifetime).ToUnixTimeSeconds();
-            byte[] transcript = SealedSessionTranscript.Build(SignedAudience, ActorFingerprint, sessionId, clientPublicKey, serverPublicKey, expires);
+            byte[] transcript;
+            try
+            {
+                transcript = SealedSessionTranscript.Build(SignedAudience, ActorFingerprint, sessionId, clientPublicKey, serverPublicKey, expires);
+            }
+            catch (ArgumentException)
+            {
+                // A field the transcript can't carry (a line break): the host signs something else, as a broken host might.
+                transcript = RandomNumberGenerator.GetBytes(32);
+            }
+
             byte[] signature = (SignWithOtherKey ? _otherKey : _hostKey).SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
             EcdhAgreementResult agreed = serverKey.Agree(clientSpki);
             using (EcdhAgreement agreement = agreed.Agreement!)
