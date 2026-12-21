@@ -438,6 +438,33 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void SettleOnlyTheForkTheSettleNames()
+    {
+        When.A<AccountKeyChainPushShould>("pushes a branch forking at seq 4 whose settle names seq 5 with the held entry at 4, and one naming seq 4",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountKeyChainPush judge = family.Judge();
+                AccountChainBuilder shared = family.Start().Add(Link("shared"), family.Laptop);
+                AccountChainBuilder held = shared.Fork(4).Add(Link("held at 4"), family.Laptop);
+                string heldHash = AccountKeyEnvelopeCodec.Hash(held.Envelopes[4]);
+                AccountChainBuilder pushed = shared.Fork(4).Add(Link("pushed at 4"), family.Phone).Add(Link("pushed at 5"), family.Phone);
+                AccountChainBuilder namesLater = pushed.Fork(6).AddPasskey(new SettleOperation(5, heldHash), family.Passkey);
+                AccountChainBuilder namesFork = pushed.Fork(6).AddPasskey(new SettleOperation(4, heldHash), family.Passkey);
+                return new ForkSeqOutcome(Describe(judge.Judge(held.Chain, namesLater.Chain)), Describe(judge.Judge(held.Chain, namesFork.Chain)));
+            })
+            .TheTest
+            .ShouldPass<ForkSeqOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a settle naming another seq doesn't settle this fork, whatever it discards ({outcome.NamesLater})", outcome.NamesLater == "Fork@4");
+                because.ItsTrue($"the same settle naming the fork does ({outcome.NamesFork})", outcome.NamesFork == "Settled@4");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void DecodeOnlyTheOneSpellingOfASettle()
     {
         When.A<AccountKeyChainPushShould>("decodes settle bytes with a fork at genesis, a padded forkseq and a hash in capitals",
@@ -572,6 +599,8 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
     private sealed record AfterSettleOutcome(string PushedRemovedAfter, string HeldRemovedAfter);
 
     private sealed record GenesisOutcome(string Restarted, string OtherAccount);
+
+    private sealed record ForkSeqOutcome(string NamesLater, string NamesFork);
 
     private sealed record ManySettlesOutcome(string OnlyThief, string ThenShared);
 
