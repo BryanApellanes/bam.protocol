@@ -468,6 +468,48 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void KeepTheCachedAnchorWhateverACallerWritesIntoItsChain()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches the laptop's branch, writes into an envelope of the chain it was handed and tries to swap one, then is served the phone's fork (bam.protocol#278)",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder fork = branches.Pushed();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held)))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(fork)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
+                AccountChainLookup first = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                IReadOnlyList<byte[]> handed = ((AccountChainLookup.Found)first).Chain.Envelopes;
+                handed[1][handed[1].Length - 1] ^= 0xFF;
+                bool swapped = false;
+                if (handed is byte[][] writable)
+                {
+                    writable[1] = new byte[] { 0 };
+                    swapped = true;
+                }
+
+                AccountChainLookup again = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup forked = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new AliasOutcome(swapped, again, forked);
+            })
+            .TheTest
+            .ShouldPass<AliasOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the handed-out list can't be cast back to an array and swapped", !outcome.Swapped);
+                because.ItsTrue($"the cache still hands out the chain as served ({outcome.Again})",
+                    outcome.Again is AccountChainLookup.Found { Chain: var chain } && new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev }, new DetachedSignatureVerifier()).Verify(chain) is AccountKeyVerification.Verified);
+                because.ItsTrue($"and the fork is still rewound against the whole cached chain ({outcome.Forked})", outcome.Forked is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static AccountChainLookup Second(Branches branches, AccountChainBuilder held, AccountChainBuilder second, HttpAccountChainSourceOptions options)
     {
         ManualClock clock = new ManualClock(Start);
@@ -622,6 +664,8 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             Release.Dispose();
         }
     }
+
+    private sealed record AliasOutcome(bool Swapped, AccountChainLookup Again, AccountChainLookup Forked);
 
     private sealed record SettleOutcome(AccountChainLookup Fork, AccountChainLookup Settled, AccountChainLookup WithoutPolicy);
 
