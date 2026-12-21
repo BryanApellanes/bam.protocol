@@ -234,7 +234,6 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
             {
                 using Family family = new Family();
                 using TestRecoveryPasskey second = new TestRecoveryPasskey();
-                AccountChainBuilder cloneThenReal = family.Pushed().Add(clone.AddRecovery(), family.Phone).AddPasskey(new SettleOperation(3, heldHash), family.Passkey);
                 AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop).Add(Link("shared"), family.Laptop);
                 AccountChainBuilder laptop = start.Fork(5).Add(Link("laptop"), family.Laptop);
                 AccountChainBuilder phone = start.Fork(5).Add(Link("phone"), family.Phone);
