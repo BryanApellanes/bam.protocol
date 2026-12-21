@@ -1,5 +1,6 @@
 using Bam.DependencyInjection;
 using Bam.Encryption;
+using Bam.Logging;
 using Bam.Protocol.ContentSignatures;
 
 namespace Bam.Protocol.Accounts;
@@ -53,7 +54,8 @@ public static class AccountChainSourceRegistration
             Timeout = Timeout.InfiniteTimeSpan,
         };
         TimeProvider time = registry.Contains<TimeProvider>() ? registry.Get<TimeProvider>() : TimeProvider.System;
-        HttpAccountChainSource source = new HttpAccountChainSource(http, level, homeDomain, signatures, options ?? new HttpAccountChainSourceOptions(), time);
+        ILogger? logger = registry.Contains<ILogger>() ? registry.Get<ILogger>() : null;
+        HttpAccountChainSource source = new HttpAccountChainSource(http, level, homeDomain, signatures, options ?? new HttpAccountChainSourceOptions(), time, logger);
         registry.For<RepositoryLevel>().UseSingleton(level);
         registry.For<HttpAccountChainSource>().UseSingleton(source);
         registry.For<IAccountKeyChainSource>().UseSingleton<IAccountKeyChainSource>(source);

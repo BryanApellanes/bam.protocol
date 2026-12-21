@@ -350,6 +350,11 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
                     .AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(pushed.Envelopes[3])), clone);
                 AccountChainBuilder realSettle = family.Pushed().AddPasskey(new SettleOperation(3, AccountKeyEnvelopeCodec.Hash(heldWithClone.Envelopes[3])), family.Passkey);
                 AccountChainBuilder cloneThenReal = family.Pushed().Add(clone.AddRecovery(), family.Phone).AddPasskey(new SettleOperation(3, heldHash), family.Passkey);
+                AccountChainBuilder shared = family.Start().Add(Link("shared"), family.Laptop);
+                AccountChainBuilder pushedAt4 = shared.Fork(4).Add(Link("pushed at 4"), family.Phone);
+                AccountChainBuilder heldRelisted = shared.Fork(4).Add(family.Passkey.RemoveRecovery(), family.Phone).Add(sameTag.AddRecovery(), family.Phone)
+                    .AddPasskey(new SettleOperation(4, AccountKeyEnvelopeCodec.Hash(pushedAt4.Envelopes[4])), sameTag);
+                AccountChainBuilder pushedSettles = pushedAt4.Fork(5).AddPasskey(new SettleOperation(4, AccountKeyEnvelopeCodec.Hash(heldRelisted.Envelopes[4])), family.Passkey);
                 AccountChainBuilder start = family.Start().Add(second.AddRecovery(), family.Laptop).Add(Link("shared"), family.Laptop);
                 AccountChainBuilder settleAtFork = start.Fork(5).AddPasskey(new SettleOperation(4, AccountChainBuilder.Tag("some other entry")), family.Passkey);
                 AccountChainBuilder pastSettle = start.Fork(5).Add(Link("phone"), family.Phone)
@@ -359,7 +364,8 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
                     Describe(judge.Judge(held.Chain, relistedAtFork.Chain)),
                     Describe(judge.Judge(heldWithClone.Chain, realSettle.Chain)),
                     Describe(judge.Judge(settleAtFork.Chain, pastSettle.Chain)),
-                    Describe(judge.Judge(held.Chain, cloneThenReal.Chain)));
+                    Describe(judge.Judge(held.Chain, cloneThenReal.Chain)),
+                    Describe(judge.Judge(heldRelisted.Chain, pushedSettles.Chain)));
             })
             .TheTest
             .ShouldPass<ListingOutcome>((because, outcome) =>
@@ -369,6 +375,7 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
                 because.ItsTrue($"and a clone's settle on the held branch doesn't stop the real passkey settling ({outcome.CloneOnHeld})", outcome.CloneOnHeld == "Settled@3");
                 because.ItsTrue($"a held settle at the fork seq itself still wins first ({outcome.SettleAtFork})", outcome.SettleAtFork == "Fork@5");
                 because.ItsTrue($"a clone listed on the pushed branch doesn't stop the real passkey's settle there ({outcome.CloneThenReal})", outcome.CloneThenReal == "Settled@3");
+                because.ItsTrue($"a held settle by the shared rptag re-listed with the thief's key after the fork doesn't win first ({outcome.HeldRelisted})", outcome.HeldRelisted == "Settled@4");
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -432,6 +439,33 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
             {
                 because.ItsTrue($"the same key starting over forks at genesis ({outcome.Restarted})", outcome.Restarted == "Fork@0");
                 because.ItsTrue($"and so does another account's chain ({outcome.OtherAccount})", outcome.OtherAccount == "Fork@0");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SettleOnlyTheForkTheSettleNames()
+    {
+        When.A<AccountKeyChainPushShould>("pushes a branch forking at seq 4 whose settle names seq 5 with the held entry at 4, and one naming seq 4",
+            () => this,
+            _ =>
+            {
+                using Family family = new Family();
+                AccountKeyChainPush judge = family.Judge();
+                AccountChainBuilder shared = family.Start().Add(Link("shared"), family.Laptop);
+                AccountChainBuilder held = shared.Fork(4).Add(Link("held at 4"), family.Laptop);
+                string heldHash = AccountKeyEnvelopeCodec.Hash(held.Envelopes[4]);
+                AccountChainBuilder pushed = shared.Fork(4).Add(Link("pushed at 4"), family.Phone).Add(Link("pushed at 5"), family.Phone);
+                AccountChainBuilder namesLater = pushed.Fork(6).AddPasskey(new SettleOperation(5, heldHash), family.Passkey);
+                AccountChainBuilder namesFork = pushed.Fork(6).AddPasskey(new SettleOperation(4, heldHash), family.Passkey);
+                return new ForkSeqOutcome(Describe(judge.Judge(held.Chain, namesLater.Chain)), Describe(judge.Judge(held.Chain, namesFork.Chain)));
+            })
+            .TheTest
+            .ShouldPass<ForkSeqOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a settle naming another seq doesn't settle this fork, whatever it discards ({outcome.NamesLater})", outcome.NamesLater == "Fork@4");
+                because.ItsTrue($"the same settle naming the fork does ({outcome.NamesFork})", outcome.NamesFork == "Settled@4");
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -567,11 +601,13 @@ public class AccountKeyChainPushShould : UnitTestMenuContainer
 
     private sealed record FirstSettleOutcome(string Unsettled, string AgainstSettled, string OtherWay, string Sibling, string SiblingUnsettled, string EarlierFork, string EarlierUnsettled);
 
-    private sealed record ListingOutcome(string FreshSalt, string RelistedAtFork, string CloneOnHeld, string SettleAtFork, string CloneThenReal);
+    private sealed record ListingOutcome(string FreshSalt, string RelistedAtFork, string CloneOnHeld, string SettleAtFork, string CloneThenReal, string HeldRelisted);
 
     private sealed record AfterSettleOutcome(string PushedRemovedAfter, string HeldRemovedAfter);
 
     private sealed record GenesisOutcome(string Restarted, string OtherAccount);
+
+    private sealed record ForkSeqOutcome(string NamesLater, string NamesFork);
 
     private sealed record ManySettlesOutcome(string OnlyThief, string ThenShared);
 

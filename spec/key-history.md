@@ -103,11 +103,26 @@ returns a chain only when every step passes:
 7. The document's `level`, `accountId`, `headSeq`, `headHash` and `keys` equal the projection of the
    verified envelopes. Otherwise: `ProjectionDisagrees`. A repository can't show a compromised key as
    current, or rename a device, even for display.
-8. When the reader already verified a chain for this account, the new chain must extend it or be a
-   prefix of it. A chain that extends it replaces it. A chain it extends (the repository, or a lagging
-   replica, is behind) is answered with the cached chain, which is kept. A chain that differs at or below
-   either head is `Rewound`, and the cached chain is kept. This decision is made against the cached chain
-   at the moment of writing, not the one the lookup started with, so overlapping lookups can't rewind it.
+8. When the reader already verified a chain for this account, it judges the new chain against it as a
+   domain judges a push (account-key-chain.md, "Pushing a chain"; bam.protocol#252):
+   - `Extended`: the new chain replaces the cached one, with this fetch's time and `ETag`.
+   - `Settled`: a recovery passkey listed before the fork settled it for the new chain, which replaces the
+     cached one the same way.
+   - `AlreadyHeld` (the same chain): the cached chain is renewed with this fetch's time and `ETag` (or the
+     cached `ETag`, when this answer carries none the reader keeps), as a `304` renews it.
+   - `Behind` (the repository, or a lagging replica, served a prefix): the answer is the cached chain,
+     which is kept with the time it was last confirmed.
+   - `Fork` or `ConflictBelowHead`: `Rewound`, and the cached chain is kept.
+
+   This decision is made against the cached chain at the moment of writing, not the one the lookup started
+   with, so overlapping lookups can't rewind it. Passkey-signed entries, a `settle` among them, verify only
+   for a reader configured with its level's relying parties; any other reader refuses them in step 5.
+   The cached chain is verified again on every fetch, a `304` included, before anything is decided. Should it
+   no longer verify (its relying parties changed, say), it is cut back to the entries before the one refused,
+   which still verify and still anchor the account, and the reader logs a warning; the new chain is judged
+   against what is left, so a `304` or the same chain served again is then refused, never renewed. When no
+   part of it verifies, it is dropped with a warning, and the new chain is verified on its own and stored
+   only if it verifies.
 
 ### Cache
 
@@ -125,8 +140,10 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
   domain (the account server, whoiam.is: same level, another address, documents at the same
   `keys/{accountId}` path) asks it next, without `If-None-Match`, within its own fetch timeout. The home
   domain's document goes through the same steps, step 8 included, against the same cached chain, so neither
-  can rewind what the other served. Its refusal stands. Its `404` doesn't, because only the repository is
-  asked to hold every account: the answer is then the same as when the home domain is down. The reader
+  can rewind what the other served. Its refusal stands, except `Malformed` and `TooLarge`: a document that
+  doesn't read says nothing about the account, so the answer is the same as when the home domain is down,
+  and the reader logs a warning naming the host (bam.protocol#268). Its `404` doesn't stand either, because
+  only the repository is asked to hold every account. The repository's own `Malformed` and `TooLarge` stand. The reader
   keeps only the repository's `ETag`s.
 - When neither answers, the reader uses the chain it holds now if it reaches the seq and the repository
   or the home domain confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
@@ -134,8 +151,11 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
   long an outage can hide one. With no such chain the answer is *unavailable*, which a verifier reads as
   unverified, never as valid.
 - The same limit applies when a source answers with an older chain than the one held (a lagging
-  repository, or a home domain restored from a backup): the reader answers with the chain it holds only if
-  it was confirmed within the limit, and otherwise the answer is *unavailable*. An older chain says nothing
+  repository, or a home domain restored from a backup; `Behind` in step 8): the reader answers with the chain
+  it holds only if it was confirmed within the limit, and otherwise the answer is *unavailable*. Only a
+  `Behind` answer is held to the limit: a chain the fetch stored is never held back, however long the fetch
+  took. After a `Behind` answer the reader doesn't ask again for the same interval as after any other answer
+  (bam.protocol#266), so a lagging repository costs one request per interval, not one per lookup. An older chain says nothing
   about removals past its own head, so it doesn't renew the held one. The freshness window must not be
   longer than the staleness limit.
 - Every chain a reader returns says when the repository or the home domain last confirmed it, so a verify

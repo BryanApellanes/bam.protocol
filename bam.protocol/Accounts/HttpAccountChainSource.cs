@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using Bam.Encryption;
+using Bam.Logging;
 using Bam.Protocol.ContentSignatures;
 
 namespace Bam.Protocol.Accounts;
@@ -33,10 +34,14 @@ namespace Bam.Protocol.Accounts;
 /// lookups to anonymous callers still rate-limits them, since every new account id costs one fetch.
 /// </para>
 /// <para>
-/// The cached chain is also the anchor against rewinding: a 404 doesn't remove it, a shorter chain the repository
-/// serves later is answered with the cached one, and a chain that differs at or below the cached head is refused as
-/// <see cref="AccountChainLookupRefusal.Rewound"/>. The anchor lives only as long as the cache entry: a restart or an
-/// eviction forgets it.
+/// The cached chain is also the anchor against rewinding. Every verified chain is judged against it by
+/// <see cref="AccountKeyChainPush.Judge"/> (spec/account-key-chain.md, "Pushing a chain"; bam.protocol#252): a chain that
+/// extends it, or settles a fork with a recovery passkey listed before the fork, replaces it; a shorter chain the
+/// repository serves later is answered with the cached one; any other chain that differs at or below the cached head
+/// (a fork nothing settles, or a removed device rewriting history) is refused as
+/// <see cref="AccountChainLookupRefusal.Rewound"/>. A 404 doesn't remove the anchor. It lives only as long as the cache
+/// entry: a restart or an eviction forgets it. Passkey-signed entries verify only under
+/// <see cref="HttpAccountChainSourceOptions.RelyingParties"/>.
 /// </para>
 /// </summary>
 public sealed class HttpAccountChainSource : IAccountKeyChainSource
@@ -46,6 +51,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     private readonly RepositoryLevel? _homeDomain;
     private readonly HttpAccountChainSourceOptions _options;
     private readonly AccountKeyChainVerifier _verifier;
+    private readonly AccountKeyChainPush _push;
+    private readonly ILogger? _logger;
+    private const int MaximumSettleAttempts = 4;
     private readonly KeyHistoryProjection _projection = new KeyHistoryProjection();
     private readonly TimeProvider _time;
     private readonly object _gate = new object();
@@ -83,6 +91,22 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <exception cref="ArgumentException"><paramref name="level"/>, <paramref name="homeDomain"/> or
     /// <paramref name="options"/> can't be used.</exception>
     public HttpAccountChainSource(HttpClient http, RepositoryLevel level, RepositoryLevel? homeDomain, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time)
+        : this(http, level, homeDomain, signatures, options, time, null)
+    {
+    }
+
+    /// <summary>Builds the source with a home domain and a logger.</summary>
+    /// <param name="http">The client the documents are fetched with; see the other constructors.</param>
+    /// <param name="level">The level and repository this source trusts.</param>
+    /// <param name="homeDomain">The home domain asked when the repository is down, or null.</param>
+    /// <param name="signatures">Verifies each entry's signature.</param>
+    /// <param name="options">The cache, size and time limits, and the level's relying parties.</param>
+    /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
+    /// <param name="logger">Gets a warning when the home domain serves a document that doesn't read or is too large
+    /// (bam.protocol#268); null for none.</param>
+    /// <exception cref="ArgumentException"><paramref name="level"/>, <paramref name="homeDomain"/> or
+    /// <paramref name="options"/> can't be used, or the relying-party policy is for another level.</exception>
+    public HttpAccountChainSource(HttpClient http, RepositoryLevel level, RepositoryLevel? homeDomain, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time, ILogger? logger)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(level);
@@ -116,7 +140,16 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         _homeDomain = homeDomain;
         _options = options;
         _time = time;
-        _verifier = new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = level.Level, MaximumEntries = options.MaximumEntries }, signatures);
+        IRelyingPartyPolicy relyingParties = options.RelyingParties
+            ?? throw new ArgumentException("RelyingParties must not be null; use RelyingPartyPolicy.None for none.", nameof(options));
+        if (relyingParties.Level is ProcessModes policyLevel && policyLevel != level.Level)
+        {
+            throw new ArgumentException($"The relying-party policy is for the {AccountKeyEntryCodec.LevelName(policyLevel)} level, not {AccountKeyEntryCodec.LevelName(level.Level)}.", nameof(options));
+        }
+
+        _logger = logger;
+        _verifier = new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = level.Level, MaximumEntries = options.MaximumEntries }, signatures, relyingParties);
+        _push = new AccountKeyChainPush(_verifier);
     }
 
     /// <summary>The level this source trusts.</summary>
@@ -202,14 +235,14 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     {
         try
         {
-            AccountChainLookup outcome = await FetchAsync(accountId, address, cached).ConfigureAwait(false);
+            Fetched outcome = await FetchAsync(accountId, address, cached).ConfigureAwait(false);
             lock (_gate)
             {
-                Remember(accountId, new Asked(_time.GetUtcNow(), outcome is AccountChainLookup.Found ? null : outcome));
+                Remember(accountId, new Asked(_time.GetUtcNow(), outcome.Lookup is AccountChainLookup.Found ? null : outcome.Lookup, outcome.Behind));
                 _inFlight.Remove(accountId);
             }
 
-            started.SetResult(outcome);
+            started.SetResult(outcome.Lookup);
         }
         catch (Exception ex)
         {
@@ -226,40 +259,49 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// Asks the repository once and, when it is down and there is a home domain, the home domain once. An answer from
     /// neither comes back as <see cref="AccountChainLookup.Unavailable"/> whatever is cached; each caller then falls back
     /// for the seq it asked for. A refusal from the home domain stands (it fails closed); its 404 doesn't, since only the
-    /// repository is asked to hold every account. Either source's older chain is answered with the cached one only within
+    /// repository is asked to hold every account; nor does a home document that doesn't read or is too large, which says
+    /// nothing about the account (bam.protocol#268): both are the same as the home domain being down, and the second is
+    /// logged as a warning. Either source's older chain is answered with the cached one only within
     /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/> (<see cref="Unconfirmed"/>).
     /// </summary>
-    private async Task<AccountChainLookup> FetchAsync(string accountId, Uri address, CachedChain? cached)
+    private async Task<Fetched> FetchAsync(string accountId, Uri address, CachedChain? cached)
     {
-        AccountChainLookup repository = await FetchFromAsync(_level, accountId, address, cached).ConfigureAwait(false);
-        if (repository is not AccountChainLookup.Unavailable down || _homeDomain is null)
+        Fetched repository = await FetchFromAsync(_level, accountId, address, cached).ConfigureAwait(false);
+        if (repository.Lookup is not AccountChainLookup.Unavailable down || _homeDomain is null)
         {
             return Unconfirmed(repository, $"The repository at {_level.BaseUri} served an older chain than the one held.");
         }
 
-        AccountChainLookup home = await FetchFromAsync(_homeDomain, accountId, _homeDomain.DocumentUri(accountId), null).ConfigureAwait(false);
-        return home switch
+        Fetched home = await FetchFromAsync(_homeDomain, accountId, _homeDomain.DocumentUri(accountId), null).ConfigureAwait(false);
+        switch (home.Lookup)
         {
-            AccountChainLookup.NotFound => new AccountChainLookup.Unavailable($"{down.Message} The home domain at {_homeDomain.BaseUri} has no chain for the account."),
-            AccountChainLookup.Unavailable homeDown => new AccountChainLookup.Unavailable($"{down.Message} {homeDown.Message}"),
-            _ => Unconfirmed(home, $"{down.Message} The home domain at {_homeDomain.BaseUri} served an older chain than the one held."),
-        };
+            case AccountChainLookup.NotFound:
+                return new Fetched(new AccountChainLookup.Unavailable($"{down.Message} The home domain at {_homeDomain.BaseUri} has no chain for the account."), false);
+            case AccountChainLookup.Unavailable homeDown:
+                return new Fetched(new AccountChainLookup.Unavailable($"{down.Message} {homeDown.Message}"), false);
+            case AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Malformed or AccountChainLookupRefusal.TooLarge } unusable:
+                _logger?.AddEntry("The home domain at {0} answered 200 for account {1} with a document it can't use ({2}): {3}", LogEventType.Warning,
+                    _homeDomain.BaseUri.ToString(), accountId, unusable.Code.ToString(), unusable.Message);
+                return new Fetched(new AccountChainLookup.Unavailable($"{down.Message} The home domain at {_homeDomain.BaseUri} served a document it can't use ({unusable.Code})."), false);
+            default:
+                return Unconfirmed(home, $"{down.Message} The home domain at {_homeDomain.BaseUri} served an older chain than the one held.");
+        }
     }
 
     /// <summary>
-    /// Holds a source's older chain to the staleness limit. When <see cref="Settle"/> answered a fetch with the cached chain
-    /// because the source served a prefix of it, nothing confirmed the cached chain: the prefix says nothing about removals
-    /// past its own head. So the cached chain stands in only while it is younger than
-    /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>, as it would for a source that couldn't answer;
-    /// past it the lookup is unavailable. Any other answer passes through. A chain this fetch stored, a 304 included,
-    /// carries this fetch's time and is never held back.
+    /// Holds a source's older chain to the staleness limit. When <see cref="Settle"/> judged the fetched chain
+    /// <see cref="AccountKeyPushResult.Behind"/> and answered with the cached chain, nothing confirmed the cached chain: a
+    /// prefix says nothing about removals past its own head. So the cached chain stands in only while it is younger than
+    /// <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>, as it would for a source that couldn't answer; past it
+    /// the lookup is unavailable. Only a Behind answer is held back: a chain this fetch stored, a 304 included, is never
+    /// held back, however long the fetch took.
     /// </summary>
-    private AccountChainLookup Unconfirmed(AccountChainLookup outcome, string message)
+    private Fetched Unconfirmed(Fetched outcome, string message)
     {
-        if (outcome is AccountChainLookup.Found found && _options.MaximumStaleFor is TimeSpan stale && _time.GetUtcNow() - found.FetchedAt >= stale)
+        if (outcome.Behind && outcome.Lookup is AccountChainLookup.Found found && _options.MaximumStaleFor is TimeSpan stale && _time.GetUtcNow() - found.FetchedAt >= stale)
         {
             // Each caller's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
-            return new AccountChainLookup.Unavailable(message);
+            return new Fetched(new AccountChainLookup.Unavailable(message), true);
         }
 
         return outcome;
@@ -270,7 +312,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <c>If-None-Match</c>, or null to send none; only the repository's <c>ETag</c>s are kept, so the home domain is never
     /// sent one and its own isn't stored.
     /// </summary>
-    private async Task<AccountChainLookup> FetchFromAsync(RepositoryLevel source, string accountId, Uri address, CachedChain? revalidate)
+    private async Task<Fetched> FetchFromAsync(RepositoryLevel source, string accountId, Uri address, CachedChain? revalidate)
     {
         bool fromRepository = ReferenceEquals(source, _level);
         CachedChain? cached = revalidate;
@@ -296,14 +338,14 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
                 body = await ReadCappedAsync(response.Content, deadline.Token).ConfigureAwait(false);
                 if (body is null)
                 {
-                    return new AccountChainLookup.Refused(AccountChainLookupRefusal.TooLarge, $"The document is over {_options.MaximumDocumentBytes} bytes.");
+                    return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.TooLarge, $"The document is over {_options.MaximumDocumentBytes} bytes."), false);
                 }
             }
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
         {
             string why = ex is OperationCanceledException ? $"didn't answer within {_options.FetchTimeout}" : $"couldn't be reached: {ex.Message}";
-            return new AccountChainLookup.Unavailable($"{(fromRepository ? "The repository" : "The home domain")} at {source.BaseUri} {why}.");
+            return new Fetched(new AccountChainLookup.Unavailable($"{(fromRepository ? "The repository" : "The home domain")} at {source.BaseUri} {why}."), false);
         }
 
         if (status == HttpStatusCode.NotModified && cached is not null)
@@ -314,16 +356,16 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         if (status == HttpStatusCode.NotFound)
         {
             // The cached chain stays as the rewind anchor: an honest repository keeps every chain it accepted.
-            return new AccountChainLookup.NotFound();
+            return new Fetched(new AccountChainLookup.NotFound(), false);
         }
 
         if (status != HttpStatusCode.OK || body is null)
         {
-            return new AccountChainLookup.Unavailable($"{(fromRepository ? "The repository" : "The home domain")} answered {(int)status} for {address}.");
+            return new Fetched(new AccountChainLookup.Unavailable($"{(fromRepository ? "The repository" : "The home domain")} answered {(int)status} for {address}."), false);
         }
 
         AccountChainLookup checkedLookup = Check(accountId, body);
-        return checkedLookup is AccountChainLookup.Found found ? Settle(accountId, found, fromRepository ? etag : null, now) : checkedLookup;
+        return checkedLookup is AccountChainLookup.Found found ? Settle(accountId, found, fromRepository ? etag : null, now) : new Fetched(checkedLookup, false);
     }
 
     /// <summary>
@@ -332,8 +374,12 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// after a 404). After a chain, only a lookup for a seq past the cached head is replayed, with the cached chain (which
     /// has no entry at that seq, so nothing verifies against it). A cached chain that reaches the seq only gets here once
     /// it is older than <see cref="HttpAccountChainSourceOptions.CacheFor"/>, and then the lookup asks, so the replay never
-    /// stretches CacheFor (bam.protocol#261). After a refusal the same refusal is replayed, and after an error the cached
-    /// chain is used when it reaches the seq, as <see cref="Fallback"/> would. Null means ask. Called under the gate.
+    /// stretches CacheFor (bam.protocol#261). After a chain judged <see cref="AccountKeyPushResult.Behind"/> (a lagging
+    /// source), a lookup the cached chain reaches is answered from it as <see cref="Unconfirmed"/> would, without asking
+    /// again, so a lagging repository costs one request per interval rather than one per lookup (bam.protocol#266); the
+    /// interval runs from the Behind answer, while the cached chain keeps the time it was last confirmed. After a refusal
+    /// the same refusal is replayed, and after an error the cached chain is used when it reaches the seq, as
+    /// <see cref="Fallback"/> would. Null means ask. Called under the gate.
     /// </summary>
     private AccountChainLookup? Replay(string accountId, CachedChain? cached, long minimumHeadSeq, DateTimeOffset now)
     {
@@ -352,6 +398,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         return asked.Miss switch
         {
+            null when asked.Behind => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached)
+                : Usable(cached, minimumHeadSeq, $"An older chain than the one held was served at {asked.At:O}.", now),
             null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached) : null,
             AccountChainLookup.Unavailable unavailable => Usable(cached, minimumHeadSeq, unavailable.Message, now),
             _ => asked.Miss,
@@ -427,32 +475,169 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     }
 
     /// <summary>
-    /// Decides what a verified chain does to the cache, against the entry that is cached now rather than the one the
-    /// fetch started with. Fetches for one account don't overlap (they share one request), so this is defence in depth: a
-    /// later change that lets them overlap still can't rewind the cache. A chain that extends the cached one (or the same
-    /// chain, on a 304) replaces it; a chain the cached one extends is answered with the cached one, which is left as
-    /// it is; a chain that differs at or below either head is <see cref="AccountChainLookupRefusal.Rewound"/>.
+    /// Decides what a verified chain does to the cache, by <see cref="AccountKeyChainPush.Judge"/> against the entry cached
+    /// now rather than the one the fetch started with.
+    /// <list type="bullet">
+    /// <item><see cref="AccountKeyPushResult.Extended"/> and <see cref="AccountKeyPushResult.Settled"/> replace the cached
+    /// chain, with this fetch's time and <c>ETag</c>.</item>
+    /// <item><see cref="AccountKeyPushResult.AlreadyHeld"/> (the same chain, a 304 included) renews it: the same chain and
+    /// this fetch's time, with this fetch's <c>ETag</c>, or the cached one when this fetch has none (the home domain's
+    /// are never kept), since the bytes are the same.</item>
+    /// <item><see cref="AccountKeyPushResult.Behind"/> is answered with the cached chain, left as it is, and marked Behind
+    /// for <see cref="Unconfirmed"/> and <see cref="Replay"/>.</item>
+    /// <item><see cref="AccountKeyPushResult.Fork"/> and <see cref="AccountKeyPushResult.ConflictBelowHead"/> are
+    /// <see cref="AccountChainLookupRefusal.Rewound"/>, and the cached chain is kept.</item>
+    /// </list>
+    /// The cached chain is verified again first (<see cref="Verifiable"/>), on every fetch, a 304 included, so a chain
+    /// that stopped verifying is never renewed. <c>Judge</c> verifies chains too, so both run outside the gate, which
+    /// every account shares; a fetched chain with the cached head short-cuts to AlreadyHeld without <c>Judge</c>. The answer is applied under the gate only if the cached entry is still the one it was judged
+    /// against, and otherwise judged again. Fetches for one account share one request, so that doesn't happen today: it is
+    /// defence in depth against a later change that lets them overlap.
     /// </summary>
-    private AccountChainLookup Settle(string accountId, AccountChainLookup.Found found, EntityTagHeaderValue? etag, DateTimeOffset now)
+    private Fetched Settle(string accountId, AccountChainLookup.Found found, EntityTagHeaderValue? etag, DateTimeOffset now)
     {
-        lock (_gate)
+        for (int attempt = 0; attempt < MaximumSettleAttempts; attempt++)
         {
-            _cache.TryGetValue(accountId, out CachedChain? current);
-            if (current is null || found.State.HashAt(current.State.HeadSeq) == current.State.HeadHash)
+            CachedChain? current = Cached(accountId);
+            CachedChain? anchor = current is null ? null : Verifiable(accountId, current);
+            AccountKeyPushResult judged = anchor is null ? Fresh(current, found)
+                : Same(anchor, found) ? new AccountKeyPushResult.AlreadyHeld()
+                : JudgeOrUnavailable(anchor, found);
+            lock (_gate)
             {
-                CachedChain entry = new CachedChain(found.Chain, found.State, etag, now, Bytes(found.Chain));
+                _cache.TryGetValue(accountId, out CachedChain? live);
+                if (!ReferenceEquals(live, current))
+                {
+                    continue;
+                }
+
+                if (!ReferenceEquals(anchor, current))
+                {
+                    current = Replace(accountId, current!, anchor);
+                }
+
+                return Apply(accountId, current, judged, found, etag, now);
+            }
+        }
+
+        return new Fetched(new AccountChainLookup.Unavailable("The cached chain kept changing while the fetched one was judged."), false);
+    }
+
+    /// <summary>Applies a judged answer to the cache. Called under the gate, with the entry the answer was judged against.</summary>
+    private Fetched Apply(string accountId, CachedChain? current, AccountKeyPushResult judged, AccountChainLookup.Found found, EntityTagHeaderValue? etag, DateTimeOffset now)
+    {
+        switch (judged)
+        {
+            case AccountKeyPushResult.Extended or AccountKeyPushResult.Settled or AccountKeyPushResult.AlreadyHeld:
+                EntityTagHeaderValue? kept = judged is AccountKeyPushResult.AlreadyHeld ? etag ?? current?.ETag : etag;
+                CachedChain entry = new CachedChain(found.Chain, found.State, kept, now, Bytes(found.Chain));
                 Store(accountId, current, entry);
-                return found with { FetchedAt = entry.FetchedAt };
-            }
-
-            if (current.State.HashAt(found.State.HeadSeq) == found.State.HeadHash)
-            {
-                return FoundIn(current);
-            }
-
-            return new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain doesn't extend the one already verified at seq {current.State.HeadSeq}.");
+                return new Fetched(found with { FetchedAt = entry.FetchedAt }, false);
+            case AccountKeyPushResult.Behind:
+                return new Fetched(FoundIn(current!), true);
+            case AccountKeyPushResult.Fork fork:
+                return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain forks from the one already verified (head {current!.State.HeadSeq}) at seq {fork.ForkSeq}, and no settle decides it."), false);
+            case AccountKeyPushResult.ConflictBelowHead conflict:
+                return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain's entry at seq {conflict.Seq} is signed by a device the chain already verified (head {current!.State.HeadSeq}) removed."), false);
+            case AccountKeyPushResult.Refused refused:
+                return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.Unverified, $"The chain was refused at seq {refused.Seq}: {refused.Code}."), false);
+            case Undecided undecided:
+                return new Fetched(new AccountChainLookup.Unavailable(undecided.Message), false);
+            default:
+                throw new InvalidOperationException($"Unexpected push result {judged.GetType().Name}.");
         }
     }
+
+    /// <summary>
+    /// The cached chain as it verifies now. It verified when it was stored, under this source's verifier, but a
+    /// relying-party policy can change what verifies (bam.protocol#252's repair handoff). A chain that no longer verifies
+    /// is cut back to the entries before the one refused, which still verify and still anchor the account; the cut is
+    /// logged as a warning. When genesis itself is refused nothing is left, and the fetched chain is judged as if none
+    /// were cached. Runs outside the gate.
+    /// </summary>
+    private CachedChain? Verifiable(string accountId, CachedChain cached)
+    {
+        if (_verifier.Verify(cached.Chain) is not AccountKeyVerification.Refused refused)
+        {
+            return cached;
+        }
+
+        string seq = refused.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (refused.Seq > 0)
+        {
+            AccountKeyChain prefix = new AccountKeyChain(cached.Chain.Envelopes.Take((int)refused.Seq));
+            if (_verifier.Verify(prefix) is AccountKeyVerification.Verified verified)
+            {
+                _logger?.AddEntry("The cached chain for account {0} no longer verifies at seq {1} ({2}); it is cut back to the {3} entries before it.", LogEventType.Warning,
+                    accountId, seq, refused.Code.ToString(), seq);
+                return new CachedChain(prefix, verified.State, null, cached.FetchedAt, Bytes(prefix));
+            }
+        }
+
+        _logger?.AddEntry("The cached chain for account {0} no longer verifies at seq {1} ({2}), and no part of it does; it is dropped, and the account has no anchor until a chain verifies.", LogEventType.Warning,
+            accountId, seq, refused.Code.ToString());
+        return null;
+    }
+
+    /// <summary>
+    /// The answer when no cached chain anchors the fetched one: Extended when nothing was cached. When the cached chain
+    /// was dropped (see <see cref="Verifiable"/>), the fetched chain is verified first, because a 304 or a same-head
+    /// answer is the cached chain itself, which hasn't been checked under the verifier as it is now.
+    /// </summary>
+    private AccountKeyPushResult Fresh(CachedChain? current, AccountChainLookup.Found found)
+    {
+        if (current is null)
+        {
+            return new AccountKeyPushResult.Extended(found.State, 0);
+        }
+
+        return _verifier.Verify(found.Chain) switch
+        {
+            AccountKeyVerification.Verified verified => new AccountKeyPushResult.Extended(verified.State, 0),
+            AccountKeyVerification.Refused refused => new AccountKeyPushResult.Refused(refused.Code, refused.Seq, refused.Message),
+            _ => throw new InvalidOperationException("Unexpected verification result."),
+        };
+    }
+
+    /// <summary>
+    /// <see cref="AccountKeyChainPush.Judge"/>, which throws <see cref="ArgumentException"/> when the anchor doesn't verify.
+    /// It just did in <see cref="Verifiable"/>, so this can only happen with a verifier or policy that answers differently
+    /// from one call to the next; the lookup is then unavailable and the cache is left as it is.
+    /// </summary>
+    private AccountKeyPushResult JudgeOrUnavailable(CachedChain anchor, AccountChainLookup.Found found)
+    {
+        try
+        {
+            return _push.Judge(anchor.Chain, found.Chain);
+        }
+        catch (ArgumentException ex)
+        {
+            return new Undecided($"The cached chain verified and then didn't, so the fetched chain couldn't be judged: {ex.Message}");
+        }
+    }
+
+    /// <summary>Puts the repaired anchor in place of the cached entry, or removes the entry when nothing of it verified. Called under the gate.</summary>
+    private CachedChain? Replace(string accountId, CachedChain current, CachedChain? anchor)
+    {
+        if (anchor is not null)
+        {
+            Store(accountId, current, anchor);
+            return anchor;
+        }
+
+        _cache.Remove(accountId);
+        _cachedBytes -= current.Bytes;
+        return null;
+    }
+
+    /// <summary>A judgement that couldn't be made; <see cref="Apply"/> answers it as unavailable.</summary>
+    private sealed record Undecided(string Message) : AccountKeyPushResult
+    {
+        public override bool Accepted => false;
+    }
+
+    private static bool Same(CachedChain cached, AccountChainLookup.Found found) =>
+        cached.State.HeadSeq == found.State.HeadSeq && cached.State.HeadHash == found.State.HeadHash;
 
     /// <summary>
     /// Answers a lookup the repository couldn't, from the chain cached now when it reaches the seq asked for. Reading the
@@ -548,8 +733,12 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
     private static long Bytes(AccountKeyChain chain) => chain.Envelopes.Sum(envelope => (long)envelope.Length);
 
-    /// <summary>When the repository was last asked about an account, and its answer when that wasn't a chain.</summary>
-    private sealed record Asked(DateTimeOffset At, AccountChainLookup? Miss);
+    /// <summary>When the repository was last asked about an account, its answer when that wasn't a chain, and whether the
+    /// chain it served was behind the cached one.</summary>
+    private sealed record Asked(DateTimeOffset At, AccountChainLookup? Miss, bool Behind);
+
+    /// <summary>One fetch's answer, and whether it was the cached chain answering for a source that served an older one.</summary>
+    private sealed record Fetched(AccountChainLookup Lookup, bool Behind);
 
     private sealed record CachedChain(AccountKeyChain Chain, AccountKeyState State, EntityTagHeaderValue? ETag, DateTimeOffset FetchedAt, long Bytes);
 }

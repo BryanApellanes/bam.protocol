@@ -67,6 +67,14 @@ public sealed class HttpAccountChainSourceOptions
     /// </summary>
     public TimeSpan FetchTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// The relying parties whose passkeys may sign entries at this level (bam.protocol#251), such as a recovery passkey's
+    /// <c>settle</c> (bam.protocol#252). Default <see cref="RelyingPartyPolicy.None"/>: a chain carrying any passkey-signed
+    /// entry is refused as <see cref="AccountChainLookupRefusal.Unverified"/>, so a settled fork can't be read. A policy
+    /// for another level makes the source's constructor throw.
+    /// </summary>
+    public IRelyingPartyPolicy RelyingParties { get; init; } = RelyingPartyPolicy.None;
+
     /// <summary>The longest <see cref="FetchTimeout"/> allowed: one hour.</summary>
     public static readonly TimeSpan MaximumFetchTimeout = TimeSpan.FromHours(1);
 
