@@ -111,6 +111,10 @@ public enum AccountKeyRefusal
 
     /// <summary>A recovery passkey tried to remove the last current device key. Only a device key may do that, itself included.</summary>
     PasskeyCannotRemoveLastDevice = 32,
+
+    /// <summary>A <c>settle</c> entry was signed by a device key, names a fork at or after its own seq, or discards the
+    /// chain's own entry at the fork (D4, bam.protocol#252).</summary>
+    BadSettle = 33,
 }
 
 /// <summary>

@@ -9,6 +9,9 @@ namespace Bam.Protocol.Accounts;
 /// apply: a passkey isn't a Software key;</item>
 /// <item><c>mark-compromised</c> follows the device-key rules without D8: it names a removed device key and may only
 /// tighten the removal;</item>
+/// <item><c>settle</c> names a fork before its own seq and discards an entry other than the chain's own at that seq, else
+/// <see cref="AccountKeyRefusal.BadSettle"/>. It changes no keys: <see cref="AccountKeyChainPush"/> reads it when a pushed
+/// chain forks from the accepted one (D4, bam.protocol#252);</item>
 /// <item><c>add-device</c> and <c>reset-devices</c> are delayed entries, refused as <see cref="AccountKeyRefusal.NotYetSupported"/>
 /// until part C's delays land (bam.protocol#253);</item>
 /// <item>anything else (<c>genesis</c>, <c>add-recovery</c>, <c>remove-recovery</c>, <c>link</c>, <c>unlink</c>) is refused as
@@ -45,6 +48,15 @@ public static class AccountKeyPasskeyFolder
                 return null;
             case MarkCompromisedOperation mark:
                 return AccountKeyFolder.MarkCompromisedBy(state, mark);
+            case SettleOperation settle:
+                if (settle.ForkSeq >= entry.Seq)
+                {
+                    return new AccountKeyRuleBreak(AccountKeyRefusal.BadSettle, "settle names a fork at or after its own seq.");
+                }
+
+                return state.HashAt(settle.ForkSeq) == settle.DiscardedHash
+                    ? new AccountKeyRuleBreak(AccountKeyRefusal.BadSettle, "settle discards the chain's own entry at the fork.")
+                    : null;
             case AddDeviceOperation:
             case ResetDevicesOperation:
                 return new AccountKeyRuleBreak(AccountKeyRefusal.NotYetSupported, $"A passkey-signed {AccountKeyEntryCodec.OpName(entry.Operation.Op)} is delayed, and part C's delay rules aren't here yet (bam.protocol#253).");

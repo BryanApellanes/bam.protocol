@@ -1087,6 +1087,192 @@ def account_key_chain_passkeys():
     })
 
 
+def account_key_chain_push():
+    """The push rules (bam.protocol#252, part C slice C3): pairs of an accepted chain and a pushed one with the result a
+    domain gives, and the settle entries the verifier refuses. Written to its own file so the chains above stay byte for
+    byte as they were."""
+    laptop, laptop_r = account_key('account push laptop'), account_key('account push laptop request')
+    phone, phone_r = account_key('account push phone'), account_key('account push phone request')
+    recovery, thief = account_key('account push recovery'), account_key('account push thief')
+    second = account_key('account push second recovery')
+    account = laptop.fingerprint()
+    rp_id, origin, level = 'whoiam.is', 'https://dev.whoiam.is', 'dev'
+    since = 1764633600
+
+    def passkey(key, label):
+        salt = hashlib.sha256(b'account push salt ' + label).digest()[:16]
+        credential = hashlib.sha256(b'account push credential ' + label).digest()[:16]
+        return {'key': key, 'salt': salt, 'credential': credential, 'rpTag': hmac.new(salt, rp_id.encode(), hashlib.sha256).hexdigest(),
+                'signer': 'passkey:' + rp_id + ':' + b64url(credential)}
+
+    shared, stolen = passkey(recovery, b'recovery'), passkey(thief, b'thief')
+    other = passkey(second, b'second recovery')
+    # The thief's key under the shared passkey's public credential id: once with a fresh salt, once with the shared rptag.
+    clone = dict(passkey(thief, b'clone'), credential=shared['credential'], signer=shared['signer'])
+    same_tag = dict(shared, key=thief)
+
+    def recovery_fields(p):
+        return [('rptag', p['rpTag']), ('credential', b64url(p['credential'])), ('cosekey', b64url(cose_ec2(p['key'])))]
+
+    def payload_of(seq, prev, op, fields, signer_line, account_id=None):
+        lines = ['account:' + (account_id or account), 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
+        lines += [key + ':' + value for key, value in fields]
+        lines.append('signer:' + signer_line)
+        return account_payload(lines)
+
+    def device(op, fields, signer, account_id=None):
+        def make(seq, prev):
+            payload = payload_of(seq, prev, op, fields, signer.fingerprint(), account_id)
+            return envelope_der(payload, der(*low_s_sign(signer.d, payload)))
+        return make
+
+    def by_passkey(op, fields, p):
+        def make(seq, prev):
+            payload = payload_of(seq, prev, op, fields, p['signer'])
+            client = (b'{"type":"webauthn.get","challenge":"' + b64url(hashlib.sha256(payload).digest()).encode() + b'","origin":"'
+                      + origin.encode() + b'","crossOrigin":false}')
+            authenticator = hashlib.sha256(rp_id.encode()).digest() + bytes([0x05]) + (0).to_bytes(4, 'big')
+            signature = der(*low_s_sign(p['key'].d, authenticator + hashlib.sha256(client).digest()))
+            return envelope_webauthn(payload, authenticator, client, signature, rp_id, p['salt'])
+        return make
+
+    def chain(*steps):
+        out, prev = [], ''
+        for seq, step in enumerate(steps):
+            envelope = step(seq, prev)
+            out.append(envelope)
+            prev = hashlib.sha256(envelope).hexdigest()
+        return out
+
+    def h(envelope):
+        return hashlib.sha256(envelope).hexdigest()
+
+    def link_by(label, signer):
+        return device('link', [('domaintag', tag('account push domain', label)), ('handletag', tag('account push handle', label)),
+                               ('nonce', 'link-nonce-0000000001')], signer)
+
+    start = [
+        device('genesis', [('device', b64url(laptop.spki)), ('request', b64url(laptop_r.spki)), ('name', 'Laptop'), ('protection', 'hardware'),
+                           ('level', level)], laptop),
+        device('add-device', [('device', b64url(phone.spki)), ('request', b64url(phone_r.spki)), ('name', 'Phone'), ('protection', 'strongbox')], laptop),
+        device('add-recovery', recovery_fields(shared), laptop),
+    ]
+
+    def settle(fork_seq, discarded, p=shared):
+        return by_passkey('settle', [('forkseq', str(fork_seq)), ('discarded', discarded)], p)
+
+    held = chain(*start, link_by('laptop', laptop))
+    pushed = chain(*start, link_by('phone', phone))
+    longer = chain(*start, link_by('laptop', laptop), link_by('longer', laptop))
+    removed_laptop = chain(*start, device('remove-device', [('fingerprint', laptop.fingerprint()), ('reason', 'compromised'), ('since', str(since))], phone))
+    stolen_laptop = chain(*start, link_by('stolen laptop', laptop))
+    settled = chain(*start, link_by('phone', phone), settle(3, h(held[3])))
+    own_passkey = chain(*start, link_by('phone', phone), device('add-recovery', recovery_fields(stolen), phone), settle(3, h(held[3]), stolen))
+    readded = chain(*start, link_by('phone', phone), device('remove-recovery', recovery_fields(shared)[:2], phone),
+                    device('add-recovery', recovery_fields(shared), phone), settle(3, h(held[3])))
+    held_removed = chain(*start, device('remove-recovery', recovery_fields(shared)[:2], laptop))
+    after_removal = chain(*start, link_by('phone', phone), settle(3, h(held_removed[3])))
+    wrong_entry = chain(*start, link_by('phone', phone), settle(3, tag('account push', 'some other entry')))
+    owner_laptop = chain(*start, link_by('owner laptop', laptop), settle(3, h(removed_laptop[3])))
+    start2 = start + [device('add-recovery', recovery_fields(other), laptop)]
+    laptop2 = chain(*start2, link_by('laptop', laptop))
+    phone2 = chain(*start2, link_by('phone', phone))
+    settled_laptop2 = chain(*start2, link_by('laptop', laptop), settle(4, h(phone2[4])))
+    settled_phone2 = chain(*start2, link_by('phone', phone), settle(4, h(laptop2[4]), other))
+    sibling2 = chain(*start2, link_by('fresh sibling', phone), settle(4, h(laptop2[4]), other))
+    start3 = start2 + [link_by('shared', laptop)]
+    phone3 = chain(*start3, link_by('phone', phone))
+    settled_laptop3 = chain(*start3, link_by('laptop', laptop), settle(5, h(phone3[5])))
+    earlier = chain(*start2, link_by('earlier fork', phone), settle(4, h(settled_laptop3[4]), other))
+    fresh_salt = chain(*start, link_by('phone', phone), device('add-recovery', recovery_fields(clone), phone), settle(3, h(held[3]), clone))
+    relisted_at_fork = chain(*start, device('remove-recovery', recovery_fields(shared)[:2], phone),
+                             device('add-recovery', recovery_fields(same_tag), phone), settle(3, h(held[3]), same_tag))
+    held_with_clone = chain(*start, link_by('laptop', laptop), device('add-recovery', recovery_fields(clone), laptop), settle(3, h(pushed[3]), clone))
+    real_settle = chain(*start, link_by('phone', phone), settle(3, h(held_with_clone[3])))
+    clone_then_real = chain(*start, link_by('phone', phone), device('add-recovery', recovery_fields(clone), phone), settle(3, h(held[3])))
+    settle_then_remove = chain(*start, link_by('phone', phone), settle(3, h(held[3])), device('remove-recovery', recovery_fields(shared)[:2], phone))
+    held_settle_then_remove = chain(*start2, link_by('laptop', laptop), settle(4, h(phone2[4])), device('remove-recovery', recovery_fields(shared)[:2], laptop))
+    restarted = chain(device('genesis', [('device', b64url(laptop.spki)), ('request', b64url(laptop_r.spki)), ('name', 'Laptop started over'),
+                                         ('protection', 'hardware'), ('level', level)], laptop), *start[1:])
+    other_account = chain(device('genesis', [('device', b64url(phone.spki)), ('request', b64url(phone_r.spki)), ('name', 'Phone'),
+                                             ('protection', 'strongbox'), ('level', level)], phone, phone.fingerprint()))
+    settle_at_fork = chain(*start3, settle(4, tag('account push', 'some other entry')))
+    past_settle = chain(*start3, link_by('phone', phone), settle(5, h(settle_at_fork[5]), other))
+
+    def pair(name, accepted, pushed_chain, expect):
+        return {'name': name, 'acceptedBase64': [b64(e) for e in accepted], 'pushedBase64': [b64(e) for e in pushed_chain], 'expect': expect}
+
+    pairs = [
+        pair('the same chain', held, held, {'result': 'AlreadyHeld'}),
+        pair('a longer chain', held, longer, {'result': 'Extended', 'firstNewSeq': 4, 'headSeq': 4}),
+        pair('a shorter chain', longer, held, {'result': 'Behind'}),
+        pair('a first push', [], held, {'result': 'Extended', 'firstNewSeq': 0, 'headSeq': 3}),
+        pair('a removed key rewrites seq 3', removed_laptop, stolen_laptop,
+             {'result': 'ConflictBelowHead', 'seq': 3, 'envelopeHash': h(stolen_laptop[3]), 'signer': laptop.fingerprint()}),
+        pair('two current devices write seq 3', held, pushed, {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(pushed[3])]}),
+        pair('a recovery both branches list settles the fork', held, settled,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held[3])], 'headSeq': 4}),
+        pair('the discarded branch pushed back', settled, held,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(e) for e in settled[3:]], 'pushedBranch': [h(held[3])]}),
+        pair('a settle by a passkey listed only on the pushed branch', held, own_passkey,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in own_passkey[3:]]}),
+        pair('a settle by the shared passkey after the pushed branch re-added it', held, readded,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in readded[3:]]}),
+        pair('a settle by a passkey the held branch removed after the fork', held_removed, after_removal,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held_removed[3])], 'headSeq': 4}),
+        pair('a settle naming another entry', held, wrong_entry,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in wrong_entry[3:]]}),
+        pair('a shared-passkey settle beats a device the held branch removed at the fork', removed_laptop, owner_laptop,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(removed_laptop[3])], 'headSeq': 4}),
+        pair('a settled fork against a second shared passkey\'s settle', settled_laptop2, settled_phone2,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop2[4:]], 'pushedBranch': [h(e) for e in settled_phone2[4:]]}),
+        pair('a fresh sibling at a settled fork, settled by a second shared passkey', settled_laptop2, sibling2,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop2[4:]], 'pushedBranch': [h(e) for e in sibling2[4:]]}),
+        pair('a fork below a settled one, settled by a second shared passkey', settled_laptop3, earlier,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in settled_laptop3[4:]], 'pushedBranch': [h(e) for e in earlier[4:]]}),
+        pair('a settle by the shared credential id under a fresh salt and the thief\'s key', held, fresh_salt,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in fresh_salt[3:]]}),
+        pair('a settle after removing the shared passkey at the fork and re-listing its rptag with the thief\'s key', held, relisted_at_fork,
+             {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in relisted_at_fork[3:]]}),
+        pair('a clone\'s settle on the held branch doesn\'t stop the shared passkey settling', held_with_clone, real_settle,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(e) for e in held_with_clone[3:]], 'headSeq': 4}),
+        pair('a clone listed on the pushed branch doesn\'t stop the shared passkey\'s settle there', held, clone_then_real,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held[3])], 'headSeq': 5}),
+        pair('a settle, then the owner removing its passkey on the same branch', held, settle_then_remove,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held[3])], 'headSeq': 5}),
+        pair('a held settle, then the owner removing its passkey, against a second shared passkey\'s settle', held_settle_then_remove, settled_phone2,
+             {'result': 'Fork', 'forkSeq': 4, 'heldBranch': [h(e) for e in held_settle_then_remove[4:]], 'pushedBranch': [h(e) for e in settled_phone2[4:]]}),
+        pair('the same key starting the chain over', held, restarted,
+             {'result': 'Fork', 'forkSeq': 0, 'heldBranch': [h(e) for e in held], 'pushedBranch': [h(e) for e in restarted]}),
+        pair('another account\'s chain', held, other_account,
+             {'result': 'Fork', 'forkSeq': 0, 'heldBranch': [h(e) for e in held], 'pushedBranch': [h(e) for e in other_account]}),
+        pair('a held settle at the fork seq itself, against a second shared passkey\'s settle', settle_at_fork, past_settle,
+             {'result': 'Fork', 'forkSeq': 5, 'heldBranch': [h(settle_at_fork[5])], 'pushedBranch': [h(e) for e in past_settle[5:]]}),
+    ]
+
+    refused = [
+        ('a device key signs settle', chain(*start, link_by('phone', phone), device('settle', [('forkseq', '3'), ('discarded', h(held[3]))], laptop)), 'BadSettle', 4),
+        ('a settle names a fork at its own seq', chain(*start, link_by('phone', phone), settle(4, h(held[3]))), 'BadSettle', 4),
+        ('a settle discards its own chain\'s entry', chain(*start, link_by('phone', phone), settle(3, h(pushed[3]))), 'BadSettle', 4),
+        ('a settle names a fork at genesis', chain(*start, link_by('phone', phone), settle(0, h(held[0]))), 'MalformedEntry', 4),
+    ]
+
+    write('account-key-chain-push.json', {
+        'description': 'The push rules (bam.protocol#252; spec/account-key-chain.md, "Pushing a chain"). For each pair, judge the pushed '
+                       'chain against the accepted one, both as dev chains with the relying-party policy below, and get the result '
+                       'given, with its fields. Each refused chain is refused with the code and position given when verified on its own. '
+                       'The keys are test keys, as in account-key-chain.json.',
+        'relyingPartyPolicy': {'level': level, 'relyingParties': [{'rpId': rp_id, 'origins': [origin]}]},
+        'keys': [{'name': key.name, 'privateScalarHex': b32(key.d).hex(), 'spkiBase64Url': b64url(key.spki), 'fingerprint': key.fingerprint()}
+                 for key in (laptop, laptop_r, phone, phone_r, recovery, thief, second)],
+        'accountId': account,
+        'level': level,
+        'pairs': pairs,
+        'refusedChains': [{'name': name, 'envelopesBase64': [b64(e) for e in envelopes], 'refusal': code, 'seq': seq}
+                          for name, envelopes, code, seq in refused],
+    })
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Key history (bam.protocol#124, spec/key-history.md)
 
@@ -1664,3 +1850,4 @@ if __name__ == '__main__':
     messages()
     content_signature(account_key_chain())
     account_key_chain_passkeys()
+    account_key_chain_push()

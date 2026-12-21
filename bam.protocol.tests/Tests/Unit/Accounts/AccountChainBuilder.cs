@@ -49,13 +49,13 @@ internal sealed class TestDevice : IDisposable
 /// </summary>
 internal sealed class TestRecoveryPasskey : IDisposable
 {
-    public TestRecoveryPasskey(string rpId = "whoiam.is", string origin = "https://dev.whoiam.is")
+    public TestRecoveryPasskey(string rpId = "whoiam.is", string origin = "https://dev.whoiam.is", byte[]? credentialId = null, byte[]? salt = null)
     {
         Key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         RpId = rpId;
         Origin = origin;
-        CredentialId = RandomNumberGenerator.GetBytes(16);
-        Salt = RandomNumberGenerator.GetBytes(16);
+        CredentialId = credentialId ?? RandomNumberGenerator.GetBytes(16);
+        Salt = salt ?? RandomNumberGenerator.GetBytes(16);
         RpTag = Convert.ToHexStringLower(HMACSHA256.HashData(Salt, Encoding.ASCII.GetBytes(rpId)));
         EccPublicKey publicKey = new EccPublicKey(PublicKeyFactory.CreateKey(Key.ExportSubjectPublicKeyInfo()));
         CoseKey = CborWriter.Encode(Bam.Encryption.Cose.CoseKey.FromEcc(publicKey, CoseAlgorithm.ES256).ToCbor());
@@ -105,7 +105,16 @@ internal sealed class AccountChainBuilder
         Add(new GenesisOperation(genesis.Key, level), genesis.DeviceKey, genesis.Fingerprint);
     }
 
+    private AccountChainBuilder(string accountId, IEnumerable<byte[]> envelopes)
+    {
+        AccountId = accountId;
+        _envelopes.AddRange(envelopes);
+    }
+
     public string AccountId { get; }
+
+    /// <summary>A new builder holding this chain's first <paramref name="length"/> envelopes, to write another branch from there.</summary>
+    public AccountChainBuilder Fork(int length) => new AccountChainBuilder(AccountId, _envelopes.Take(length));
 
     public AccountKeyChain Chain => new AccountKeyChain(_envelopes);
 

@@ -103,7 +103,7 @@ public sealed class AccountKeyPasskeyCheck
             return Fail(AccountKeyRefusal.UnknownRecovery, "The signer isn't a listed recovery passkey.");
         }
 
-        string rpTag = Convert.ToHexStringLower(HMACSHA256.HashData(envelope.Salt!, Encoding.ASCII.GetBytes(rpId)));
+        string rpTag = RpTag(envelope.Salt!, rpId);
         AccountRecoveryRecord? recovery = listed.FirstOrDefault(candidate => string.Equals(candidate.RpTag, rpTag, StringComparison.Ordinal));
         if (recovery is null)
         {
@@ -297,4 +297,10 @@ public sealed class AccountKeyPasskeyCheck
     }
 
     private static AccountKeyPasskeyResult.Failed Fail(AccountKeyRefusal code, string message) => new AccountKeyPasskeyResult.Failed(code, message);
+
+    /// <summary>A recovery passkey's <c>rptag</c>: <c>HMAC-SHA256(salt, RP id)</c>, lowercase hex.</summary>
+    /// <param name="salt">The envelope's salt.</param>
+    /// <param name="rpId">The RP id the assertion was made for.</param>
+    /// <returns>The tag its <c>add-recovery</c> carries.</returns>
+    internal static string RpTag(byte[] salt, string rpId) => Convert.ToHexStringLower(HMACSHA256.HashData(salt, Encoding.ASCII.GetBytes(rpId)));
 }
