@@ -1189,6 +1189,7 @@ def account_key_chain_push():
                              device('add-recovery', recovery_fields(same_tag), phone), settle(3, h(held[3]), same_tag))
     held_with_clone = chain(*start, link_by('laptop', laptop), device('add-recovery', recovery_fields(clone), laptop), settle(3, h(pushed[3]), clone))
     real_settle = chain(*start, link_by('phone', phone), settle(3, h(held_with_clone[3])))
+    clone_then_real = chain(*start, link_by('phone', phone), device('add-recovery', recovery_fields(clone), phone), settle(3, h(held[3])))
     settle_at_fork = chain(*start3, settle(4, tag('account push', 'some other entry')))
     past_settle = chain(*start3, link_by('phone', phone), settle(5, h(settle_at_fork[5]), other))
 
@@ -1229,6 +1230,8 @@ def account_key_chain_push():
              {'result': 'Fork', 'forkSeq': 3, 'heldBranch': [h(held[3])], 'pushedBranch': [h(e) for e in relisted_at_fork[3:]]}),
         pair('a clone\'s settle on the held branch doesn\'t stop the shared passkey settling', held_with_clone, real_settle,
              {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(e) for e in held_with_clone[3:]], 'headSeq': 4}),
+        pair('a clone listed on the pushed branch doesn\'t stop the shared passkey\'s settle there', held, clone_then_real,
+             {'result': 'Settled', 'forkSeq': 3, 'discardedBranch': [h(held[3])], 'headSeq': 5}),
         pair('a held settle at the fork seq itself, against a second shared passkey\'s settle', settle_at_fork, past_settle,
              {'result': 'Fork', 'forkSeq': 5, 'heldBranch': [h(settle_at_fork[5])], 'pushedBranch': [h(e) for e in past_settle[5:]]}),
     ]
