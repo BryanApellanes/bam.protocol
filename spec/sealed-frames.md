@@ -220,6 +220,18 @@ Content-Type: application/bam-sealed+json
   (`application/problem+json`), not an unsealed one.
 - Only a request refused before its frame opened gets an unsealed answer: a refusal of actor auth
   (`401`, `403`, `429`, `503`) or a refused frame (`401`, section 7).
+- **One request at a time.** A session carries one request and its answer before the next request:
+  the client sends a request only after the previous answer's `last` frame, and the host refuses a
+  frame that arrives before it has sent that frame (section 7). So the `s2c` frames after request `n`
+  are request `n`'s answer, and an answer can't be passed off as another request's.
+- **A session that ends mid-answer.** The session can end after the host opened a request's frame and
+  before it sealed the answer's `last` frame: another frame arrived, the session reached `expires`,
+  the host changed its key, evicted the session or restarted. The host can seal nothing more. A single
+  answer becomes an unsealed `401`; a stream stops without a `last` frame. The request may have been
+  acted on, so the client treats it as a request whose answer was lost in transit and opens a new
+  session before anything else.
+- **Expiry.** The host opens and seals no frame after `expires`. An answer still being sent then ends
+  as above.
 - The status line and headers are not sealed and not protected. A host that seals answers puts
   nothing in a header that the sealed body should hide, and a client takes nothing from them but
   whether there is a body to open.
@@ -233,7 +245,8 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
    higher.
 3. `contentType` holds no control character, and the tag verifies, with the associated data built
    from the frame's own fields.
-4. On the host, the frame says `last: true`. A request is one frame.
+4. On the host, the frame says `last: true` (a request is one frame), and the host has sent the
+   `last` frame of the previous request's answer (one request at a time, section 6).
 
 - Nothing is decrypted, parsed or acted on before the tag verifies.
 - When 2, 3 or 4 fails, the receiver ends the session: it forgets the keys and refuses every later
@@ -245,10 +258,10 @@ A receiver opens a frame only if all of these hold, and checks them in this orde
   costs the client one round trip to open another.
 - Checking the sequence number, opening the frame and advancing the sequence are one step for each
   session and direction. When two requests on one session arrive together with the same sequence
-  number, exactly one is opened and the session ends. The opened request may already have been acted
-  on, but its answer can't be sealed once the session has ended: the host answers it with `401`, as
-  it answers the other, and the client treats it as a request lost in transit. The host numbers its
-  answers in the order it sends them.
+  number, exactly one is opened and the session ends; the opened one's answer is lost as in "A
+  session that ends mid-answer" (section 6).
+- The host checks `expires` against its own clock and enforces it. A client's check 1 allows for the
+  same clock skew it allows in actor auth, and otherwise leaves expiry to the host.
 
 ## The session store
 
@@ -285,9 +298,11 @@ The host keeps its open sessions in one store per host process.
   `Content-Type` (a `200 application/json` included), is a failure, never data: end the session and
   open a new one. Take the outcome from the sealed content type and plaintext, never from the
   status line.
-- Keep one request in flight per session. Two requests at once on one session may end it, so a
-  client that sends in parallel (several `fetch` calls, several threads) opens a separate session
-  for each concurrent stream.
+- Keep one request in flight per session: send the next request only after the previous answer's
+  `last` frame. A second request before then ends the session, so a client that sends in parallel
+  (several `fetch` calls, several threads) opens a separate session for each concurrent stream.
+- When an answer is cut short (an unsealed `401`, or a stream with no `last` frame), treat the
+  request as possibly acted on, and open a new session.
 - Open a new session when a frame is refused with `401`: the session may have expired, been ended,
   or been lost to a host restart.
 

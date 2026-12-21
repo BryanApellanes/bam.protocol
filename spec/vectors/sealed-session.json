@@ -112,7 +112,7 @@
     },
     {
       "name": "a server key in compressed form",
-      "why": "Only the named-curve, uncompressed encoding is accepted on this wire.",
+      "why": "Only the named-curve, uncompressed encoding is accepted on this wire. Signed over this text, so only the encoding refuses it.",
       "pinnedKey": "server",
       "audience": "https://api.example.test",
       "actorKeyFingerprint": "c8449ca1a637dfe26203b4057660ae8c5f2faaa31300501319db1195b581914c",
@@ -121,11 +121,11 @@
       "serverPublicKey": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADIcQs86GrKxnhtMB6LJimphC2AtKCPFmUlSlyEcoNeR0",
       "expires": 1790003600,
       "signingKey": "server",
-      "signature": "MEYCIQDdjLyOw2CX4H5hmR3w6QEYqrfYPMfnEFX8GV8oGxSUJwIhALpArWVnONOnfyjwfpe5EFY_6PXh_JjniyZbrTk6ikk9"
+      "signature": "MEQCIGo2qxdkDP1yifERa6L_kRXaeIl2pz_zLYlba9uDWn3JAiBdXNfW3YTJ3La51VGEY7JvsMqCj1YZ2SywDbQMQCmtfA"
     },
     {
       "name": "a server key that is not on the curve",
-      "why": "Well encoded, but the point is not on P-256. A receiver checks the point before using it.",
+      "why": "Well encoded, but the point is not on P-256. A receiver checks the point before using it. Signed over this text, so only the point check refuses it.",
       "pinnedKey": "server",
       "audience": "https://api.example.test",
       "actorKeyFingerprint": "c8449ca1a637dfe26203b4057660ae8c5f2faaa31300501319db1195b581914c",
@@ -134,7 +134,7 @@
       "serverPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIcQs86GrKxnhtMB6LJimphC2AtKCPFmUlSlyEcoNeR3Rue-K6ewwYUj4fjlH544lmETrnAwH36Mxi1OqR-UCvg",
       "expires": 1790003600,
       "signingKey": "server",
-      "signature": "MEYCIQDdjLyOw2CX4H5hmR3w6QEYqrfYPMfnEFX8GV8oGxSUJwIhALpArWVnONOnfyjwfpe5EFY_6PXh_JjniyZbrTk6ikk9"
+      "signature": "MEUCIQDJcmfKkaitqdqNmBQxQgi6NiTiu8Q6ljM6GLZD0kIIGwIgOUIHbGW4ZQxcvH3fhKVTIZ0sSnNMI2_e6tLSdkJAeqw"
     },
     {
       "name": "an empty signature",
