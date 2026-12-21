@@ -30,8 +30,9 @@ public abstract record AccountKeyPasskeyResult
 /// <item>the envelope is kind 2, else <see cref="AccountKeyRefusal.WrongSignatureKind"/>;</item>
 /// <item>part 5 equals the signer line's RP id, else <see cref="AccountKeyRefusal.BadAssertion"/>;</item>
 /// <item>the policy allows the RP id, else <see cref="AccountKeyRefusal.RpIdNotAllowed"/>;</item>
-/// <item>a listed recovery has the signer's credential id, else <see cref="AccountKeyRefusal.UnknownRecovery"/>, and
-/// <c>HMAC-SHA256(salt, RP id)</c> is its <c>rptag</c>, else <see cref="AccountKeyRefusal.RpTagMismatch"/>;</item>
+/// <item>among the listed recoveries with the signer's credential id (none: <see cref="AccountKeyRefusal.UnknownRecovery"/>),
+/// one has <c>HMAC-SHA256(salt, RP id)</c> as its <c>rptag</c>, else <see cref="AccountKeyRefusal.RpTagMismatch"/>; that
+/// listing's key checks the signature;</item>
 /// <item>clientDataJSON is strict UTF-8 JSON with no repeated member, of type <c>webauthn.get</c>, with the challenge
 /// <see cref="TaggedPayload.ChallengeFor"/> of the payload and no true <c>crossOrigin</c>, else
 /// <see cref="AccountKeyRefusal.BadAssertion"/>; its origin is allowed, else <see cref="AccountKeyRefusal.OriginNotAllowed"/>;</item>
