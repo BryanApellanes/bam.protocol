@@ -212,7 +212,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         {
             DateTimeOffset now = _time.GetUtcNow();
             _cache.TryGetValue(accountId, out cached);
-            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now - cached.FetchedAt < _options.CacheFor)
+            // A chain fetched "after now" means the clock moved back; its age can't be known, so it isn't fresh (bam.protocol#280).
+            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now >= cached.FetchedAt && now - cached.FetchedAt < _options.CacheFor)
             {
                 return FoundIn(cached);
             }
@@ -317,7 +318,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// </summary>
     private Fetched Unconfirmed(Fetched outcome, string message)
     {
-        if (outcome.Behind && outcome.Lookup is AccountChainLookup.Found found && _options.MaximumStaleFor is TimeSpan stale && _time.GetUtcNow() - found.FetchedAt >= stale)
+        if (outcome.Behind && outcome.Lookup is AccountChainLookup.Found found && StaleAt(found.FetchedAt, _time.GetUtcNow()) is not null)
         {
             // Each caller's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
             return new Fetched(new AccountChainLookup.Unavailable(message), true);
@@ -391,7 +392,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// Answers without asking the repository when it was asked about this account within the last
     /// <see cref="HttpAccountChainSourceOptions.RefetchAfter"/> (<see cref="HttpAccountChainSourceOptions.NotFoundFor"/>
     /// after a 404). After a chain, only a lookup for a seq past the cached head is replayed, with the cached chain (which
-    /// has no entry at that seq, so nothing verifies against it). A cached chain that reaches the seq only gets here once
+    /// has no entry at that seq, so nothing verifies against it), held to <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>
+    /// like every answer from the cache (bam.protocol#279). A cached chain that reaches the seq only gets here once
     /// it is older than <see cref="HttpAccountChainSourceOptions.CacheFor"/>, and then the lookup asks, so the replay never
     /// stretches CacheFor (bam.protocol#261). After a chain judged <see cref="AccountKeyPushResult.Behind"/> (a lagging
     /// source), a lookup the cached chain reaches is answered from it as <see cref="Unconfirmed"/> would, without asking
@@ -417,9 +419,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         return asked.Miss switch
         {
-            null when asked.Behind => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached)
+            null when asked.Behind => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? Short(cached, $"An older chain than the one held was served at {asked.At:O}.", now)
                 : Usable(cached, minimumHeadSeq, $"An older chain than the one held was served at {asked.At:O}.", now),
-            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? FoundIn(cached) : null,
+            null => cached is not null && cached.State.HeadSeq < minimumHeadSeq ? Short(cached, $"The repository's chain ended at seq {cached.State.HeadSeq} at {asked.At:O}.", now) : null,
             AccountChainLookup.Unavailable unavailable => Usable(cached, minimumHeadSeq, unavailable.Message, now),
             _ => asked.Miss,
         };
@@ -677,13 +679,28 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             return new AccountChainLookup.Unavailable(message);
         }
 
-        if (_options.MaximumStaleFor is TimeSpan stale && now - cached.FetchedAt >= stale)
-        {
-            return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, longer ago than MaximumStaleFor ({stale}).");
-        }
-
-        return FoundIn(cached);
+        return Short(cached, message, now);
     }
+
+    /// <summary>
+    /// A replayed answer short of the seq asked for: the cached chain as the repository last confirmed it, so the caller
+    /// sees how far it reaches, held to <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/> like every answer from
+    /// the cache (bam.protocol#279).
+    /// </summary>
+    private AccountChainLookup Short(CachedChain cached, string message, DateTimeOffset now) =>
+        Stale(cached, now) is TimeSpan stale
+            ? new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, not within MaximumStaleFor ({stale}) of now ({now:O}).")
+            : FoundIn(cached);
+
+    /// <summary>
+    /// The staleness limit, when the cached chain was confirmed at least that long ago, or "after now" because the clock
+    /// moved back, so its age can't be known (bam.protocol#280); otherwise null.
+    /// </summary>
+    private TimeSpan? Stale(CachedChain cached, DateTimeOffset now) => StaleAt(cached.FetchedAt, now);
+
+    /// <summary><see cref="Stale"/> for a chain confirmed at <paramref name="confirmedAt"/>.</summary>
+    private TimeSpan? StaleAt(DateTimeOffset confirmedAt, DateTimeOffset now) =>
+        _options.MaximumStaleFor is TimeSpan stale && (now < confirmedAt || now - confirmedAt >= stale) ? stale : null;
 
     private static AccountChainLookup.Found FoundIn(CachedChain cached) =>
         new AccountChainLookup.Found(cached.Chain, cached.State, true) { FetchedAt = cached.FetchedAt };
