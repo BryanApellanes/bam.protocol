@@ -221,7 +221,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<HomeMalformedOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"with a fresh cache the cached chain is found, not renewed ({outcome.MalformedWithCache})", outcome.MalformedWithCache is AccountChainLookup.Found { State.HeadSeq: 9 } found && found.FetchedAt == Start);
-                because.ItsTrue($"with no cache the lookup is unavailable, not refused ({outcome.TooLargeNoCache})", outcome.TooLargeNoCache is AccountChainLookup.Unavailable { Message: var message } && message.Contains("TooLarge"));
+                because.ItsTrue($"with no cache the lookup is unavailable, not refused ({outcome.TooLargeNoCache})", outcome.TooLargeNoCache is AccountChainLookup.Unavailable { Message: string message } && message.Contains("TooLarge"));
                 because.ItsTrue($"the repository's own malformed document is still refused ({outcome.FromRepository})", outcome.FromRepository is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Malformed });
                 because.ItsTrue($"and each home document was logged as a warning naming the home domain ({string.Join(" | ", outcome.Warnings)})",
                     outcome.Warnings.Count == 2 && outcome.Warnings.All(warning => warning.Contains(KeyHistoryFixture.Home.Host)));
@@ -537,7 +537,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<UndecidedOutcome>((because, outcome) =>
             {
                 because.ItsTrue("the policy refused Judge's check of the cached chain", outcome.PolicyRefused);
-                because.ItsTrue($"the lookup is unavailable, saying why ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: var message } && message.Contains("verified and then didn't"));
+                because.ItsTrue($"the lookup is unavailable, saying why ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: string message } && message.Contains("verified and then didn't"));
                 because.ItsTrue($"the cached chain was left as it was: the branch served again is rewound against it ({outcome.Again})", outcome.Again is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
                 because.ItsTrue($"and the settled chain's ETag is still the one sent ({outcome.ThirdIfNoneMatch})", outcome.ThirdIfNoneMatch == "\"settled\"");
             })
@@ -567,13 +567,15 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 signatures.Source = null;
                 clock.Advance(TimeSpan.FromMinutes(6));
                 AccountChainLookup offline = source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                return new ChangingOutcome(judged, signatures.Replaced, offline);
+                return new ChangingOutcome(judged, signatures.Replaced, signatures.JudgeCalls, offline);
             })
             .TheTest
             .ShouldPass<ChangingOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the cached entry was replaced while the fetched chain was judged ({outcome.Replaced} times)", outcome.Replaced >= 4);
-                because.ItsTrue($"the lookup gives up as unavailable ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: var message } && message.Contains("kept changing"));
+                because.ItsTrue($"the cached entry was replaced while the fetched chain was judged ({outcome.Replaced} times)", outcome.Replaced > 0);
+                // MaximumSettleAttempts is 4: judged four times, each against a cached entry that changed under it, and then it gives up.
+                because.ItsTrue($"Judge ran once per settle attempt, four times ({outcome.JudgeCalls})", outcome.JudgeCalls == 4);
+                because.ItsTrue($"the lookup gives up as unavailable ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: string message } && message.Contains("kept changing"));
                 because.ItsTrue($"and head 9 wasn't stored over the changing entry: head 7 answers the outage ({outcome.Offline})", outcome.Offline is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 7 });
             })
             .SoBeHappy()
@@ -604,7 +606,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<BehindReplayOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"the older chain is answered from the cache ({outcome.Behind})", outcome.Behind is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
-                because.ItsTrue($"the replay 12 seconds later is past the limit and unavailable ({outcome.Replayed})", outcome.Replayed is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"the replay 12 seconds later is past the limit and unavailable ({outcome.Replayed})", outcome.Replayed is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
                 because.ItsTrue($"and was answered without asking again ({outcome.Requests} requests)", outcome.Requests == 2);
             })
             .SoBeHappy()
@@ -637,7 +639,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<ShortReplayOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"within the limit the replay shows how far the cached chain reaches ({outcome.Within})", outcome.Within is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
-                because.ItsTrue($"past it the replay is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"past it the replay is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
                 because.ItsTrue($"and neither asked the repository again ({outcome.Requests} requests)", outcome.Requests == 2);
             })
             .SoBeHappy()
@@ -667,7 +669,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<ShortReplayOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"within the limit the replay shows head 9 ({outcome.Within})", outcome.Within is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 9 });
-                because.ItsTrue($"past it the replay is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"past it the replay is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
                 because.ItsTrue($"and neither asked the repository again ({outcome.Requests} request)", outcome.Requests == 1);
             })
             .SoBeHappy()
@@ -696,7 +698,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<BackwardsOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"the cached chain isn't served as fresh: the repository was asked ({outcome.Requests} requests)", outcome.Requests == 2);
-                because.ItsTrue($"and with it down, a chain confirmed after now is too stale to stand in ({outcome.Backwards})", outcome.Backwards is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"and with it down, a chain confirmed after now is too stale to stand in ({outcome.Backwards})", outcome.Backwards is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -722,7 +724,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<AccountChainLookup>((because, lookup) =>
             {
-                because.ItsTrue($"nothing confirmed the cached chain, and its age can't be known, so it doesn't stand in ({lookup})", lookup is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"nothing confirmed the cached chain, and its age can't be known, so it doesn't stand in ({lookup})", lookup is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -750,8 +752,50 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ShortReplayOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the replay of a chain confirmed after now is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: var message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"the replay of a chain confirmed after now is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
                 because.ItsTrue($"without asking again ({outcome.Requests} request)", outcome.Requests == 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTheCachedAnchorWhateverACallerWritesIntoItsChain()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches the laptop's branch, writes into an envelope of the chain it was handed and tries to swap one, then is served the phone's fork (bam.protocol#278)",
+            () => this,
+            _ =>
+            {
+                using Branches branches = new Branches();
+                AccountChainBuilder held = branches.Held();
+                AccountChainBuilder fork = branches.Pushed();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held)))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(fork)));
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
+                AccountChainLookup first = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                IReadOnlyList<byte[]> handed = ((AccountChainLookup.Found)first).Chain.Envelopes;
+                handed[1][handed[1].Length - 1] ^= 0xFF;
+                bool swapped = false;
+                if (handed is byte[][] writable)
+                {
+                    writable[1] = new byte[] { 0 };
+                    swapped = true;
+                }
+
+                AccountChainLookup again = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(6));
+                AccountChainLookup forked = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new AliasOutcome(swapped, again, forked);
+            })
+            .TheTest
+            .ShouldPass<AliasOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the handed-out list can't be cast back to an array and swapped", !outcome.Swapped);
+                because.ItsTrue($"the cache still hands out the chain as served ({outcome.Again})",
+                    outcome.Again is AccountChainLookup.Found { Chain: var chain } && new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev }, new DetachedSignatureVerifier()).Verify(chain) is AccountKeyVerification.Verified);
+                because.ItsTrue($"and the fork is still rewound against the whole cached chain ({outcome.Forked})", outcome.Forked is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -871,7 +915,6 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
         public bool AllowsOrigin(string rpId, string origin) => On && _inner.AllowsOrigin(rpId, origin);
     }
 
-    /// <summary>Holds the Nth signature check, while armed, over a payload containing the marker, until released.</summary>
     /// <summary>Accepts signatures as a real verifier does until turned off, then refuses every one.</summary>
     private sealed class SwitchedSignatures : IDetachedSignatureVerifier
     {
@@ -907,11 +950,27 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
 
         public int Replaced { get; private set; }
 
+        /// <summary>
+        /// Calls into <see cref="AccountKeyChainPush.Judge"/> while armed: one per settle attempt. A check made inside
+        /// Judge after one made outside it starts a new call; between attempts the reader's own repair check of the
+        /// cached chain runs outside Judge.
+        /// </summary>
+        public int JudgeCalls { get; private set; }
+
+        private bool _inJudge;
+
         public ISignatureVerification Verify(byte[] payload, byte[] signature, IPublicKey signerPublicKey, string algorithm)
         {
             HttpAccountChainSource? source = Source;
             if (source is not null)
             {
+                bool inJudge = JudgeRefusingPolicy.InJudge();
+                if (inJudge && !_inJudge)
+                {
+                    JudgeCalls++;
+                }
+
+                _inJudge = inJudge;
                 lock (GateField.GetValue(source)!)
                 {
                     IDictionary cache = (IDictionary)CacheField.GetValue(source)!;
@@ -962,10 +1021,11 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
 
         public bool AllowsOrigin(string rpId, string origin) => !(Armed && InJudge()) && _inner.AllowsOrigin(rpId, origin);
 
-        private static bool InJudge() =>
+        internal static bool InJudge() =>
             new StackTrace().GetFrames().Any(frame => frame.GetMethod() is MethodBase method && method.DeclaringType == typeof(AccountKeyChainPush) && method.Name == nameof(AccountKeyChainPush.Judge));
     }
 
+    /// <summary>Holds the Nth signature check, while armed, over a payload containing the marker, until released.</summary>
     private sealed class GatedVerifier : IDetachedSignatureVerifier, IDisposable
     {
         private readonly DetachedSignatureVerifier _inner = new DetachedSignatureVerifier();
@@ -1006,53 +1066,11 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
         }
     }
 
-    [UnitTest]
-    public void KeepTheCachedAnchorWhateverACallerWritesIntoItsChain()
-    {
-        When.A<HttpAccountChainSourcePushShould>("caches the laptop's branch, writes into an envelope of the chain it was handed and tries to swap one, then is served the phone's fork (bam.protocol#278)",
-            () => this,
-            _ =>
-            {
-                using Branches branches = new Branches();
-                AccountChainBuilder held = branches.Held();
-                AccountChainBuilder fork = branches.Pushed();
-                ManualClock clock = new ManualClock(Start);
-                ScriptedRepository repository = new ScriptedRepository()
-                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held)))
-                    .Then(_ => KeyHistoryFixture.Json(branches.Document(fork)));
-                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
-                AccountChainLookup first = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                IReadOnlyList<byte[]> handed = ((AccountChainLookup.Found)first).Chain.Envelopes;
-                handed[1][handed[1].Length - 1] ^= 0xFF;
-                bool swapped = false;
-                if (handed is byte[][] writable)
-                {
-                    writable[1] = new byte[] { 0 };
-                    swapped = true;
-                }
-
-                AccountChainLookup again = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                clock.Advance(TimeSpan.FromMinutes(6));
-                AccountChainLookup forked = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                return new AliasOutcome(swapped, again, forked);
-            })
-            .TheTest
-            .ShouldPass<AliasOutcome>((because, outcome) =>
-            {
-                because.ItsTrue("the handed-out list can't be cast back to an array and swapped", !outcome.Swapped);
-                because.ItsTrue($"the cache still hands out the chain as served ({outcome.Again})",
-                    outcome.Again is AccountChainLookup.Found { Chain: var chain } && new AccountKeyChainVerifier(new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev }, new DetachedSignatureVerifier()).Verify(chain) is AccountKeyVerification.Verified);
-                because.ItsTrue($"and the fork is still rewound against the whole cached chain ({outcome.Forked})", outcome.Forked is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
-            })
-            .SoBeHappy()
-            .UnlessItFailed();
-    }
-
     private sealed record FreshOutcome(AccountChainLookup Revalidated, AccountChainLookup Offline, List<string> Warnings);
 
     private sealed record UndecidedOutcome(AccountChainLookup Judged, bool PolicyRefused, AccountChainLookup Again, string? ThirdIfNoneMatch);
 
-    private sealed record ChangingOutcome(AccountChainLookup Judged, int Replaced, AccountChainLookup Offline);
+    private sealed record ChangingOutcome(AccountChainLookup Judged, int Replaced, int JudgeCalls, AccountChainLookup Offline);
 
     private sealed record BackwardsOutcome(AccountChainLookup Backwards, int Requests);
 

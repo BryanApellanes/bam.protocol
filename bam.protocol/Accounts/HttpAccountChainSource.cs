@@ -392,7 +392,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// Answers without asking the repository when it was asked about this account within the last
     /// <see cref="HttpAccountChainSourceOptions.RefetchAfter"/> (<see cref="HttpAccountChainSourceOptions.NotFoundFor"/>
     /// after a 404). After a chain, only a lookup for a seq past the cached head is replayed, with the cached chain (which
-    /// has no entry at that seq, so nothing verifies against it). A cached chain that reaches the seq only gets here once
+    /// has no entry at that seq, so nothing verifies against it), held to <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>
+    /// like every answer from the cache (bam.protocol#279). A cached chain that reaches the seq only gets here once
     /// it is older than <see cref="HttpAccountChainSourceOptions.CacheFor"/>, and then the lookup asks, so the replay never
     /// stretches CacheFor (bam.protocol#261). After a chain judged <see cref="AccountKeyPushResult.Behind"/> (a lagging
     /// source), a lookup the cached chain reaches is answered from it as <see cref="Unconfirmed"/> would, without asking
@@ -678,12 +679,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             return new AccountChainLookup.Unavailable(message);
         }
 
-        if (Stale(cached, now) is TimeSpan stale)
-        {
-            return new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, not within MaximumStaleFor ({stale}) of now ({now:O}).");
-        }
-
-        return FoundIn(cached);
+        return Short(cached, message, now);
     }
 
     /// <summary>

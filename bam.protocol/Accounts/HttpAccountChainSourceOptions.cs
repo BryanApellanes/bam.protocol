@@ -12,7 +12,8 @@ public sealed class HttpAccountChainSourceOptions
     /// <summary>
     /// How long after asking the repository about an account the source answers again without asking, when the cached
     /// chain doesn't settle the lookup on its own: a lookup for a seq past the head the repository just served gets that
-    /// head, and one after an error or a refused document gets the same answer. After a chain answer, a cached chain that
+    /// head, unless it was confirmed longer than <see cref="MaximumStaleFor"/> ago (bam.protocol#279), and one after an
+    /// error or a refused document gets the same answer. After a chain answer, a cached chain that
     /// reaches the seq is never replayed past <see cref="CacheFor"/>. After an error, a cached chain that reaches the seq
     /// is served for up to this long without asking, even past <see cref="CacheFor"/>, so a repository error can delay
     /// seeing a removal by up to this long. It keeps a caller who names a seq past the head from forcing one fetch per
@@ -33,7 +34,9 @@ public sealed class HttpAccountChainSourceOptions
     /// source answers with an older chain than the cached one, a cached chain older than this makes the lookup
     /// <see cref="AccountChainLookup.Unavailable"/> instead, so an outage or a lagging source can't keep a removed device
     /// verifying for longer than this. The age counts from when the repository or the home domain last confirmed the
-    /// chain (<see cref="AccountChainLookup.Found.FetchedAt"/>). Null removes the bound, keeping a stale chain
+    /// chain (<see cref="AccountChainLookup.Found.FetchedAt"/>). It holds every answer from the cache, a replayed one
+    /// included (bam.protocol#279). A chain confirmed later than the clock now reads (the clock moved back) has no known
+    /// age, so it is neither within this bound nor fresh under <see cref="CacheFor"/> (bam.protocol#280). Null removes the bound, keeping a stale chain
     /// for as long as the outage lasts (threeheadz-tracker#62 Q13); a verifier open to the public should keep one. Default
     /// one day.
     /// </summary>
