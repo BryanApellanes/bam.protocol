@@ -509,7 +509,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     [UnitTest]
     public void AnswerUnavailableAndKeepTheCacheWhenTheCachedChainStopsVerifyingMidJudgement()
     {
-        When.A<HttpAccountChainSourcePushShould>("caches a settled chain, then is served the laptop's branch by a relying-party policy that allows the cached chain's repair check and refuses Judge's, then finds the repository down (bam.protocol#277)",
+        When.A<HttpAccountChainSourcePushShould>("caches a settled chain with a five-minute staleness limit, is served the laptop's branch by a relying-party policy that allows the repair check and refuses Judge's, then is served it again with the policy back to normal (bam.protocol#277)",
             () => this,
             _ =>
             {
@@ -519,25 +519,27 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 JudgeRefusingPolicy policy = new JudgeRefusingPolicy(branches.Policy());
                 ManualClock clock = new ManualClock(Start);
                 ScriptedRepository repository = new ScriptedRepository()
-                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled)))
-                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held)))
-                    .Then(_ => null);
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(settled), "\"settled\""))
+                    .Then(_ => KeyHistoryFixture.Json(branches.Document(held), "\"held\""));
+                // The limit keeps the cached chain from standing in for the undecided fetch, so the lookup's own answer shows.
                 HttpAccountChainSource source = new HttpAccountChainSource(new HttpClient(repository), KeyHistoryFixture.DevLevel(), null, new DetachedSignatureVerifier(),
-                    new HttpAccountChainSourceOptions { RelyingParties = policy }, clock, null);
+                    new HttpAccountChainSourceOptions { RelyingParties = policy, MaximumStaleFor = TimeSpan.FromMinutes(5) }, clock, null);
                 source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
                 policy.Armed = true;
                 clock.Advance(TimeSpan.FromMinutes(6));
                 AccountChainLookup judged = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                clock.Advance(TimeSpan.FromMinutes(6));
-                AccountChainLookup offline = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
-                return new UndecidedOutcome(judged, policy.Refused, offline);
+                policy.Armed = false;
+                clock.Advance(TimeSpan.FromMinutes(1));
+                AccountChainLookup again = source.LookupAsync(held.AccountId, 0, CancellationToken.None).GetAwaiter().GetResult();
+                return new UndecidedOutcome(judged, policy.Refused, again, repository.Seen.Count > 2 ? repository.Seen[2].IfNoneMatch : null);
             })
             .TheTest
             .ShouldPass<UndecidedOutcome>((because, outcome) =>
             {
                 because.ItsTrue("the policy refused Judge's check of the cached chain", outcome.PolicyRefused);
                 because.ItsTrue($"the lookup is unavailable, saying why ({outcome.Judged})", outcome.Judged is AccountChainLookup.Unavailable { Message: var message } && message.Contains("verified and then didn't"));
-                because.ItsTrue($"and the cached chain is left as it was: the settled head 4 answers the outage ({outcome.Offline})", outcome.Offline is AccountChainLookup.Found { FromCache: true, State.HeadSeq: 4 });
+                because.ItsTrue($"the cached chain was left as it was: the branch served again is rewound against it ({outcome.Again})", outcome.Again is AccountChainLookup.Refused { Code: AccountChainLookupRefusal.Rewound });
+                because.ItsTrue($"and the settled chain's ETag is still the one sent ({outcome.ThirdIfNoneMatch})", outcome.ThirdIfNoneMatch == "\"settled\"");
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -1006,7 +1008,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
 
     private sealed record FreshOutcome(AccountChainLookup Revalidated, AccountChainLookup Offline, List<string> Warnings);
 
-    private sealed record UndecidedOutcome(AccountChainLookup Judged, bool PolicyRefused, AccountChainLookup Offline);
+    private sealed record UndecidedOutcome(AccountChainLookup Judged, bool PolicyRefused, AccountChainLookup Again, string? ThirdIfNoneMatch);
 
     private sealed record ChangingOutcome(AccountChainLookup Judged, int Replaced, AccountChainLookup Offline);
 
