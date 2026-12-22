@@ -158,6 +158,12 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <summary>The home domain asked when the repository is down, or null.</summary>
     public RepositoryLevel? HomeDomain => _homeDomain;
 
+    /// <summary>
+    /// The clock every age is measured on: its wall time and its monotonic timestamp both (bam.protocol#283).
+    /// <see cref="AccountChainSourceRegistration"/> uses <see cref="TimeProvider.System"/> unless the registry holds one.
+    /// </summary>
+    public TimeProvider Clock => _time;
+
     /// <inheritdoc />
     /// <remarks>Null covers every lookup that isn't <see cref="AccountChainLookup.Found"/>: an unknown account, a refused
     /// document or an unreachable repository. <see cref="LookupAsync"/> tells them apart.</remarks>

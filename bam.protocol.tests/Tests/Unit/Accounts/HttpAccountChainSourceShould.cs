@@ -1235,8 +1235,14 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                 RepositoryLevel level = KeyHistoryFixture.DevLevel();
                 registry.AddAccountChainSource(level);
                 IAccountKeyChainSource source = registry.Get<IAccountKeyChainSource>();
+                ServiceRegistry clocked = new ServiceRegistry();
+                ManualClock clock = new ManualClock(Start);
+                clocked.For<TimeProvider>().UseSingleton<TimeProvider>(clock);
+                clocked.AddAccountChainSource(level);
                 return new RegistrationOutcome(source is HttpAccountChainSource http && ReferenceEquals(http.Level, level),
-                    ReferenceEquals(registry.Get<HttpAccountChainSource>(), source), ReferenceEquals(registry.Get<RepositoryLevel>(), level));
+                    ReferenceEquals(registry.Get<HttpAccountChainSource>(), source), ReferenceEquals(registry.Get<RepositoryLevel>(), level),
+                    ReferenceEquals(registry.Get<HttpAccountChainSource>().Clock, TimeProvider.System),
+                    ReferenceEquals(clocked.Get<HttpAccountChainSource>().Clock, clock));
             })
             .TheTest
             .ShouldPass<RegistrationOutcome>((because, outcome) =>
@@ -1244,6 +1250,8 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                 because.ItsTrue("the chain source is an HttpAccountChainSource for that level", outcome.IsHttpSourceForLevel);
                 because.ItsTrue("the same instance is registered as itself", outcome.SameInstance);
                 because.ItsTrue("the level is registered", outcome.LevelRegistered);
+                because.ItsTrue("with no TimeProvider registered, ages are measured on TimeProvider.System, whose timestamp is monotonic (bam.protocol#283)", outcome.SystemClockByDefault);
+                because.ItsTrue("a registered TimeProvider is used instead", outcome.RegisteredClockUsed);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -1342,7 +1350,7 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
 
     private sealed record NotFoundOutcome(AccountChainLookup Missing, AccountChainLookup Forked, AccountChainLookup Older);
 
-    private sealed record RegistrationOutcome(bool IsHttpSourceForLevel, bool SameInstance, bool LevelRegistered);
+    private sealed record RegistrationOutcome(bool IsHttpSourceForLevel, bool SameInstance, bool LevelRegistered, bool SystemClockByDefault, bool RegisteredClockUsed);
 
     private sealed record OverloadOutcome(bool SameChain);
 }
