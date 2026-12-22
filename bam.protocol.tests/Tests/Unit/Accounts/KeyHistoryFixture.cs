@@ -255,6 +255,13 @@ internal sealed class ManualClock : TimeProvider
     {
         _now += by;
     }
+
+    /// <summary>Moves both clocks back, as a broken injected provider would; a real timestamp never does this.</summary>
+    internal void BreakBackwardsBy(TimeSpan by)
+    {
+        _now -= by;
+        _elapsedTicks -= by.Ticks;
+    }
 }
 
 /// <summary>

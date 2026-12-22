@@ -69,7 +69,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <param name="level">The level and repository this source trusts. The verifier expects this level.</param>
     /// <param name="signatures">Verifies each entry's signature.</param>
     /// <param name="options">The cache, size and time limits.</param>
-    /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
+    /// <param name="time">The clock the cache ages by and the fetch deadline runs on. Its timestamp must only move forward, as
+    /// <see cref="TimeProvider.System"/>'s does; if it reads earlier than before, the cached chain's age counts as unknown.</param>
     /// <exception cref="ArgumentException"><paramref name="level"/> or <paramref name="options"/> can't be used.</exception>
     public HttpAccountChainSource(HttpClient http, RepositoryLevel level, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time)
         : this(http, level, null, signatures, options, time)
@@ -87,7 +88,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// settle against the same cache, so it can't rewind a chain the repository served, or the other way round.</param>
     /// <param name="signatures">Verifies each entry's signature.</param>
     /// <param name="options">The cache, size and time limits.</param>
-    /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
+    /// <param name="time">The clock the cache ages by and the fetch deadline runs on. Its timestamp must only move forward, as
+    /// <see cref="TimeProvider.System"/>'s does; if it reads earlier than before, the cached chain's age counts as unknown.</param>
     /// <exception cref="ArgumentException"><paramref name="level"/>, <paramref name="homeDomain"/> or
     /// <paramref name="options"/> can't be used.</exception>
     public HttpAccountChainSource(HttpClient http, RepositoryLevel level, RepositoryLevel? homeDomain, IDetachedSignatureVerifier signatures, HttpAccountChainSourceOptions options, TimeProvider time)
@@ -101,7 +103,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <param name="homeDomain">The home domain asked when the repository is down, or null.</param>
     /// <param name="signatures">Verifies each entry's signature.</param>
     /// <param name="options">The cache, size and time limits, and the level's relying parties.</param>
-    /// <param name="time">The clock the cache ages by and the fetch deadline runs on.</param>
+    /// <param name="time">The clock the cache ages by and the fetch deadline runs on. Its timestamp must only move forward, as
+    /// <see cref="TimeProvider.System"/>'s does; if it reads earlier than before, the cached chain's age counts as unknown.</param>
     /// <param name="logger">Gets a warning when the home domain serves a document that doesn't read or is too large
     /// (bam.protocol#268); null for none.</param>
     /// <exception cref="ArgumentException"><paramref name="level"/>, <paramref name="homeDomain"/> or
@@ -717,11 +720,18 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// elapsed, a wall clock that reads earlier than it did then counting as none (bam.protocol#283). Setting the wall clock
     /// back can't make a cached chain young, even after it catches up, because the monotonic clock kept counting; and a
     /// monotonic clock that stops while the machine sleeps (CLOCK_MONOTONIC on Linux and macOS) can't either, because the
-    /// wall clock kept counting. Either clock can only make the reader ask sooner.
+    /// wall clock kept counting. Either clock can only make the reader ask sooner. A timestamp that reads earlier than it
+    /// did then breaks <see cref="TimeProvider.GetTimestamp"/>'s contract (an injected provider can); the age is then
+    /// unknown, so neither fresh nor within any limit, as bam.protocol#280 had it.
     /// </summary>
     private TimeSpan Age(Moment since, Moment now)
     {
         TimeSpan monotonic = _time.GetElapsedTime(since.Stamp, now.Stamp);
+        if (monotonic < TimeSpan.Zero)
+        {
+            return TimeSpan.MaxValue;
+        }
+
         TimeSpan wall = now.Wall - since.Wall;
         return wall > monotonic ? wall : monotonic;
     }

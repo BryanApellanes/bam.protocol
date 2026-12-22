@@ -1099,6 +1099,34 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void TreatTheAgeAsUnknownWhenAnInjectedTimestampGoesBack()
+    {
+        When.A<HttpAccountChainSourcePushShould>("caches head 9 on a clock whose timestamp and wall time both go back a minute, and finds the repository down (bam.protocol#283 review)",
+            () => this,
+            _ =>
+            {
+                string accountId = KeyHistoryFixture.AccountId();
+                ManualClock clock = new ManualClock(Start);
+                ScriptedRepository repository = new ScriptedRepository()
+                    .Then(_ => KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9)))
+                    .Then(_ => null);
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                clock.BreakBackwardsBy(TimeSpan.FromMinutes(1));
+                AccountChainLookup later = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new BackwardsOutcome(later, repository.Seen.Count);
+            })
+            .TheTest
+            .ShouldPass<BackwardsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a chain of unknown age isn't fresh: the repository was asked ({outcome.Requests} requests)", outcome.Requests == 2);
+                because.ItsTrue($"and with it down, it isn't within MaximumStaleFor either ({outcome.Backwards})", outcome.Backwards is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void GoStaleWhenTheMonotonicClockStopsWhileTheMachineSleeps()
     {
         When.A<HttpAccountChainSourcePushShould>("caches head 9, sleeps two hours with its monotonic clock stopped and its wall clock running, and finds the repository down (bam.protocol#283)",

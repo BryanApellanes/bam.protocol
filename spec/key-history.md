@@ -163,7 +163,8 @@ up to D past its limit. It needs both at once.
 - When neither answers, the reader uses the chain it holds now if it reaches the seq and the repository
   or the home domain confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
   a host may remove the limit). It can't see a removal made since then (Q13), and the limit bounds how
-  long an outage can hide one. A reader that can't read a monotonic clock measures
+  long an outage can hide one. A forward-only reading earlier than the one taken at the fetch (a broken or injected
+  clock) gives no known age either, so neither fresh nor within the limit. A reader that can't read a monotonic clock measures
   ages on the wall clock instead. It must then treat a chain confirmed later than its clock now reads (the
   clock moved back) as having no known age, neither fresh nor within the limit (bam.protocol#280). It still
   can't see a move back by D once the clock has caught up, so such a reader may use a chain up to D past the limit. With no such chain the answer is *unavailable*, which a verifier reads as
