@@ -86,7 +86,7 @@ public class KeySetRotationIntervalShould : UnitTestMenuContainer
             {
                 registrar.Register(new PublicKeySetData { KeySetHandle = "rewound", PublicRsaKey = first.PublicKeyPem });
                 RotationAttempt firstRotation = TryRotate(registrar, "rewound", first, second);
-                clock.Advance(TimeSpan.FromMinutes(-5));
+                clock.MoveWallBy(TimeSpan.FromMinutes(-5));
                 RotationAttempt afterRewind = TryRotate(registrar, "rewound", second, third);
                 clock.Advance(Interval);
                 RotationAttempt atRewoundInterval = TryRotate(registrar, "rewound", second, third);

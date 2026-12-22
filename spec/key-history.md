@@ -130,11 +130,16 @@ A reader caches each verified chain with its `ETag` and the time it fetched it. 
 chain that reaches some seq, usually the seq a certificate's `chainRef` names.
 
 A reader measures every age below (the freshness window, the staleness limit, and how long it waits before
-asking again) as the time elapsed on a clock that only moves forward, such as a process's monotonic clock,
-since the moment it records beside the fetch time (bam.protocol#283). The wall-clock fetch time is for messages
-and logs only. Setting the system clock back or forward then neither shortens nor lengthens how long a cached
-chain is used, including after a clock that moved back catches up again. A cache doesn't outlive the process,
-so the monotonic reading never has to survive a restart.
+asking again) as the larger of two elapsed times since the fetch (bam.protocol#283):
+- the time elapsed on a clock that only moves forward, such as a process's monotonic clock, read beside the
+  fetch time;
+- the wall-clock time elapsed, where a wall clock that now reads earlier than it did at the fetch counts as no
+  time elapsed.
+
+Setting the clock back then can't extend how long a cached chain is used, even after it catches up, because
+the forward-only clock kept counting. A forward-only clock that stops while the machine sleeps (as several
+do) can't extend it either, because the wall clock kept counting. Either clock can only make the reader ask
+sooner. A cache doesn't outlive the process, so the forward-only reading never has to survive a restart.
 
 - When the cached chain reaches that seq and is younger than the reader's freshness window (default 5
   minutes), the reader uses it without asking.

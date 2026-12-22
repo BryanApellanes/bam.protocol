@@ -210,10 +210,10 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         CachedChain? cached;
         lock (_gate)
         {
-            DateTimeOffset now = _time.GetUtcNow();
+            Moment now = Now();
             _cache.TryGetValue(accountId, out cached);
-            // A chain fetched "after now" means the clock moved back; its age can't be known, so it isn't fresh (bam.protocol#280).
-            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && now >= cached.FetchedAt && now - cached.FetchedAt < _options.CacheFor)
+            // Ages can't be shortened by setting the wall clock back, nor stretched by a monotonic clock that stops in sleep (bam.protocol#283).
+            if (cached is not null && cached.State.HeadSeq >= minimumHeadSeq && Age(Confirmed(cached), now) < _options.CacheFor)
             {
                 return FoundIn(cached);
             }
@@ -258,7 +258,8 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             Fetched outcome = await FetchAsync(accountId, address, cached).ConfigureAwait(false);
             lock (_gate)
             {
-                Remember(accountId, new Asked(_time.GetUtcNow(), outcome.Lookup is AccountChainLookup.Found ? null : outcome.Lookup, outcome.Behind));
+                Moment asked = Now();
+                Remember(accountId, new Asked(asked.Wall, asked.Stamp, outcome.Lookup is AccountChainLookup.Found ? null : outcome.Lookup, outcome.Behind));
                 _inFlight.Remove(accountId);
             }
 
@@ -318,7 +319,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// </summary>
     private Fetched Unconfirmed(Fetched outcome, string message)
     {
-        if (outcome.Behind && outcome.Lookup is AccountChainLookup.Found found && StaleAt(found.FetchedAt, _time.GetUtcNow()) is not null)
+        if (outcome.Behind && outcome.Confirmed is Moment confirmed && StaleSince(confirmed, Now()) is not null)
         {
             // Each caller's fallback then applies the same limit to the chain cached at that moment, and says how old it is.
             return new Fetched(new AccountChainLookup.Unavailable(message), true);
@@ -336,7 +337,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     {
         bool fromRepository = ReferenceEquals(source, _level);
         CachedChain? cached = revalidate;
-        DateTimeOffset now = _time.GetUtcNow();
+        Moment now = Now();
         using CancellationTokenSource deadline = new CancellationTokenSource(_options.FetchTimeout, _time);
         using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, address);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -402,7 +403,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// the same refusal is replayed, and after an error the cached chain is used when it reaches the seq, as
     /// <see cref="Fallback"/> would. Null means ask. Called under the gate.
     /// </summary>
-    private AccountChainLookup? Replay(string accountId, CachedChain? cached, long minimumHeadSeq, DateTimeOffset now)
+    private AccountChainLookup? Replay(string accountId, CachedChain? cached, long minimumHeadSeq, Moment now)
     {
         if (!_asked.TryGetValue(accountId, out LinkedListNode<KeyValuePair<string, Asked>>? node))
         {
@@ -410,9 +411,9 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         }
 
         Asked asked = node.Value.Value;
-        TimeSpan age = now - asked.At;
+        TimeSpan age = Age(new Moment(asked.At, asked.Stamp), now);
         TimeSpan interval = asked.Miss is AccountChainLookup.NotFound ? _options.NotFoundFor : _options.RefetchAfter;
-        if (age < TimeSpan.Zero || age >= interval)
+        if (age >= interval)
         {
             return null;
         }
@@ -446,7 +447,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
         }
 
         while (_askedOrder.First is LinkedListNode<KeyValuePair<string, Asked>> oldest
-            && (asked.At - oldest.Value.Value.At >= longest || _askedOrder.Count >= _options.MaximumCachedAccounts))
+            && (Age(new Moment(oldest.Value.Value.At, oldest.Value.Value.Stamp), new Moment(asked.At, asked.Stamp)) >= longest || _askedOrder.Count >= _options.MaximumCachedAccounts))
         {
             _asked.Remove(oldest.Value.Key);
             _askedOrder.RemoveFirst();
@@ -515,7 +516,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// against, and otherwise judged again. Fetches for one account share one request, so that doesn't happen today: it is
     /// defence in depth against a later change that lets them overlap.
     /// </summary>
-    private Fetched Settle(string accountId, AccountChainLookup.Found found, EntityTagHeaderValue? etag, DateTimeOffset now)
+    private Fetched Settle(string accountId, AccountChainLookup.Found found, EntityTagHeaderValue? etag, Moment now)
     {
         for (int attempt = 0; attempt < MaximumSettleAttempts; attempt++)
         {
@@ -545,17 +546,17 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     }
 
     /// <summary>Applies a judged answer to the cache. Called under the gate, with the entry the answer was judged against.</summary>
-    private Fetched Apply(string accountId, CachedChain? current, AccountKeyPushResult judged, AccountChainLookup.Found found, EntityTagHeaderValue? etag, DateTimeOffset now)
+    private Fetched Apply(string accountId, CachedChain? current, AccountKeyPushResult judged, AccountChainLookup.Found found, EntityTagHeaderValue? etag, Moment now)
     {
         switch (judged)
         {
             case AccountKeyPushResult.Extended or AccountKeyPushResult.Settled or AccountKeyPushResult.AlreadyHeld:
                 EntityTagHeaderValue? kept = judged is AccountKeyPushResult.AlreadyHeld ? etag ?? current?.ETag : etag;
-                CachedChain entry = new CachedChain(found.Chain, found.State, kept, now, Bytes(found.Chain));
+                CachedChain entry = new CachedChain(found.Chain, found.State, kept, now.Wall, now.Stamp, Bytes(found.Chain));
                 Store(accountId, current, entry);
                 return new Fetched(found with { FetchedAt = entry.FetchedAt }, false);
             case AccountKeyPushResult.Behind:
-                return new Fetched(FoundIn(current!), true);
+                return new Fetched(FoundIn(current!), true, Confirmed(current!));
             case AccountKeyPushResult.Fork fork:
                 return new Fetched(new AccountChainLookup.Refused(AccountChainLookupRefusal.Rewound, $"The chain forks from the one already verified (head {current!.State.HeadSeq}) at seq {fork.ForkSeq}, and no settle decides it."), false);
             case AccountKeyPushResult.ConflictBelowHead conflict:
@@ -591,7 +592,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
             {
                 _logger?.AddEntry("The cached chain for account {0} no longer verifies at seq {1} ({2}); it is cut back to the {3} entries before it.", LogEventType.Warning,
                     accountId, seq, refused.Code.ToString(), seq);
-                return new CachedChain(prefix, verified.State, null, cached.FetchedAt, Bytes(prefix));
+                return new CachedChain(prefix, verified.State, null, cached.FetchedAt, cached.Confirmed, Bytes(prefix));
             }
         }
 
@@ -665,14 +666,14 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// cache now rather than when the fetch started is defence in depth, as in <see cref="Settle"/>.
     /// </summary>
     private AccountChainLookup Fallback(string accountId, long minimumHeadSeq, string message) =>
-        Usable(Cached(accountId), minimumHeadSeq, message, _time.GetUtcNow());
+        Usable(Cached(accountId), minimumHeadSeq, message, Now());
 
     /// <summary>
     /// A cached chain standing in for a source that couldn't answer: used when it reaches the seq and the repository or
     /// the home domain confirmed it within <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/>; otherwise the lookup is
     /// unavailable, with <paramref name="message"/> saying why.
     /// </summary>
-    private AccountChainLookup Usable(CachedChain? cached, long minimumHeadSeq, string message, DateTimeOffset now)
+    private AccountChainLookup Usable(CachedChain? cached, long minimumHeadSeq, string message, Moment now)
     {
         if (cached is null || cached.State.HeadSeq < minimumHeadSeq)
         {
@@ -687,20 +688,40 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// sees how far it reaches, held to <see cref="HttpAccountChainSourceOptions.MaximumStaleFor"/> like every answer from
     /// the cache (bam.protocol#279).
     /// </summary>
-    private AccountChainLookup Short(CachedChain cached, string message, DateTimeOffset now) =>
+    private AccountChainLookup Short(CachedChain cached, string message, Moment now) =>
         Stale(cached, now) is TimeSpan stale
-            ? new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, not within MaximumStaleFor ({stale}) of now ({now:O}).")
+            ? new AccountChainLookup.Unavailable($"{message} The cached chain was last confirmed at {cached.FetchedAt:O}, not within MaximumStaleFor ({stale}) of now ({now.Wall:O}).")
             : FoundIn(cached);
 
-    /// <summary>
-    /// The staleness limit, when the cached chain was confirmed at least that long ago, or "after now" because the clock
-    /// moved back, so its age can't be known (bam.protocol#280); otherwise null.
-    /// </summary>
-    private TimeSpan? Stale(CachedChain cached, DateTimeOffset now) => StaleAt(cached.FetchedAt, now);
+    /// <summary>The staleness limit, when the cached chain was confirmed at least that long ago; otherwise null.</summary>
+    private TimeSpan? Stale(CachedChain cached, Moment now) => StaleSince(Confirmed(cached), now);
 
-    /// <summary><see cref="Stale"/> for a chain confirmed at <paramref name="confirmedAt"/>.</summary>
-    private TimeSpan? StaleAt(DateTimeOffset confirmedAt, DateTimeOffset now) =>
-        _options.MaximumStaleFor is TimeSpan stale && (now < confirmedAt || now - confirmedAt >= stale) ? stale : null;
+    /// <summary><see cref="Stale"/> for a chain confirmed at <paramref name="confirmed"/>.</summary>
+    private TimeSpan? StaleSince(Moment confirmed, Moment now) =>
+        _options.MaximumStaleFor is TimeSpan stale && Age(confirmed, now) >= stale ? stale : null;
+
+    /// <summary>
+    /// The current wall time, for messages and <see cref="AccountChainLookup.Found.FetchedAt"/>, with a monotonic reading
+    /// taken beside it; every age uses both (<see cref="Age"/>, bam.protocol#283).
+    /// </summary>
+    private Moment Now() => new Moment(_time.GetUtcNow(), _time.GetTimestamp());
+
+    /// <summary>
+    /// The time elapsed since <paramref name="since"/>: the larger of the monotonic time elapsed and the wall-clock time
+    /// elapsed, a wall clock that reads earlier than it did then counting as none (bam.protocol#283). Setting the wall clock
+    /// back can't make a cached chain young, even after it catches up, because the monotonic clock kept counting; and a
+    /// monotonic clock that stops while the machine sleeps (CLOCK_MONOTONIC on Linux and macOS) can't either, because the
+    /// wall clock kept counting. Either clock can only make the reader ask sooner.
+    /// </summary>
+    private TimeSpan Age(Moment since, Moment now)
+    {
+        TimeSpan monotonic = _time.GetElapsedTime(since.Stamp, now.Stamp);
+        TimeSpan wall = now.Wall - since.Wall;
+        return wall > monotonic ? wall : monotonic;
+    }
+
+    /// <summary>When the repository or home domain last confirmed <paramref name="cached"/>.</summary>
+    private static Moment Confirmed(CachedChain cached) => new Moment(cached.FetchedAt, cached.Confirmed);
 
     private static AccountChainLookup.Found FoundIn(CachedChain cached) =>
         new AccountChainLookup.Found(cached.Chain, cached.State, true) { FetchedAt = cached.FetchedAt };
@@ -758,7 +779,7 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
         while (_cache.Count > 0 && (_cache.Count >= _options.MaximumCachedAccounts || _cachedBytes + entry.Bytes > _options.MaximumCachedBytes))
         {
-            KeyValuePair<string, CachedChain> oldest = _cache.MinBy(pair => pair.Value.FetchedAt);
+            KeyValuePair<string, CachedChain> oldest = _cache.MinBy(pair => pair.Value.Confirmed);
             _cache.Remove(oldest.Key);
             _cachedBytes -= oldest.Value.Bytes;
         }
@@ -771,10 +792,15 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
 
     /// <summary>When the repository was last asked about an account, its answer when that wasn't a chain, and whether the
     /// chain it served was behind the cached one.</summary>
-    private sealed record Asked(DateTimeOffset At, AccountChainLookup? Miss, bool Behind);
+    private sealed record Asked(DateTimeOffset At, long Stamp, AccountChainLookup? Miss, bool Behind);
 
     /// <summary>One fetch's answer, and whether it was the cached chain answering for a source that served an older one.</summary>
-    private sealed record Fetched(AccountChainLookup Lookup, bool Behind);
+    /// <summary>A fetch's answer. <c>Confirmed</c> is the held chain's monotonic reading when the answer is Behind.</summary>
+    private sealed record Fetched(AccountChainLookup Lookup, bool Behind, Moment? Confirmed = null);
 
-    private sealed record CachedChain(AccountKeyChain Chain, AccountKeyState State, EntityTagHeaderValue? ETag, DateTimeOffset FetchedAt, long Bytes);
+    /// <summary>A cached chain. <c>FetchedAt</c> is wall time, for messages; <c>Confirmed</c> is the monotonic reading beside it; its age uses both (<see cref="Age"/>).</summary>
+    private sealed record CachedChain(AccountKeyChain Chain, AccountKeyState State, EntityTagHeaderValue? ETag, DateTimeOffset FetchedAt, long Confirmed, long Bytes);
+
+    /// <summary>A moment: wall time, and a <see cref="TimeProvider.GetTimestamp"/> reading taken beside it.</summary>
+    private readonly record struct Moment(DateTimeOffset Wall, long Stamp);
 }

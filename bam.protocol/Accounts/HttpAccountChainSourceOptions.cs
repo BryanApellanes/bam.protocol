@@ -35,8 +35,9 @@ public sealed class HttpAccountChainSourceOptions
     /// <see cref="AccountChainLookup.Unavailable"/> instead, so an outage or a lagging source can't keep a removed device
     /// verifying for longer than this. The age counts from when the repository or the home domain last confirmed the
     /// chain (<see cref="AccountChainLookup.Found.FetchedAt"/>). It holds every answer from the cache, a replayed one
-    /// included (bam.protocol#279). A chain confirmed later than the clock now reads (the clock moved back) has no known
-    /// age, so it is neither within this bound nor fresh under <see cref="CacheFor"/> (bam.protocol#280). Null removes the bound, keeping a stale chain
+    /// included (bam.protocol#279). Like every age the source measures, it is the larger of the time elapsed on the
+    /// <see cref="TimeProvider"/>'s monotonic timestamp and on its wall clock, so neither a clock set back nor a monotonic
+    /// clock stopped during sleep lengthens it (bam.protocol#283). Null removes the bound, keeping a stale chain
     /// for as long as the outage lasts (threeheadz-tracker#62 Q13); a verifier open to the public should keep one. Default
     /// one day.
     /// </summary>

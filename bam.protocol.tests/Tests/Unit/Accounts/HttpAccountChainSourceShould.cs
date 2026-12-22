@@ -462,9 +462,9 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
     }
 
     [UnitTest]
-    public void EndTheReplayWhenTheClockStepsBack()
+    public void KeepTheReplayToItsIntervalWhenTheClockStepsBack()
     {
-        When.A<HttpAccountChainSourceShould>("caches head 7, replays a seq 9 lookup, then the clock steps back a second",
+        When.A<HttpAccountChainSourceShould>("caches head 7, replays a seq 9 lookup, has its wall clock set back a second, then lets RefetchAfter pass (bam.protocol#283)",
             () => this,
             _ =>
             {
@@ -474,16 +474,18 @@ public class HttpAccountChainSourceShould : UnitTestMenuContainer
                 HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock);
                 source.LookupAsync(accountId, 0, CancellationToken.None).GetAwaiter().GetResult();
                 source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
-                int beforeStep = repository.Seen.Count;
-                clock.Advance(TimeSpan.FromSeconds(-1));
+                clock.MoveWallBy(TimeSpan.FromSeconds(-1));
                 source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
-                return new StepBackOutcome(beforeStep, repository.Seen.Count);
+                int afterStep = repository.Seen.Count;
+                clock.Advance(new HttpAccountChainSourceOptions().RefetchAfter);
+                source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
+                return new StepBackOutcome(afterStep, repository.Seen.Count);
             })
             .TheTest
             .ShouldPass<StepBackOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"before the step the seq 9 lookup was replayed ({outcome.BeforeStep} requests)", outcome.BeforeStep == 1);
-                because.ItsTrue($"after it the reader asks again rather than replaying for longer ({outcome.AfterStep} requests)", outcome.AfterStep == 2);
+                because.ItsTrue($"the step back neither ends nor stretches the replay: still one request after it ({outcome.BeforeStep})", outcome.BeforeStep == 1);
+                because.ItsTrue($"once RefetchAfter has really passed, the reader asks again ({outcome.AfterStep} requests)", outcome.AfterStep == 2);
             })
             .SoBeHappy()
             .UnlessItFailed();
