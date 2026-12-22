@@ -129,6 +129,13 @@ returns a chain only when every step passes:
 A reader caches each verified chain with its `ETag` and the time it fetched it. A verifier asks for a
 chain that reaches some seq, usually the seq a certificate's `chainRef` names.
 
+A reader measures every age below (the freshness window, the staleness limit, and how long it waits before
+asking again) as the time elapsed on a clock that only moves forward, such as a process's monotonic clock,
+since the moment it records beside the fetch time (bam.protocol#283). The wall-clock fetch time is for messages
+and logs only. Setting the system clock back or forward then neither shortens nor lengthens how long a cached
+chain is used, including after a clock that moved back catches up again. A cache doesn't outlive the process,
+so the monotonic reading never has to survive a restart.
+
 - When the cached chain reaches that seq and is younger than the reader's freshness window (default 5
   minutes), the reader uses it without asking.
 - Otherwise it asks the repository, sending `If-None-Match`. A `304` renews the cached chain, under the
@@ -148,8 +155,10 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
 - When neither answers, the reader uses the chain it holds now if it reaches the seq and the repository
   or the home domain confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
   a host may remove the limit). It can't see a removal made since then (Q13), and the limit bounds how
-  long an outage can hide one. A chain confirmed later than the reader's clock now reads (the clock moved
-  back) has no known age, so it is neither fresh nor within the limit (bam.protocol#280). With no such chain the answer is *unavailable*, which a verifier reads as
+  long an outage can hide one. A reader that can't read a monotonic clock measures
+  ages on the wall clock instead. It must then treat a chain confirmed later than its clock now reads (the
+  clock moved back) as having no known age, neither fresh nor within the limit (bam.protocol#280). It still
+  can't see a move back by D once the clock has caught up, so such a reader may use a chain up to D past the limit. With no such chain the answer is *unavailable*, which a verifier reads as
   unverified, never as valid.
 - The same limit applies when a source answers with an older chain than the one held (a lagging
   repository, or a home domain restored from a backup; `Behind` in step 8): the reader answers with the chain
