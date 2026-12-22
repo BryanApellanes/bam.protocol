@@ -140,6 +140,9 @@ Setting the clock back then can't extend how long a cached chain is used, even a
 the forward-only clock kept counting. A forward-only clock that stops while the machine sleeps (as several
 do) can't extend it either, because the wall clock kept counting. Either clock can only make the reader ask
 sooner. A cache doesn't outlive the process, so the forward-only reading never has to survive a restart.
+One case is a known limit: on a platform whose forward-only clock stops during sleep, a machine that sleeps
+for D while its wall clock is also set back by D or more under-counts on both clocks, so a chain may be used
+up to D past its limit. It needs both at once.
 
 - When the cached chain reaches that seq and is younger than the reader's freshness window (default 5
   minutes), the reader uses it without asking.
