@@ -17,7 +17,8 @@ public sealed class AccountKeyChain
     public AccountKeyChain(IEnumerable<byte[]> envelopes)
     {
         ArgumentNullException.ThrowIfNull(envelopes);
-        _envelopes = envelopes.ToArray();
+        // Read-only, so the list can't be cast back to an array and have its envelopes swapped (bam.protocol#278).
+        _envelopes = Array.AsReadOnly(envelopes.ToArray());
     }
 
     /// <summary>The encoded envelopes, genesis first.</summary>

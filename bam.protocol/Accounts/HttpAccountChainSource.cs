@@ -180,10 +180,29 @@ public sealed class HttpAccountChainSource : IAccountKeyChainSource
     /// <param name="accountId">The account id: 64 lowercase hex digits.</param>
     /// <param name="minimumHeadSeq">The lowest head seq the caller can use; 0 when it has none in mind.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
-    /// <returns>The verified chain, or why there is none.</returns>
+    /// <returns>The verified chain, or why there is none. A found chain is the caller's own copy: writing into its
+    /// envelopes changes nothing the source holds (bam.protocol#278).</returns>
     /// <exception cref="ArgumentException"><paramref name="accountId"/> isn't 64 lowercase hex digits.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public async Task<AccountChainLookup> LookupAsync(string accountId, long minimumHeadSeq, CancellationToken cancellationToken)
+    {
+        AccountChainLookup lookup = await LookupSharedAsync(accountId, minimumHeadSeq, cancellationToken).ConfigureAwait(false);
+        return lookup is AccountChainLookup.Found found ? found with { Chain = Detached(found.Chain) } : lookup;
+    }
+
+    /// <summary>
+    /// A copy of a chain whose envelopes are new arrays. The cache re-verifies its chains from their bytes (to repair an
+    /// anchor a policy change broke, bam.protocol#273), so a caller that could write into them could strip the anchor a
+    /// fork is rewound against; every found chain handed out is copied, including one several lookups shared.
+    /// </summary>
+    private static AccountKeyChain Detached(AccountKeyChain chain) =>
+        new AccountKeyChain(chain.Envelopes.Select(envelope => (byte[])envelope.Clone()));
+
+    /// <summary>
+    /// The lookup, answered from the cache or the one fetch every lookup of the account shares. Its found chains may be
+    /// the cache's own; <see cref="LookupAsync"/> copies them before they leave the source.
+    /// </summary>
+    private async Task<AccountChainLookup> LookupSharedAsync(string accountId, long minimumHeadSeq, CancellationToken cancellationToken)
     {
         Uri address = _level.DocumentUri(accountId);
         TaskCompletionSource<AccountChainLookup>? started = null;
