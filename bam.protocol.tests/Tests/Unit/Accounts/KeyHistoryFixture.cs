@@ -219,9 +219,15 @@ internal sealed class GatedRepository : HttpMessageHandler
 }
 
 /// <summary>A clock the tests move by hand.</summary>
+/// <summary>
+/// A clock tests move by hand. <see cref="Advance"/> lets time pass: the wall clock and the monotonic timestamp both
+/// move forward. <see cref="MoveWallBy"/> sets the wall clock back or forward with no time passing, as a host's clock
+/// change does; the timestamp doesn't move (bam.protocol#283).
+/// </summary>
 internal sealed class ManualClock : TimeProvider
 {
     private DateTimeOffset _now;
+    private long _elapsedTicks;
 
     internal ManualClock(DateTimeOffset now)
     {
@@ -230,9 +236,31 @@ internal sealed class ManualClock : TimeProvider
 
     public override DateTimeOffset GetUtcNow() => _now;
 
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+    public override long GetTimestamp() => _elapsedTicks;
+
     internal void Advance(TimeSpan by)
     {
+        if (by < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(by), by, "Time only passes forward; use MoveWallBy to set the wall clock back.");
+        }
+
         _now += by;
+        _elapsedTicks += by.Ticks;
+    }
+
+    internal void MoveWallBy(TimeSpan by)
+    {
+        _now += by;
+    }
+
+    /// <summary>Moves both clocks back, as a broken injected provider would; a real timestamp never does this.</summary>
+    internal void BreakBackwardsBy(TimeSpan by)
+    {
+        _now -= by;
+        _elapsedTicks -= by.Ticks;
     }
 }
 

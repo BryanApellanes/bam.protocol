@@ -129,6 +129,21 @@ returns a chain only when every step passes:
 A reader caches each verified chain with its `ETag` and the time it fetched it. A verifier asks for a
 chain that reaches some seq, usually the seq a certificate's `chainRef` names.
 
+A reader measures every age below (the freshness window, the staleness limit, and how long it waits before
+asking again) as the larger of two elapsed times since the fetch (bam.protocol#283):
+- the time elapsed on a clock that only moves forward, such as a process's monotonic clock, read beside the
+  fetch time;
+- the wall-clock time elapsed, where a wall clock that now reads earlier than it did at the fetch counts as no
+  time elapsed.
+
+Setting the clock back then can't extend how long a cached chain is used, even after it catches up, because
+the forward-only clock kept counting. A forward-only clock that stops while the machine sleeps (as several
+do) can't extend it either, because the wall clock kept counting. Either clock can only make the reader ask
+sooner. A cache doesn't outlive the process, so the forward-only reading never has to survive a restart.
+One case is a known limit: on a platform whose forward-only clock stops during sleep, a machine that sleeps
+for D while its wall clock is also set back by D or more under-counts on both clocks, so a chain may be used
+up to D past its limit. It needs both at once.
+
 - When the cached chain reaches that seq and is younger than the reader's freshness window (default 5
   minutes), the reader uses it without asking.
 - Otherwise it asks the repository, sending `If-None-Match`. A `304` renews the cached chain, under the
@@ -148,8 +163,11 @@ chain that reaches some seq, usually the seq a certificate's `chainRef` names.
 - When neither answers, the reader uses the chain it holds now if it reaches the seq and the repository
   or the home domain confirmed it (a `200` or `304` that left it cached) within the reader's staleness limit (default one day;
   a host may remove the limit). It can't see a removal made since then (Q13), and the limit bounds how
-  long an outage can hide one. A chain confirmed later than the reader's clock now reads (the clock moved
-  back) has no known age, so it is neither fresh nor within the limit (bam.protocol#280). With no such chain the answer is *unavailable*, which a verifier reads as
+  long an outage can hide one. A forward-only reading earlier than the one taken at the fetch (a broken or injected
+  clock) gives no known age either, so neither fresh nor within the limit. A reader that can't read a monotonic clock measures
+  ages on the wall clock instead. It must then treat a chain confirmed later than its clock now reads (the
+  clock moved back) as having no known age, neither fresh nor within the limit (bam.protocol#280). It still
+  can't see a move back by D once the clock has caught up, so such a reader may use a chain up to D past the limit. With no such chain the answer is *unavailable*, which a verifier reads as
   unverified, never as valid.
 - The same limit applies when a source answers with an older chain than the one held (a lagging
   repository, or a home domain restored from a backup; `Behind` in step 8): the reader answers with the chain
