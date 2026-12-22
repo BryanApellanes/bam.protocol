@@ -677,9 +677,9 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     }
 
     [UnitTest]
-    public void TreatAChainConfirmedAfterNowAsStale()
+    public void HoldAChainToRealTimeAfterTheClockMovedBack()
     {
-        When.A<HttpAccountChainSourcePushShould>("caches head 9, has its clock set back 48 hours, and finds the repository down (bam.protocol#280)",
+        When.A<HttpAccountChainSourcePushShould>("caches head 9, has its wall clock set back 48 hours, runs two hours, and finds the repository down (bam.protocol#280, #283)",
             () => this,
             _ =>
             {
@@ -691,6 +691,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
                 source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
                 clock.MoveWallBy(TimeSpan.FromHours(-48));
+                clock.Advance(TimeSpan.FromHours(2));
                 AccountChainLookup backwards = source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
                 return new BackwardsOutcome(backwards, repository.Seen.Count);
             })
@@ -698,7 +699,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             .ShouldPass<BackwardsOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"the cached chain isn't served as fresh: the repository was asked ({outcome.Requests} requests)", outcome.Requests == 2);
-                because.ItsTrue($"and with it down, a chain confirmed after now is too stale to stand in ({outcome.Backwards})", outcome.Backwards is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"and with it down, a chain confirmed two real hours ago is too stale to stand in, though the wall clock reads 46 hours before it ({outcome.Backwards})", outcome.Backwards is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -707,7 +708,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     [UnitTest]
     public void HoldAnOlderChainServedAfterTheClockMovedBack()
     {
-        When.A<HttpAccountChainSourcePushShould>("caches head 9, has its clock set back 48 hours, and is served head 7 (bam.protocol#280)",
+        When.A<HttpAccountChainSourcePushShould>("caches head 9, has its wall clock set back 48 hours, runs two hours, and is served head 7 (bam.protocol#280, #283)",
             () => this,
             _ =>
             {
@@ -719,12 +720,13 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                 HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
                 source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
                 clock.MoveWallBy(TimeSpan.FromHours(-48));
+                clock.Advance(TimeSpan.FromHours(2));
                 return source.LookupAsync(accountId, 9, CancellationToken.None).GetAwaiter().GetResult();
             })
             .TheTest
             .ShouldPass<AccountChainLookup>((because, lookup) =>
             {
-                because.ItsTrue($"nothing confirmed the cached chain, and its age can't be known, so it doesn't stand in ({lookup})", lookup is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"nothing confirmed the cached chain in the two real hours since, so it doesn't stand in ({lookup})", lookup is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -733,7 +735,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
     [UnitTest]
     public void HoldASeqPastTheHeadWhenTheClockMovedBackDuringTheFetch()
     {
-        When.A<HttpAccountChainSourcePushShould>("asks for seq 10 and gets head 9 while its clock is set back 48 hours, then asks for seq 10 again (bam.protocol#280)",
+        When.A<HttpAccountChainSourcePushShould>("asks for seq 10 and gets head 9 while its wall clock is set back 48 hours, runs 20 minutes, then asks for seq 10 again (bam.protocol#280, #283)",
             () => this,
             _ =>
             {
@@ -744,15 +746,16 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
                     clock.MoveWallBy(TimeSpan.FromHours(-48));
                     return KeyHistoryFixture.Json(KeyHistoryFixture.DocumentAt(9));
                 });
-                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromHours(1) });
+                HttpAccountChainSource source = KeyHistoryFixture.Source(repository, clock, new HttpAccountChainSourceOptions { MaximumStaleFor = TimeSpan.FromMinutes(10), RefetchAfter = TimeSpan.FromMinutes(30) });
                 source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
+                clock.Advance(TimeSpan.FromMinutes(20));
                 AccountChainLookup replayed = source.LookupAsync(accountId, 10, CancellationToken.None).GetAwaiter().GetResult();
                 return new ShortReplayOutcome(replayed, replayed, repository.Seen.Count);
             })
             .TheTest
             .ShouldPass<ShortReplayOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the replay of a chain confirmed after now is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
+                because.ItsTrue($"the replay of a chain confirmed 20 real minutes ago, past MaximumStaleFor, is unavailable ({outcome.Past})", outcome.Past is AccountChainLookup.Unavailable { Message: string message } && message.Contains("MaximumStaleFor"));
                 because.ItsTrue($"without asking again ({outcome.Requests} request)", outcome.Requests == 1);
             })
             .SoBeHappy()
