@@ -118,7 +118,8 @@ public interface IProfileRepository
     int DeleteProfiles(string personHandle);
 
     /// <summary>
-    /// Deletes a person. Their group memberships go with the person row; the groups, which other people share, stay.
+    /// Deletes a person. Groups, which other people share, stay. Group memberships aren't persisted separately by the
+    /// object store today (bam.protocol#291); once they are, a by-person delete for them joins this set.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>
@@ -134,12 +135,12 @@ public interface IProfileRepository
     int DeleteDevices(string handle);
 
     /// <summary>
-    /// Deletes the agents registered for a person: those whose embedded actor carries the person's handle, as
-    /// <c>ProfileManager.RegisterAgent</c> records it.
+    /// Deletes the agents registered under an agent handle. Nothing stored links an agent to its person yet
+    /// (bam.protocol#291), so a caller can delete a person's agents only by handles it already knows.
     /// </summary>
-    /// <param name="personHandle">The person's handle.</param>
+    /// <param name="handle">The agent handle.</param>
     /// <returns>How many agents were deleted.</returns>
-    int DeleteAgentsOfPerson(string personHandle);
+    int DeleteAgents(string handle);
 
     /// <summary>
     /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.

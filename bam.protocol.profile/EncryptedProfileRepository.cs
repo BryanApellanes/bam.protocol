@@ -243,10 +243,10 @@ public class EncryptedProfileRepository : IProfileRepository
     }
 
     /// <inheritdoc />
-    public int DeleteAgentsOfPerson(string personHandle)
+    public int DeleteAgents(string handle)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        return DeleteAll(Repository.RetrieveAll<AgentData>().Where(a => a.ActorData?.Handle == personHandle));
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle));
     }
 
     /// <inheritdoc />
