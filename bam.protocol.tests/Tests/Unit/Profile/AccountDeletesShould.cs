@@ -227,17 +227,21 @@ public class AccountDeletesShould : UnitTestMenuContainer
                 // Deleting links first (the order before round 1) would have removed them already, and the repeat
                 // below would find nothing and leave second-cert behind.
                 int linksAfterRefusal = store.RetrieveAll<AgentCertificateData>().Count(c => c.AgentHandle == "alice");
+
+                // The store doesn't promise an order, so first-cert may or may not have gone before the refusal.
+                int certificatesAfterRefusal = store.RetrieveAll<CertificateData>().Count();
                 refusing.Refuse = null;
                 int repeat = profiles.DeleteAgentCertificates("alice");
                 bool allGone = !store.RetrieveAll<CertificateData>().Any() && !store.RetrieveAll<AgentCertificateData>().Any();
-                return new RefusalOutcome(threw, linksAfterRefusal, repeat, allGone);
+                return new RefusalOutcome(threw, linksAfterRefusal, certificatesAfterRefusal, repeat, allGone);
             })
         .TheTest
         .ShouldPass<RefusalOutcome>((because, outcome) =>
         {
             because.ItsTrue("the refusal surfaced as InvalidOperationException", outcome.Threw);
             because.ItsTrue($"both links are still there to find what's left ({outcome.LinksAfterRefusal})", outcome.LinksAfterRefusal == 2);
-            because.ItsTrue($"the repeat took the second certificate and both links ({outcome.Repeat})", outcome.Repeat == 3);
+            because.ItsTrue($"the refused certificate is still there ({outcome.CertificatesAfterRefusal} left)", outcome.CertificatesAfterRefusal >= 1);
+            because.ItsTrue($"the repeat took every certificate left and both links ({outcome.Repeat})", outcome.Repeat == outcome.CertificatesAfterRefusal + 2);
             because.ItsTrue("nothing is left", outcome.AllGone);
         })
         .SoBeHappy()
@@ -348,7 +352,7 @@ public class AccountDeletesShould : UnitTestMenuContainer
         }
     }
 
-    private sealed record RefusalOutcome(bool Threw, int LinksAfterRefusal, int Repeat, bool AllGone);
+    private sealed record RefusalOutcome(bool Threw, int LinksAfterRefusal, int CertificatesAfterRefusal, int Repeat, bool AllGone);
 
     private sealed record RetryOutcome(int Retry, int Repeat, bool AllGone);
 
