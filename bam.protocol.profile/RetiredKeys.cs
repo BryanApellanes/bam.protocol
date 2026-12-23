@@ -19,7 +19,10 @@ internal static class RetiredKeys
     /// A legacy store can hold one key under two handles, and <see cref="PublicKeySetAudit"/> archives the later row
     /// for exactly that reason. Retiring such a key would blocklist it for the handle that still uses it
     /// (bam.protocol#316 review). It stays protected without the retirement: while its holder keeps it, registration
-    /// refuses it under any other handle as a key-material conflict, and the holder's own deletion retires it.
+    /// refuses it under any other handle as a key-material conflict, and the holder's own deletion retires it. That
+    /// holds while the holder's row stays active; if the audit later archives it, the key is only in the archive and
+    /// nothing refuses it (bam.protocol#317). Revoked rows pass <see cref="NoneHeld"/>: their keys are retired
+    /// whoever else holds them, so a deletion never lifts a revocation.
     /// </remarks>
     /// <param name="repository">The store the key sets live in.</param>
     /// <param name="row">The row about to be deleted.</param>
@@ -43,6 +46,11 @@ internal static class RetiredKeys
 
         return retired;
     }
+
+    /// <summary>
+    /// An empty holder set, for rows whose keys are retired whoever else holds them.
+    /// </summary>
+    internal static readonly IReadOnlySet<string> NoneHeld = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>
     /// The key identities that active rows of handles other than <paramref name="keySetHandle"/> hold. A full scan, so

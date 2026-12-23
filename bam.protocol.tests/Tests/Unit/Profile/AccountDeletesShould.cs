@@ -698,6 +698,80 @@ public class AccountDeletesShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void LeaveALiveSharedKeyUnretiredWithoutAnAudit()
+    {
+        RsaPublicPrivateKeyPair sharedKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(LeaveALiveSharedKeyUnretiredWithoutAnAudit));
+
+        When.A<EncryptedProfileRepository>("deletes alice whose live row shares a key with bob's, before any audit (bam.protocol#316 review, round 2)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "bob", sharedKey.PublicKeyPem, baseline);
+                PlantKeySet(store.Repository, "alice", sharedKey.PublicKeyPem, baseline.AddSeconds(1));
+
+                int deleted = profiles.DeletePublicKeySets("alice");
+                int retired = store.Repository.RetrieveAll<RetiredKeyData>().Count();
+                PublicKeySetData bobRotation = new PublicKeySetData
+                {
+                    KeySetHandle = "bob",
+                    PublicRsaKey = sharedKey.PublicKeyPem,
+                    PublicEccKey = new EccPublicPrivateKeyPair().PublicKeyPem,
+                };
+                bool bobRotated = !RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                return new LiveSharedKeyOutcome(deleted, retired, bobRotated);
+            })
+        .TheTest
+        .ShouldPass<LiveSharedKeyOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"alice's live row went ({outcome.Deleted})", outcome.Deleted == 1);
+            because.ItsTrue($"nothing bob holds was retired ({outcome.Retired})", outcome.Retired == 0);
+            because.ItsTrue("bob can still rotate, keeping the shared key", outcome.BobRotated);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepARevokedSharedKeyRefusedAfterTheRevokingHandleIsDeleted()
+    {
+        RsaPublicPrivateKeyPair sharedKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(KeepARevokedSharedKeyRefusedAfterTheRevokingHandleIsDeleted));
+
+        When.A<EncryptedProfileRepository>("deletes alice whose revoked row holds a key bob's active row still has (bam.protocol#316 review, round 2)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "bob", sharedKey.PublicKeyPem, baseline);
+                PublicKeySetData aliceRevoked = PlantKeySet(store.Repository, "alice", sharedKey.PublicKeyPem, baseline.AddSeconds(1));
+                aliceRevoked.RevokedUtc = baseline.AddSeconds(2);
+                store.Repository.Update(aliceRevoked);
+
+                PublicKeySetData bobRotation = new PublicKeySetData
+                {
+                    KeySetHandle = "bob",
+                    PublicRsaKey = sharedKey.PublicKeyPem,
+                    PublicEccKey = new EccPublicPrivateKeyPair().PublicKeyPem,
+                };
+                bool refusedBefore = RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                profiles.DeletePublicKeySets("alice");
+                bool refusedAfter = RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                return new RevokedSharedKeyOutcome(refusedBefore, refusedAfter, store.Repository.RetrieveAll<RetiredKeyData>().Count());
+            })
+        .TheTest
+        .ShouldPass<RevokedSharedKeyOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("bob's rotation keeping the revoked key is refused before the delete", outcome.RefusedBefore);
+            because.ItsTrue("and still refused after alice is deleted", outcome.RefusedAfter);
+            because.ItsTrue($"the revoked row's key was retired ({outcome.Retired})", outcome.Retired == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void StopWhenAnArchivedKeySetCanNotBeRead()
     {
         RsaPublicPrivateKeyPair aliceKey = new RsaPublicPrivateKeyPair();
@@ -835,6 +909,10 @@ public class AccountDeletesShould : UnitTestMenuContainer
     private sealed record ArchivedKeySetsOutcome(int ArchivedByAudit, int Deleted, int Repeat, List<string> ArchivedHandles, bool BobLiveKept, bool AliceDuplicateRefused, bool BobDuplicateAllowed);
 
     private sealed record UnreadableArchiveOutcome(string? Refusal, bool ArchiveKept);
+
+    private sealed record LiveSharedKeyOutcome(int Deleted, int Retired, bool BobRotated);
+
+    private sealed record RevokedSharedKeyOutcome(bool RefusedBefore, bool RefusedAfter, int Retired);
 
     private sealed record SharedKeyOutcome(int AliceArchived, int Deleted, int RetiredAfterAlice, bool BobRotated, bool RefusedForCarol, bool RetiredAfterBob);
 

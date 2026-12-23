@@ -415,7 +415,9 @@ public class EncryptedProfileRepository : IProfileRepository
             foreach (PublicKeySetData row in rows)
             {
                 // Retire first: a crash between the two leaves the row and its retired keys, and a retry finishes.
-                RetiredKeys.Retire(Repository, row, retiredUtc, heldElsewhere);
+                // A revoked tombstone always retires its keys: it's what keeps them refused, and deleting the handle
+                // mustn't lift a revocation for another handle that shares the key (bam.protocol#316 review, round 2).
+                RetiredKeys.Retire(Repository, row, retiredUtc, row.RevokedUtc == null ? heldElsewhere : RetiredKeys.NoneHeld);
             }
 
             return DeleteAll(rows) + PurgeArchivedKeySets(keySetHandle, retiredUtc, heldElsewhere);
