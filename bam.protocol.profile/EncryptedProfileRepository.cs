@@ -1,6 +1,7 @@
 using Bam.Data.Objects;
 using Bam.Encryption;
 using Bam.Protocol.Data;
+using Bam.Data.Repositories;
 using Bam.Protocol.Data.Common;
 using Bam.Protocol.Data.Profile;
 
@@ -218,6 +219,90 @@ public class EncryptedProfileRepository : IProfileRepository
             person.GroupDatas.Add(group);
             SavePerson(person);
         }
+    }
+
+    /// <inheritdoc />
+    public int DeleteProfiles(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        return DeleteAll(Repository.Query<ProfileData>(p => p.PersonHandle == personHandle));
+    }
+
+    /// <inheritdoc />
+    public int DeletePerson(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteDevices(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.Query<DeviceData>(d => d.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgents(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.Query<AgentData>(a => a.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgentCertificates(string agentHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(agentHandle);
+        List<AgentCertificateData> agentCertificates = Repository.Query<AgentCertificateData>(c => c.AgentHandle == agentHandle).ToList();
+        int deleted = DeleteAll(agentCertificates);
+        foreach (string hash in agentCertificates.Select(c => c.CertificateHash).Where(h => !string.IsNullOrEmpty(h)).Distinct())
+        {
+            // A certificate another agent still refers to stays.
+            if (!Repository.Query<AgentCertificateData>(c => c.CertificateHash == hash).Any())
+            {
+                deleted += DeleteAll(Repository.Query<CertificateData>(c => c.Hash == hash));
+            }
+        }
+
+        return deleted;
+    }
+
+    /// <inheritdoc />
+    public int DeletePublicKeySets(string keySetHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(keySetHandle);
+        lock (KeySetRegistrationLock.Sync)
+        {
+            // A full scan, not the search index, as the registrar confirms its checks: a row the index misses would
+            // keep the handle on disk.
+            List<PublicKeySetData> rows = Repository.RetrieveAll<PublicKeySetData>()
+                .Where(keySet => keySet.KeySetHandle == keySetHandle)
+                .ToList();
+            DateTime retiredUtc = DateTime.UtcNow;
+            foreach (PublicKeySetData row in rows)
+            {
+                // Retire first: a crash between the two leaves the row and its retired keys, and a retry finishes.
+                RetiredKeys.Retire(Repository, row, retiredUtc);
+            }
+
+            return DeleteAll(rows);
+        }
+    }
+
+    private int DeleteAll<T>(IEnumerable<T> rows) where T : RepoData
+    {
+        int deleted = 0;
+        foreach (T row in rows.ToList())
+        {
+            if (!Repository.Delete(row))
+            {
+                throw new InvalidOperationException($"The profile store refused to delete {typeof(T).Name} {row.Uuid}.");
+            }
+
+            deleted++;
+        }
+
+        return deleted;
     }
 
     public void RemovePersonFromGroup(string personHandle, string groupName)

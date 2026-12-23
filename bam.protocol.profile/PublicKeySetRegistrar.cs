@@ -173,6 +173,14 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
                 throw new PublicKeySetKeyMaterialConflictException(handle, materialClaim.KeySetHandle);
             }
 
+            // Keys of a key set deleted with its account stay blocklisted under any handle, as a revoked key does
+            // (bam.useraccounts#41). Same refusal, so it doesn't reveal that an account was deleted.
+            if (RetiredKeys.AnyRetired(Repository, publicKeySetData))
+            {
+                Log.Warn("Rejected key-set registration for handle '{0}': key material was retired with a deleted account.", handle);
+                throw new RevokedKeyMaterialException(handle);
+            }
+
             // Successor gate (bam.protocol#21): runs AFTER the active-handle and material-blocklist
             // checks (so revoked material can never pose as a "successor"). If the handle's governing
             // revocation bound an authorized successor, the freed handle can only be re-registered with
@@ -302,6 +310,12 @@ public class PublicKeySetRegistrar : IPublicKeySetRegistrar
                 }
                 Log.Warn("Rejected key-set rotation for handle '{0}': key material already registered under handle '{1}'.", handle, materialClaim.KeySetHandle);
                 throw new PublicKeySetKeyMaterialConflictException(handle, materialClaim.KeySetHandle);
+            }
+
+            if (RetiredKeys.AnyRetired(Repository, newKeySet))
+            {
+                Log.Warn("Rejected key-set rotation for handle '{0}': proposed key material was retired with a deleted account.", handle);
+                throw new RevokedKeyMaterialException(handle);
             }
 
             // Retire the keys this rotation moves away from (bam.protocol#72): a revoked tombstone
