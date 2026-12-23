@@ -1,189 +1,189 @@
-using Bam.Protocol.Data.Common;
-using Bam.Protocol.Data.Profile;
-
-namespace Bam.Protocol.Data;
-
-public interface IProfileRepository
-{
-    ProfileData SaveProfile(ProfileData profileData);
-    ProfileData FindProfileByHandle(string handle);
-    ProfileData FindProfileByPersonHandle(string personHandle);
-
-    PersonData SavePerson(PersonData personData);
-    PersonData FindPersonByHandle(string handle);
-
-    DeviceData SaveDevice(DeviceData deviceData);
-    DeviceData FindDeviceByHandle(string handle);
-
-    OrganizationData SaveOrganization(OrganizationData organizationData);
-    OrganizationData FindOrganizationByHandle(string handle);
-
-    AgentData SaveAgent(AgentData agentData);
-    AgentData FindAgentByHandle(string handle);
-
-    /// <summary>
-    /// Registers the first key set for a handle.  First registration wins: implementations
-    /// MUST reject the save when a key set is already registered for the handle, because the
-    /// registered key set is the trust anchor for device-key account confirmation (see
-    /// <see cref="IPublicKeySetRegistrar"/>).  Consumers exposing this operation remain
-    /// responsible for authenticating the caller.
-    /// </summary>
-    /// <param name="publicKeySetData">The key set to register.</param>
-    /// <returns>The persisted key set.</returns>
-    /// <exception cref="PublicKeySetConflictException">A key set is already registered for the handle.</exception>
-    /// <exception cref="InvalidPublicKeySetException">The key material is not a parseable public key, or a slot holds a key of the wrong kind (the RSA slot must hold an RSA public key and the ECC slot an EC public key; a private key is refused).</exception>
-    PublicKeySetData SavePublicKeySet(PublicKeySetData publicKeySetData);
-
-    /// <summary>
-    /// Replaces the registered key set for a handle, gated on proof of possession of the
-    /// currently registered key: <paramref name="rotationSignature"/> must be a valid
-    /// SHA512WITHRSA signature over <see cref="KeySetRotationPayload.Compose"/> of
-    /// <paramref name="newKeySet"/>, made with the private key matching the currently
-    /// registered public RSA key.  Implementations MUST update the existing row in place —
-    /// rotation never creates a second row for the handle.
-    /// </summary>
-    /// <param name="newKeySet">The key set to rotate to, carrying the handle being rotated.</param>
-    /// <param name="rotationSignature">The raw signature bytes proving possession of the current key.</param>
-    /// <returns>The updated key set.</returns>
-    /// <exception cref="InvalidKeySetRotationException">No key set is registered for the handle, the proof is invalid, or the proposed key material is not parseable or holds a key of the wrong kind for its slot.</exception>
-    PublicKeySetData RotatePublicKeySet(PublicKeySetData newKeySet, byte[] rotationSignature);
-
-    /// <summary>
-    /// Revokes the active key set registered under a handle, gated on a break-glass admin proof
-    /// (<paramref name="adminProof"/> — a signature over the target-bound
-    /// <see cref="RevocationPayload"/> bound to <paramref name="authorizedSuccessorFingerprint"/>,
-    /// verified against the configured admin public key).  Implementations MUST tombstone the row in
-    /// place (<see cref="PublicKeySetData.RevokedUtc"/>): the handle becomes free to re-register, but
-    /// the revoked key material stays blocklisted.  When a successor is bound, only that key may
-    /// re-register the freed handle (bam.protocol#21).  See <see cref="IKeySetRevocation"/> and
-    /// bam.protocol#11.
-    /// </summary>
-    /// <param name="keySetHandle">The handle whose active key set is being revoked.</param>
-    /// <param name="adminProof">The raw admin signature bytes authorizing the revocation.</param>
-    /// <param name="authorizedSuccessorFingerprint">
-    /// The canonical fingerprint of the key authorized to re-register the freed handle, or null to
-    /// bind no successor (leaving the handle openly re-registrable).
-    /// </param>
-    /// <returns>The tombstoned key set.</returns>
-    /// <exception cref="KeySetRevocationException">No active key set is registered for the handle.</exception>
-    /// <exception cref="UnauthorizedRevocationException">The admin proof does not authorize the revocation.</exception>
-    PublicKeySetData RevokePublicKeySet(string keySetHandle, byte[] adminProof, string? authorizedSuccessorFingerprint);
-
-    /// <summary>
-    /// Finds the authoritative key set registered for a handle.  Implementations MUST resolve
-    /// deterministically: when duplicate rows exist (legacy data or direct store tampering),
-    /// the earliest-created row wins, so a later-added row can never displace the first
-    /// registration.  A revoked key set is not authoritative and MUST NOT be returned.
-    /// </summary>
-    /// <param name="keySetHandle">The handle to resolve.</param>
-    /// <returns>The authoritative key set, or null when none is registered.</returns>
-    PublicKeySetData FindPublicKeySetByHandle(string keySetHandle);
-
-    /// <summary>
-    /// Finds the authoritative key set carrying the specified PEM-encoded public key material
-    /// (matched against both the RSA and ECC key fields).  Implementations MUST resolve
-    /// deterministically per <see cref="IPublicKeySetResolver"/>: when duplicate rows carry the
-    /// material, the earliest-created row wins, and material spanning more than one handle is
-    /// logged as a misattribution risk.  This is the preferred key-to-profile lookup — unlike a
-    /// digest-based match it can be served by an indexed store lookup.
-    /// </summary>
-    /// <param name="publicKeyPem">The PEM-encoded public key material to resolve.</param>
-    /// <returns>The authoritative key set carrying the material, or null when none does.</returns>
-    PublicKeySetData FindPublicKeySetByPublicKey(string publicKeyPem);
-
-    IEnumerable<PublicKeySetData> GetAllPublicKeySets();
-
-    CertificateData SaveCertificate(CertificateData certificateData);
-    CertificateData FindCertificateByHash(string hash);
-
-    AgentCertificateData SaveAgentCertificate(AgentCertificateData agentCertificateData);
-    AgentCertificateData FindAgentCertificateByHandle(string agentHandle);
-
-    GroupData SaveGroup(GroupData groupData);
-    GroupData FindGroupByName(string name);
-    IEnumerable<GroupData> GetGroupsForPerson(string personHandle);
-
-    /// <summary>
-    /// Finds the agents registered for a person, as <c>ProfileManager.RegisterAgent</c> links them.
-    /// </summary>
-    /// <param name="personHandle">The person's handle.</param>
-    /// <returns>The person's agents; empty when there are none.</returns>
-    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
-    IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle);
-    void AddPersonToGroup(string personHandle, string groupName);
-    void RemovePersonFromGroup(string personHandle, string groupName);
-
-    // Account deletion (bam.useraccounts#41). Each delete finds what is left for the handle and removes it, so a
-    // repeat after a failure part-way finishes the job, and a repeat with nothing left returns 0. Each throws
-    // ArgumentException for a null, empty or whitespace handle, and InvalidOperationException when the store refuses
-    // a delete.
-
-    /// <summary>
-    /// Deletes every profile of a person.
-    /// </summary>
-    /// <param name="personHandle">The person's handle.</param>
-    /// <returns>How many profiles were deleted.</returns>
-    int DeleteProfiles(string personHandle);
-
-    /// <summary>
-    /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
-    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>.
-    /// </summary>
-    /// <param name="handle">The person's handle.</param>
-    /// <returns>How many person rows were deleted.</returns>
-    int DeletePerson(string handle);
-
-    /// <summary>
-    /// Deletes the devices registered under a device handle. A device row doesn't name its person: the link is the
-    /// person's profile, whose <see cref="ProfileData.DeviceHandle"/> holds the latest device registered for them, so a
-    /// caller reads the profiles' device handles before deleting the profiles.
-    /// </summary>
-    /// <param name="handle">The device handle.</param>
-    /// <returns>How many devices were deleted.</returns>
-    int DeleteDevices(string handle);
-
-    /// <summary>
-    /// Deletes the agents registered under an agent handle, and their links to people. Agent handles aren't unique, so
-    /// this deletes every agent with the handle; to delete only a person's agents, see <see cref="DeleteAgentsOfPerson"/>.
-    /// </summary>
-    /// <param name="handle">The agent handle.</param>
-    /// <returns>How many agents were deleted.</returns>
-    int DeleteAgents(string handle);
-
-    /// <summary>
-    /// Deletes the agents registered for a person, and the links to them. An agent registered before bam.protocol#291
-    /// has no stored link, so it can't be found from the person.
-    /// </summary>
-    /// <param name="personHandle">The person's handle.</param>
-    /// <returns>How many agents were deleted.</returns>
-    int DeleteAgentsOfPerson(string personHandle);
-
-    /// <summary>
-    /// Deletes a person's group memberships. The groups stay.
-    /// </summary>
-    /// <param name="personHandle">The person's handle.</param>
-    /// <returns>How many memberships were deleted.</returns>
-    int DeleteGroupMemberships(string personHandle);
-
-    /// <summary>
-    /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.
-    /// </summary>
-    /// <param name="agentHandle">The agent's handle; for a person, their handle.</param>
-    /// <returns>How many agent-certificate and certificate rows were deleted, together.</returns>
-    int DeleteAgentCertificates(string agentHandle);
-
-    /// <summary>
-    /// Deletes a handle's key set: the active row and every rotation or revocation tombstone. Before a row goes, each
-    /// key it holds is recorded as retired (a fingerprint and a date, no handle), and registration and rotation refuse
-    /// a retired key under any handle, as they refuse a revoked one. Archived rows for the handle (duplicates the key-set
-    /// audit set aside) are retired and purged too, when the store can purge its archive (bam.protocol#314). A key that
-    /// another handle's active row still holds isn't retired, so the deletion can't blocklist a living account's key.
-    /// </summary>
-    /// <param name="keySetHandle">The key set's handle.</param>
-    /// <returns>How many key-set rows were deleted, live and archived together.</returns>
-    /// <exception cref="System.InvalidOperationException">The store refused a delete, or an archived key-set row couldn't
-    /// be read, purged or have its keys retired. The message names the rows and can hold file paths, so keep it out of
-    /// responses. Nothing reports the handle deleted; an unreadable archived row needs an operator, since no retry
-    /// clears it.</exception>
-    int DeletePublicKeySets(string keySetHandle);
-}
+using Bam.Protocol.Data.Common;
+using Bam.Protocol.Data.Profile;
+
+namespace Bam.Protocol.Data;
+
+public interface IProfileRepository
+{
+    ProfileData SaveProfile(ProfileData profileData);
+    ProfileData FindProfileByHandle(string handle);
+    ProfileData FindProfileByPersonHandle(string personHandle);
+
+    PersonData SavePerson(PersonData personData);
+    PersonData FindPersonByHandle(string handle);
+
+    DeviceData SaveDevice(DeviceData deviceData);
+    DeviceData FindDeviceByHandle(string handle);
+
+    OrganizationData SaveOrganization(OrganizationData organizationData);
+    OrganizationData FindOrganizationByHandle(string handle);
+
+    AgentData SaveAgent(AgentData agentData);
+    AgentData FindAgentByHandle(string handle);
+
+    /// <summary>
+    /// Registers the first key set for a handle.  First registration wins: implementations
+    /// MUST reject the save when a key set is already registered for the handle, because the
+    /// registered key set is the trust anchor for device-key account confirmation (see
+    /// <see cref="IPublicKeySetRegistrar"/>).  Consumers exposing this operation remain
+    /// responsible for authenticating the caller.
+    /// </summary>
+    /// <param name="publicKeySetData">The key set to register.</param>
+    /// <returns>The persisted key set.</returns>
+    /// <exception cref="PublicKeySetConflictException">A key set is already registered for the handle.</exception>
+    /// <exception cref="InvalidPublicKeySetException">The key material is not a parseable public key, or a slot holds a key of the wrong kind (the RSA slot must hold an RSA public key and the ECC slot an EC public key; a private key is refused).</exception>
+    PublicKeySetData SavePublicKeySet(PublicKeySetData publicKeySetData);
+
+    /// <summary>
+    /// Replaces the registered key set for a handle, gated on proof of possession of the
+    /// currently registered key: <paramref name="rotationSignature"/> must be a valid
+    /// SHA512WITHRSA signature over <see cref="KeySetRotationPayload.Compose"/> of
+    /// <paramref name="newKeySet"/>, made with the private key matching the currently
+    /// registered public RSA key.  Implementations MUST update the existing row in place —
+    /// rotation never creates a second row for the handle.
+    /// </summary>
+    /// <param name="newKeySet">The key set to rotate to, carrying the handle being rotated.</param>
+    /// <param name="rotationSignature">The raw signature bytes proving possession of the current key.</param>
+    /// <returns>The updated key set.</returns>
+    /// <exception cref="InvalidKeySetRotationException">No key set is registered for the handle, the proof is invalid, or the proposed key material is not parseable or holds a key of the wrong kind for its slot.</exception>
+    PublicKeySetData RotatePublicKeySet(PublicKeySetData newKeySet, byte[] rotationSignature);
+
+    /// <summary>
+    /// Revokes the active key set registered under a handle, gated on a break-glass admin proof
+    /// (<paramref name="adminProof"/> — a signature over the target-bound
+    /// <see cref="RevocationPayload"/> bound to <paramref name="authorizedSuccessorFingerprint"/>,
+    /// verified against the configured admin public key).  Implementations MUST tombstone the row in
+    /// place (<see cref="PublicKeySetData.RevokedUtc"/>): the handle becomes free to re-register, but
+    /// the revoked key material stays blocklisted.  When a successor is bound, only that key may
+    /// re-register the freed handle (bam.protocol#21).  See <see cref="IKeySetRevocation"/> and
+    /// bam.protocol#11.
+    /// </summary>
+    /// <param name="keySetHandle">The handle whose active key set is being revoked.</param>
+    /// <param name="adminProof">The raw admin signature bytes authorizing the revocation.</param>
+    /// <param name="authorizedSuccessorFingerprint">
+    /// The canonical fingerprint of the key authorized to re-register the freed handle, or null to
+    /// bind no successor (leaving the handle openly re-registrable).
+    /// </param>
+    /// <returns>The tombstoned key set.</returns>
+    /// <exception cref="KeySetRevocationException">No active key set is registered for the handle.</exception>
+    /// <exception cref="UnauthorizedRevocationException">The admin proof does not authorize the revocation.</exception>
+    PublicKeySetData RevokePublicKeySet(string keySetHandle, byte[] adminProof, string? authorizedSuccessorFingerprint);
+
+    /// <summary>
+    /// Finds the authoritative key set registered for a handle.  Implementations MUST resolve
+    /// deterministically: when duplicate rows exist (legacy data or direct store tampering),
+    /// the earliest-created row wins, so a later-added row can never displace the first
+    /// registration.  A revoked key set is not authoritative and MUST NOT be returned.
+    /// </summary>
+    /// <param name="keySetHandle">The handle to resolve.</param>
+    /// <returns>The authoritative key set, or null when none is registered.</returns>
+    PublicKeySetData FindPublicKeySetByHandle(string keySetHandle);
+
+    /// <summary>
+    /// Finds the authoritative key set carrying the specified PEM-encoded public key material
+    /// (matched against both the RSA and ECC key fields).  Implementations MUST resolve
+    /// deterministically per <see cref="IPublicKeySetResolver"/>: when duplicate rows carry the
+    /// material, the earliest-created row wins, and material spanning more than one handle is
+    /// logged as a misattribution risk.  This is the preferred key-to-profile lookup — unlike a
+    /// digest-based match it can be served by an indexed store lookup.
+    /// </summary>
+    /// <param name="publicKeyPem">The PEM-encoded public key material to resolve.</param>
+    /// <returns>The authoritative key set carrying the material, or null when none does.</returns>
+    PublicKeySetData FindPublicKeySetByPublicKey(string publicKeyPem);
+
+    IEnumerable<PublicKeySetData> GetAllPublicKeySets();
+
+    CertificateData SaveCertificate(CertificateData certificateData);
+    CertificateData FindCertificateByHash(string hash);
+
+    AgentCertificateData SaveAgentCertificate(AgentCertificateData agentCertificateData);
+    AgentCertificateData FindAgentCertificateByHandle(string agentHandle);
+
+    GroupData SaveGroup(GroupData groupData);
+    GroupData FindGroupByName(string name);
+    IEnumerable<GroupData> GetGroupsForPerson(string personHandle);
+
+    /// <summary>
+    /// Finds the agents registered for a person, as <c>ProfileManager.RegisterAgent</c> links them.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>The person's agents; empty when there are none.</returns>
+    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle);
+    void AddPersonToGroup(string personHandle, string groupName);
+    void RemovePersonFromGroup(string personHandle, string groupName);
+
+    // Account deletion (bam.useraccounts#41). Each delete finds what is left for the handle and removes it, so a
+    // repeat after a failure part-way finishes the job, and a repeat with nothing left returns 0. Each throws
+    // ArgumentException for a null, empty or whitespace handle, and InvalidOperationException when the store refuses
+    // a delete.
+
+    /// <summary>
+    /// Deletes every profile of a person.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>How many profiles were deleted.</returns>
+    int DeleteProfiles(string personHandle);
+
+    /// <summary>
+    /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
+    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>.
+    /// </summary>
+    /// <param name="handle">The person's handle.</param>
+    /// <returns>How many person rows were deleted.</returns>
+    int DeletePerson(string handle);
+
+    /// <summary>
+    /// Deletes the devices registered under a device handle. A device row doesn't name its person: the link is the
+    /// person's profile, whose <see cref="ProfileData.DeviceHandle"/> holds the latest device registered for them, so a
+    /// caller reads the profiles' device handles before deleting the profiles.
+    /// </summary>
+    /// <param name="handle">The device handle.</param>
+    /// <returns>How many devices were deleted.</returns>
+    int DeleteDevices(string handle);
+
+    /// <summary>
+    /// Deletes the agents registered under an agent handle, and their links to people. Agent handles aren't unique, so
+    /// this deletes every agent with the handle; to delete only a person's agents, see <see cref="DeleteAgentsOfPerson"/>.
+    /// </summary>
+    /// <param name="handle">The agent handle.</param>
+    /// <returns>How many agents were deleted.</returns>
+    int DeleteAgents(string handle);
+
+    /// <summary>
+    /// Deletes the agents registered for a person, and the links to them. An agent registered before bam.protocol#291
+    /// has no stored link, so it can't be found from the person.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>How many agents were deleted.</returns>
+    int DeleteAgentsOfPerson(string personHandle);
+
+    /// <summary>
+    /// Deletes a person's group memberships. The groups stay.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>How many memberships were deleted.</returns>
+    int DeleteGroupMemberships(string personHandle);
+
+    /// <summary>
+    /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.
+    /// </summary>
+    /// <param name="agentHandle">The agent's handle; for a person, their handle.</param>
+    /// <returns>How many agent-certificate and certificate rows were deleted, together.</returns>
+    int DeleteAgentCertificates(string agentHandle);
+
+    /// <summary>
+    /// Deletes a handle's key set: the active row and every rotation or revocation tombstone. Before a row goes, each
+    /// key it holds is recorded as retired (a fingerprint and a date, no handle), and registration and rotation refuse
+    /// a retired key under any handle, as they refuse a revoked one. Archived rows for the handle (duplicates the key-set
+    /// audit set aside) are retired and purged too, when the store can purge its archive (bam.protocol#314). A key that
+    /// another handle's active row still holds isn't retired, so the deletion can't blocklist a living account's key.
+    /// </summary>
+    /// <param name="keySetHandle">The key set's handle.</param>
+    /// <returns>How many key-set rows were deleted, live and archived together.</returns>
+    /// <exception cref="System.InvalidOperationException">The store refused a delete, or an archived key-set row couldn't
+    /// be read, purged or have its keys retired. The message names the rows and can hold file paths, so keep it out of
+    /// responses. Nothing reports the handle deleted; an unreadable archived row needs an operator, since no retry
+    /// clears it.</exception>
+    int DeletePublicKeySets(string keySetHandle);
+}
