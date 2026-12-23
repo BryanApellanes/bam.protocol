@@ -9,6 +9,7 @@ using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Math;
 using Org.BouncyCastle.Math.EC;
+using ECPoint = Org.BouncyCastle.Math.EC.ECPoint;
 
 namespace Bam.Protocol;
 
@@ -169,7 +170,7 @@ public sealed record Jwk(string Kty, string Crv, string X, string Y)
                 return false;
             }
 
-            key = new ECPublicKeyParameters("EC", point, SecObjectIdentifiers.SecP256r1);
+            key = new ECPublicKeyParameters("EC", point, new ECNamedDomainParameters(SecObjectIdentifiers.SecP256r1, P256));
             return true;
         }
         catch (ArgumentException)
