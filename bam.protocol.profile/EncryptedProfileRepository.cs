@@ -3,6 +3,7 @@ using Bam.Encryption;
 using Bam.Data.Repositories;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Common;
+using Bam.Protocol.Data.Links;
 using Bam.Protocol.Data.Profile;
 
 namespace Bam.Protocol.Profile;
@@ -119,14 +120,63 @@ public class EncryptedProfileRepository : IProfileRepository
         return Repository.Query<OrganizationData>(o => o.Handle == handle).FirstOrDefault()!;
     }
 
+    /// <summary>
+    /// Saves an agent. When its <see cref="AgentData.ActorData"/> names a person, the link is also written as an
+    /// <see cref="AgentPersonData"/> row, because the object store doesn't keep nested objects (bam.protocol#291).
+    /// </summary>
     public AgentData SaveAgent(AgentData agentData)
     {
-        return Repository.Create(agentData);
+        AgentData saved = Repository.Create(agentData);
+        string? personHandle = agentData.ActorData?.Handle;
+        if (!string.IsNullOrEmpty(personHandle) && PersonHandleOfAgent(agentData.Handle) != personHandle)
+        {
+            Repository.Create(new AgentPersonData { AgentHandle = agentData.Handle, PersonHandle = personHandle });
+        }
+
+        return WithPerson(saved);
     }
 
+    /// <summary>
+    /// Finds an agent by handle, with <see cref="AgentData.ActorData"/> restored from its <see cref="AgentPersonData"/>
+    /// link when it has one.
+    /// </summary>
     public AgentData FindAgentByHandle(string handle)
     {
-        return Repository.Query<AgentData>(a => a.Handle == handle).FirstOrDefault()!;
+        AgentData? agent = Repository.Query<AgentData>(a => a.Handle == handle).FirstOrDefault();
+        return agent == null ? null! : WithPerson(agent);
+    }
+
+    /// <inheritdoc />
+    public IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        HashSet<string> agentHandles = AgentLinksOf(personHandle).Select(link => link.AgentHandle).ToHashSet(StringComparer.Ordinal);
+        return Repository.RetrieveAll<AgentData>().Where(agent => agentHandles.Contains(agent.Handle)).Select(WithPerson).ToList();
+    }
+
+    private AgentData WithPerson(AgentData agent)
+    {
+        if (agent.ActorData == null && PersonHandleOfAgent(agent.Handle) is string personHandle)
+        {
+            agent.ActorData = new ActorData { Handle = personHandle, Name = FindPersonByHandle(personHandle)?.Name! };
+        }
+
+        return agent;
+    }
+
+    private string? PersonHandleOfAgent(string agentHandle)
+    {
+        return Repository.RetrieveAll<AgentPersonData>().FirstOrDefault(link => link.AgentHandle == agentHandle)?.PersonHandle;
+    }
+
+    private List<AgentPersonData> AgentLinksOf(string personHandle)
+    {
+        return Repository.RetrieveAll<AgentPersonData>().Where(link => link.PersonHandle == personHandle).ToList();
+    }
+
+    private List<GroupMembershipData> MembershipsOf(string personHandle)
+    {
+        return Repository.RetrieveAll<GroupMembershipData>().Where(membership => membership.PersonHandle == personHandle).ToList();
     }
 
     /// <inheritdoc />
@@ -194,30 +244,38 @@ public class EncryptedProfileRepository : IProfileRepository
         return Repository.Query<GroupData>(g => g.Name == name).FirstOrDefault()!;
     }
 
+    /// <summary>
+    /// Gets the groups a person belongs to, from their <see cref="GroupMembershipData"/> rows (bam.protocol#291).
+    /// </summary>
     public IEnumerable<GroupData> GetGroupsForPerson(string personHandle)
     {
-        PersonData person = FindPersonByHandle(personHandle);
-        if (person?.GroupDatas != null)
+        List<GroupData> groups = new List<GroupData>();
+        foreach (string groupName in MembershipsOf(personHandle).Select(m => m.GroupName).Distinct(StringComparer.Ordinal))
         {
-            return person.GroupDatas;
+            GroupData? group = FindGroupByName(groupName);
+            if (group != null)
+            {
+                groups.Add(group);
+            }
         }
-        return Enumerable.Empty<GroupData>();
+
+        return groups;
     }
 
+    /// <summary>
+    /// Adds a person to a group, creating the group if it doesn't exist, and records the membership as a
+    /// <see cref="GroupMembershipData"/> row. Adding an existing membership changes nothing.
+    /// </summary>
     public void AddPersonToGroup(string personHandle, string groupName)
     {
-        PersonData person = FindPersonByHandle(personHandle);
-        GroupData group = FindGroupByName(groupName);
-        if (group == null)
+        if (FindGroupByName(groupName) == null)
         {
-            group = SaveGroup(new GroupData { Name = groupName, Description = groupName });
+            SaveGroup(new GroupData { Name = groupName, Description = groupName });
         }
 
-        person.GroupDatas ??= new List<GroupData>();
-        if (!person.GroupDatas.Any(g => g.Name == groupName))
+        if (!MembershipsOf(personHandle).Any(m => m.GroupName == groupName))
         {
-            person.GroupDatas.Add(group);
-            SavePerson(person);
+            Repository.Create(new GroupMembershipData { PersonHandle = personHandle, GroupName = groupName });
         }
     }
 
@@ -247,6 +305,26 @@ public class EncryptedProfileRepository : IProfileRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
         return DeleteAll(Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgentsOfPerson(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        List<AgentPersonData> links = AgentLinksOf(personHandle);
+        HashSet<string> agentHandles = links.Select(link => link.AgentHandle).ToHashSet(StringComparer.Ordinal);
+
+        // Agents first, then the links that find them, so a retry after a refused delete still finds what's left.
+        int deleted = DeleteAll(Repository.RetrieveAll<AgentData>().Where(agent => agentHandles.Contains(agent.Handle)));
+        DeleteAll(links);
+        return deleted;
+    }
+
+    /// <inheritdoc />
+    public int DeleteGroupMemberships(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        return DeleteAll(MembershipsOf(personHandle));
     }
 
     /// <inheritdoc />
@@ -313,16 +391,11 @@ public class EncryptedProfileRepository : IProfileRepository
         return deleted;
     }
 
+    /// <summary>
+    /// Removes a person from a group by deleting their <see cref="GroupMembershipData"/> rows for it. The group stays.
+    /// </summary>
     public void RemovePersonFromGroup(string personHandle, string groupName)
     {
-        PersonData person = FindPersonByHandle(personHandle);
-        if (person?.GroupDatas == null) return;
-
-        var group = person.GroupDatas.FirstOrDefault(g => g.Name == groupName);
-        if (group != null)
-        {
-            person.GroupDatas.Remove(group);
-            SavePerson(person);
-        }
+        DeleteAll(MembershipsOf(personHandle).Where(m => m.GroupName == groupName));
     }
 }

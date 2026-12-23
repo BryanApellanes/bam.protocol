@@ -102,6 +102,14 @@ public interface IProfileRepository
     GroupData SaveGroup(GroupData groupData);
     GroupData FindGroupByName(string name);
     IEnumerable<GroupData> GetGroupsForPerson(string personHandle);
+
+    /// <summary>
+    /// Finds the agents registered for a person, as <c>ProfileManager.RegisterAgent</c> links them.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>The person's agents; empty when there are none.</returns>
+    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle);
     void AddPersonToGroup(string personHandle, string groupName);
     void RemovePersonFromGroup(string personHandle, string groupName);
 
@@ -118,8 +126,8 @@ public interface IProfileRepository
     int DeleteProfiles(string personHandle);
 
     /// <summary>
-    /// Deletes a person. Groups, which other people share, stay. Group memberships aren't persisted separately by the
-    /// object store today (bam.protocol#291); once they are, a by-person delete for them joins this set.
+    /// Deletes a person. Their group memberships and agents are separate rows; see <see cref="DeleteGroupMemberships"/>
+    /// and <see cref="DeleteAgentsOfPerson"/>. Groups, which other people share, stay.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>
@@ -135,12 +143,27 @@ public interface IProfileRepository
     int DeleteDevices(string handle);
 
     /// <summary>
-    /// Deletes the agents registered under an agent handle. Nothing stored links an agent to its person yet
-    /// (bam.protocol#291), so a caller can delete a person's agents only by handles it already knows.
+    /// Deletes the agents registered under an agent handle. To delete a person's agents, see
+    /// <see cref="DeleteAgentsOfPerson"/>.
     /// </summary>
     /// <param name="handle">The agent handle.</param>
     /// <returns>How many agents were deleted.</returns>
     int DeleteAgents(string handle);
+
+    /// <summary>
+    /// Deletes the agents registered for a person, and the links to them. An agent registered before bam.protocol#291
+    /// has no stored link, so it can't be found from the person.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>How many agents were deleted.</returns>
+    int DeleteAgentsOfPerson(string personHandle);
+
+    /// <summary>
+    /// Deletes a person's group memberships. The groups stay.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>How many memberships were deleted.</returns>
+    int DeleteGroupMemberships(string personHandle);
 
     /// <summary>
     /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.
