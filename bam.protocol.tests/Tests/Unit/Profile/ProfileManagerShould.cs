@@ -36,6 +36,43 @@ public class ProfileManagerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseAPersonHandleThatIsTaken()
+    {
+        IProfileRepository repository = CreateRepository(nameof(RefuseAPersonHandleThatIsTaken));
+
+        When.A<ProfileManager>("registers alice, puts her in a group, then registers alice again (bam.protocol#295)",
+            () => new ProfileManager(repository),
+            (manager) =>
+            {
+                manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Alice", LastName = "First" });
+                repository.AddPersonToGroup("alice", "admins");
+                string? refusedHandle = null;
+                try
+                {
+                    manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Mallory", LastName = "Second" });
+                }
+                catch (PersonHandleTakenException ex)
+                {
+                    refusedHandle = ex.Handle;
+                }
+
+                IProfile other = manager.RegisterPersonProfile(new PersonRegistrationData { FirstName = "No", LastName = "Handle" });
+                return new TakenHandleOutcome(refusedHandle, repository.FindPersonByHandle("alice")?.FirstName,
+                    repository.GetGroupsForPerson("alice").Any(g => g.Name == "admins"), other.PersonHandle);
+            })
+        .TheTest
+        .ShouldPass<TakenHandleOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the second alice was refused ({outcome.RefusedHandle})", outcome.RefusedHandle == "alice");
+            because.ItsTrue($"alice is still the first person ({outcome.AliceFirstName})", outcome.AliceFirstName == "Alice");
+            because.ItsTrue("alice keeps her group", outcome.AliceStillAdmin);
+            because.ItsTrue($"a registration with no handle gets a fresh one ({outcome.GeneratedHandle})", !string.IsNullOrEmpty(outcome.GeneratedHandle) && outcome.GeneratedHandle != "alice");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RegisterPersonProfile()
     {
         When.A<ProfileManager>("registers a person profile",
@@ -310,4 +347,6 @@ public class ProfileManagerShould : UnitTestMenuContainer
     private sealed record DigestDeterminismOutcome(string? FirstHandle, string? SecondHandle);
 
     private sealed record PemLookupOutcome(string? FoundHandle, bool MissingIsNull);
+
+    private sealed record TakenHandleOutcome(string? RefusedHandle, string? AliceFirstName, bool AliceStillAdmin, string GeneratedHandle);
 }

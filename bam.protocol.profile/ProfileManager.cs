@@ -18,13 +18,56 @@ public class ProfileManager : IProfileManager
 
     protected IProfileRepository Repository { get; }
 
+    // Serializes the taken-handle check with the person write in this process (bam.protocol#295). Another process
+    // writing the same store isn't covered; a store-level unique constraint would be.
+    private static readonly object PersonRegistrationSync = new object();
+
+    private const int GeneratedHandleAttempts = 8;
+
+    /// <summary>
+    /// Registers a person and their profile. A handle another person already has is refused, because group
+    /// memberships and agent links are keyed on the handle (bam.protocol#295). The match is exact: handle
+    /// normalization (case, whitespace) is the caller's sign-up policy, as in bam.useraccounts' <c>SignUpPolicy</c>.
+    /// With no handle given, a random one is generated, and regenerated if it happens to be taken.
+    /// </summary>
+    /// <exception cref="PersonHandleTakenException">The handle is taken.</exception>
     public IProfile RegisterPersonProfile(PersonRegistrationData personRegistrationData)
+    {
+        lock (PersonRegistrationSync)
+        {
+            return RegisterPersonProfileUnderLock(personRegistrationData);
+        }
+    }
+
+    private string ChooseHandle(string? requested)
+    {
+        if (!string.IsNullOrEmpty(requested))
+        {
+            if (Repository.FindPersonByHandle(requested) != null)
+            {
+                throw new PersonHandleTakenException(requested);
+            }
+
+            return requested;
+        }
+
+        for (int attempt = 0; attempt < GeneratedHandleAttempts; attempt++)
+        {
+            string generated = 6.SecureAlphaNumericCharacters();
+            if (Repository.FindPersonByHandle(generated) == null)
+            {
+                return generated;
+            }
+        }
+
+        throw new InvalidOperationException($"No free person handle after {GeneratedHandleAttempts} generated attempts.");
+    }
+
+    private IProfile RegisterPersonProfileUnderLock(PersonRegistrationData personRegistrationData)
     {
         PersonData personData = new PersonData
         {
-            Handle = string.IsNullOrEmpty(personRegistrationData.Handle)
-                ? 6.SecureAlphaNumericCharacters()
-                : personRegistrationData.Handle,
+            Handle = ChooseHandle(personRegistrationData.Handle),
             FirstName = personRegistrationData.FirstName,
             LastName = personRegistrationData.LastName,
             MiddleName = personRegistrationData.MiddleName,
