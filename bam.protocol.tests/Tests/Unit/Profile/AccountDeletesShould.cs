@@ -5,6 +5,7 @@ using Bam.Protocol.Data.Common;
 using Bam.Protocol.Data.Keys;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
+using Bam.Protocol.Tests.TestClasses;
 using Bam.Test;
 
 namespace Bam.Protocol.Tests.Unit.Profile;
@@ -196,6 +197,54 @@ public class AccountDeletesShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void KeepTheLinksWhenTheStoreRefusesACertificateDelete()
+    {
+        RefusingObjectDataDeleter? refusing = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepTheLinksWhenTheStoreRefusesACertificateDelete),
+            deleter => refusing = new RefusingObjectDataDeleter(deleter));
+
+        When.A<EncryptedProfileRepository>("deletes alice's certificates while the store refuses one (bam.protocol#290 review r2)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                foreach (string hash in new[] { "first-cert", "second-cert" })
+                {
+                    profiles.SaveCertificate(new CertificateData { Hash = hash, HashAlgorithm = "SHA256", Pem = hash });
+                    profiles.SaveAgentCertificate(new AgentCertificateData { AgentHandle = "alice", CertificateHash = hash, CertificateHashAlgorithm = "SHA256" });
+                }
+
+                refusing!.Refuse = data => data is CertificateData certificate && certificate.Hash == "second-cert";
+                bool threw = false;
+                try
+                {
+                    profiles.DeleteAgentCertificates("alice");
+                }
+                catch (InvalidOperationException)
+                {
+                    threw = true;
+                }
+
+                // Deleting links first (the order before round 1) would have removed them already, and the repeat
+                // below would find nothing and leave second-cert behind.
+                int linksAfterRefusal = store.RetrieveAll<AgentCertificateData>().Count(c => c.AgentHandle == "alice");
+                refusing.Refuse = null;
+                int repeat = profiles.DeleteAgentCertificates("alice");
+                bool allGone = !store.RetrieveAll<CertificateData>().Any() && !store.RetrieveAll<AgentCertificateData>().Any();
+                return new RefusalOutcome(threw, linksAfterRefusal, repeat, allGone);
+            })
+        .TheTest
+        .ShouldPass<RefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the refusal surfaced as InvalidOperationException", outcome.Threw);
+            because.ItsTrue($"both links are still there to find what's left ({outcome.LinksAfterRefusal})", outcome.LinksAfterRefusal == 2);
+            because.ItsTrue($"the repeat took the second certificate and both links ({outcome.Repeat})", outcome.Repeat == 3);
+            because.ItsTrue("nothing is left", outcome.AllGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void KeepASharedGroupWhenAPersonIsDeleted()
     {
         ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepASharedGroupWhenAPersonIsDeleted));
@@ -298,6 +347,8 @@ public class AccountDeletesShould : UnitTestMenuContainer
             return true;
         }
     }
+
+    private sealed record RefusalOutcome(bool Threw, int LinksAfterRefusal, int Repeat, bool AllGone);
 
     private sealed record RetryOutcome(int Retry, int Repeat, bool AllGone);
 
