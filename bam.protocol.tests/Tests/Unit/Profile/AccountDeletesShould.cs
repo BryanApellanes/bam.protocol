@@ -625,8 +625,11 @@ public class AccountDeletesShould : UnitTestMenuContainer
                 int deleted = profiles.DeletePublicKeySets("alice");
                 int repeat = profiles.DeletePublicKeySets("alice");
                 List<string> archivedHandles = ArchivedKeySetHandles(store);
-                bool aliceDuplicateRefused = Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "erin", PublicRsaKey = aliceDuplicateKey.PublicKeyPem }));
-                bool bobDuplicateAllowed = !Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "frank", PublicRsaKey = bobDuplicateKey.PublicKeyPem }));
+                // The audit keeps one row per handle and archives the other; take each archived row's key from its report.
+                string aliceArchivedKey = repair.Archived.Single(row => row.KeySetHandle == "alice").PublicRsaKey;
+                string bobArchivedKey = repair.Archived.Single(row => row.KeySetHandle == "bob").PublicRsaKey;
+                bool aliceDuplicateRefused = Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "erin", PublicRsaKey = aliceArchivedKey }));
+                bool bobDuplicateAllowed = !Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "frank", PublicRsaKey = bobArchivedKey }));
                 return new ArchivedKeySetsOutcome(repair.Archived.Count, deleted, repeat, archivedHandles,
                     profiles.FindPublicKeySetByHandle("bob") != null, aliceDuplicateRefused, bobDuplicateAllowed);
             })
