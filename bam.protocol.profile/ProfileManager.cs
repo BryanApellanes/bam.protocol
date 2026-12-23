@@ -18,14 +18,16 @@ public class ProfileManager : IProfileManager
 
     protected IProfileRepository Repository { get; }
 
-    // Serializes the taken-handle check with the person write in this process (bam.protocol#295). Another process
-    // writing the same store isn't covered; a store-level unique constraint would be.
-    private static readonly object PersonRegistrationSync = new object();
+    // Serializes the taken-handle checks with the person and agent writes in this process (bam.protocol#295, #294).
+    // People and agents share one lock because each check also looks at the other kind: key sets and certificates are
+    // found by handle, whoever holds it. Another process writing the same store isn't covered; a store-level unique
+    // constraint would be.
+    private static readonly object RegistrationSync = new object();
 
     private const int GeneratedHandleAttempts = 8;
 
     /// <summary>
-    /// Registers a person and their profile. A handle another person already has is refused, because group
+    /// Registers a person and their profile. A handle another person or an agent already has is refused, because group
     /// memberships and agent links are keyed on the handle (bam.protocol#295). The match is exact: handle
     /// normalization (case, whitespace) is the caller's sign-up policy, as in bam.useraccounts' <c>SignUpPolicy</c>.
     /// With no handle given, a random one is generated, and regenerated if it happens to be taken.
@@ -33,7 +35,7 @@ public class ProfileManager : IProfileManager
     /// <exception cref="PersonHandleTakenException">The handle is taken.</exception>
     public IProfile RegisterPersonProfile(PersonRegistrationData personRegistrationData)
     {
-        lock (PersonRegistrationSync)
+        lock (RegistrationSync)
         {
             return RegisterPersonProfileUnderLock(personRegistrationData);
         }
@@ -43,7 +45,7 @@ public class ProfileManager : IProfileManager
     {
         if (!string.IsNullOrEmpty(requested))
         {
-            if (Repository.FindPersonByHandle(requested) != null)
+            if (Repository.FindPersonByHandle(requested) != null || Repository.FindAgentByHandle(requested) != null)
             {
                 throw new PersonHandleTakenException(requested);
             }
@@ -54,7 +56,7 @@ public class ProfileManager : IProfileManager
         for (int attempt = 0; attempt < GeneratedHandleAttempts; attempt++)
         {
             string generated = 6.SecureAlphaNumericCharacters();
-            if (Repository.FindPersonByHandle(generated) == null)
+            if (Repository.FindPersonByHandle(generated) == null && Repository.FindAgentByHandle(generated) == null)
             {
                 return generated;
             }
@@ -142,13 +144,50 @@ public class ProfileManager : IProfileManager
         return Repository.FindOrganizationByHandle(handle);
     }
 
+    /// <summary>
+    /// Registers an agent, linked to its person and device when they're found. A handle another agent already has is
+    /// refused, and so is a handle a person holds, because certificates and key sets are found by handle whoever holds
+    /// it (bam.protocol#294). The match is exact. With no
+    /// handle given, a random one is generated, and regenerated if it happens to be taken.
+    /// </summary>
+    /// <exception cref="AgentHandleTakenException">The handle is taken.</exception>
     public AgentData RegisterAgent(AgentRegistrationData agentRegistrationData)
+    {
+        lock (RegistrationSync)
+        {
+            return RegisterAgentUnderLock(agentRegistrationData);
+        }
+    }
+
+    private string ChooseAgentHandle(string? requested)
+    {
+        if (!string.IsNullOrEmpty(requested))
+        {
+            if (Repository.FindAgentByHandle(requested) != null || Repository.FindPersonByHandle(requested) != null)
+            {
+                throw new AgentHandleTakenException(requested);
+            }
+
+            return requested;
+        }
+
+        for (int attempt = 0; attempt < GeneratedHandleAttempts; attempt++)
+        {
+            string generated = 6.SecureAlphaNumericCharacters();
+            if (Repository.FindAgentByHandle(generated) == null && Repository.FindPersonByHandle(generated) == null)
+            {
+                return generated;
+            }
+        }
+
+        throw new InvalidOperationException($"No free agent handle after {GeneratedHandleAttempts} generated attempts.");
+    }
+
+    private AgentData RegisterAgentUnderLock(AgentRegistrationData agentRegistrationData)
     {
         AgentData agentData = new AgentData
         {
-            Handle = string.IsNullOrEmpty(agentRegistrationData.Handle)
-                ? 6.SecureAlphaNumericCharacters()
-                : agentRegistrationData.Handle,
+            Handle = ChooseAgentHandle(agentRegistrationData.Handle),
             Name = agentRegistrationData.Name,
         };
 
