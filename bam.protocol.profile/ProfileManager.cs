@@ -142,13 +142,53 @@ public class ProfileManager : IProfileManager
         return Repository.FindOrganizationByHandle(handle);
     }
 
+    // Serializes the taken-handle check with the agent write in this process (bam.protocol#294), as
+    // PersonRegistrationSync does for people.
+    private static readonly object AgentRegistrationSync = new object();
+
+    /// <summary>
+    /// Registers an agent, linked to its person and device when they're found. A handle another agent already has is
+    /// refused, because certificates and key sets are found by handle (bam.protocol#294). The match is exact. With no
+    /// handle given, a random one is generated, and regenerated if it happens to be taken.
+    /// </summary>
+    /// <exception cref="AgentHandleTakenException">The handle is taken.</exception>
     public AgentData RegisterAgent(AgentRegistrationData agentRegistrationData)
+    {
+        lock (AgentRegistrationSync)
+        {
+            return RegisterAgentUnderLock(agentRegistrationData);
+        }
+    }
+
+    private string ChooseAgentHandle(string? requested)
+    {
+        if (!string.IsNullOrEmpty(requested))
+        {
+            if (Repository.FindAgentByHandle(requested) != null)
+            {
+                throw new AgentHandleTakenException(requested);
+            }
+
+            return requested;
+        }
+
+        for (int attempt = 0; attempt < GeneratedHandleAttempts; attempt++)
+        {
+            string generated = 6.SecureAlphaNumericCharacters();
+            if (Repository.FindAgentByHandle(generated) == null)
+            {
+                return generated;
+            }
+        }
+
+        throw new InvalidOperationException($"No free agent handle after {GeneratedHandleAttempts} generated attempts.");
+    }
+
+    private AgentData RegisterAgentUnderLock(AgentRegistrationData agentRegistrationData)
     {
         AgentData agentData = new AgentData
         {
-            Handle = string.IsNullOrEmpty(agentRegistrationData.Handle)
-                ? 6.SecureAlphaNumericCharacters()
-                : agentRegistrationData.Handle,
+            Handle = ChooseAgentHandle(agentRegistrationData.Handle),
             Name = agentRegistrationData.Name,
         };
 
