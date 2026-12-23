@@ -31,9 +31,9 @@ internal static class JoseTestKit
 {
     public static readonly DateTimeOffset Now = new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero);
 
-    public static AsymmetricKeyParameter PrivateKey(EccPublicPrivateKeyPair keyPair) => keyPair.AsymmetricCipherKeyPair.Private;
+    public static AsymmetricKeyParameter PrivateKey(EccPublicPrivateKeyPair keyPair) => new PrivateKeyProvider(keyPair).GetPrivateKey();
 
-    public static AsymmetricKeyParameter PublicKey(EccPublicPrivateKeyPair keyPair) => keyPair.AsymmetricCipherKeyPair.Public;
+    public static AsymmetricKeyParameter PublicKey(EccPublicPrivateKeyPair keyPair) => keyPair.PublicKeyPem.PemToKey();
 
     public static string Proof(EccPublicPrivateKeyPair signer, ProofSpec spec)
     {
