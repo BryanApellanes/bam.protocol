@@ -73,6 +73,64 @@ public class ProfileManagerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void LetOnlyOneOfManyConcurrentRegistrationsTakeAHandle()
+    {
+        const int Racers = 8;
+        DuplicateFixture fixture = CreateDuplicateFixture(nameof(LetOnlyOneOfManyConcurrentRegistrationsTakeAHandle));
+
+        When.A<ProfileManager>($"registers 'racer' from {Racers} threads released together (bam.protocol#296 review)",
+            () => new ProfileManager(fixture.ProfileRepository),
+            (manager) =>
+            {
+                using Barrier barrier = new Barrier(Racers);
+                int succeeded = 0;
+                int refused = 0;
+                int otherFailures = 0;
+                List<Thread> threads = new List<Thread>();
+                for (int i = 0; i < Racers; i++)
+                {
+                    int racer = i;
+                    Thread thread = new Thread(() =>
+                    {
+                        barrier.SignalAndWait();
+                        try
+                        {
+                            manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "racer", FirstName = $"Racer{racer}", LastName = "Thread" });
+                            Interlocked.Increment(ref succeeded);
+                        }
+                        catch (PersonHandleTakenException)
+                        {
+                            Interlocked.Increment(ref refused);
+                        }
+                        catch (Exception)
+                        {
+                            Interlocked.Increment(ref otherFailures);
+                        }
+                    });
+                    threads.Add(thread);
+                    thread.Start();
+                }
+
+                foreach (Thread thread in threads)
+                {
+                    thread.Join();
+                }
+
+                return new RaceOutcome(succeeded, refused, otherFailures, fixture.ObjectDataRepository.RetrieveAll<PersonData>().Count(p => p.Handle == "racer"));
+            })
+        .TheTest
+        .ShouldPass<RaceOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"exactly one registration succeeded ({outcome.Succeeded})", outcome.Succeeded == 1);
+            because.ItsTrue($"the rest were refused as taken ({outcome.Refused})", outcome.Refused == Racers - 1);
+            because.ItsTrue($"nothing failed another way ({outcome.OtherFailures})", outcome.OtherFailures == 0);
+            because.ItsTrue($"one person row has the handle ({outcome.Rows})", outcome.Rows == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RegisterPersonProfile()
     {
         When.A<ProfileManager>("registers a person profile",
@@ -347,6 +405,8 @@ public class ProfileManagerShould : UnitTestMenuContainer
     private sealed record DigestDeterminismOutcome(string? FirstHandle, string? SecondHandle);
 
     private sealed record PemLookupOutcome(string? FoundHandle, bool MissingIsNull);
+
+    private sealed record RaceOutcome(int Succeeded, int Refused, int OtherFailures, int Rows);
 
     private sealed record TakenHandleOutcome(string? RefusedHandle, string? AliceFirstName, bool AliceStillAdmin, string GeneratedHandle);
 }
