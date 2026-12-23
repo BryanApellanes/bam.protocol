@@ -174,6 +174,53 @@ public class ProfileManagerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseAHandleHeldByTheOtherKindOfActor()
+    {
+        DuplicateFixture fixture = CreateDuplicateFixture(nameof(RefuseAHandleHeldByTheOtherKindOfActor));
+
+        When.A<ProfileManager>("registers an agent under a person's handle and a person under an agent's handle (bam.protocol#297 review)",
+            () => new ProfileManager(fixture.ProfileRepository),
+            (manager) =>
+            {
+                manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Alice", LastName = "A" });
+                manager.RegisterAgent(new AgentRegistrationData { Handle = "laptop", Name = "alice@laptop", PersonHandle = "alice" });
+                string? agentRefused = null;
+                string? personRefused = null;
+                try
+                {
+                    manager.RegisterAgent(new AgentRegistrationData { Handle = "alice", Name = "impostor" });
+                }
+                catch (AgentHandleTakenException ex)
+                {
+                    agentRefused = ex.Handle;
+                }
+
+                try
+                {
+                    manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "laptop", FirstName = "Mallory", LastName = "M" });
+                }
+                catch (PersonHandleTakenException ex)
+                {
+                    personRefused = ex.Handle;
+                }
+
+                return new CrossKindOutcome(agentRefused, personRefused,
+                    fixture.ObjectDataRepository.RetrieveAll<AgentData>().Count(a => a.Handle == "alice"),
+                    fixture.ObjectDataRepository.RetrieveAll<PersonData>().Count(p => p.Handle == "laptop"));
+            })
+        .TheTest
+        .ShouldPass<CrossKindOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"an agent can't take alice's handle ({outcome.AgentRefused})", outcome.AgentRefused == "alice");
+            because.ItsTrue($"a person can't take the laptop's handle ({outcome.PersonRefused})", outcome.PersonRefused == "laptop");
+            because.ItsTrue($"no agent row has alice's handle ({outcome.AgentRowsNamedAlice})", outcome.AgentRowsNamedAlice == 0);
+            because.ItsTrue($"no person row has the laptop's handle ({outcome.PersonRowsNamedLaptop})", outcome.PersonRowsNamedLaptop == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void LetOnlyOneOfManyConcurrentAgentRegistrationsTakeAHandle()
     {
         const int Racers = 8;
@@ -506,6 +553,8 @@ public class ProfileManagerShould : UnitTestMenuContainer
     private sealed record DigestDeterminismOutcome(string? FirstHandle, string? SecondHandle);
 
     private sealed record PemLookupOutcome(string? FoundHandle, bool MissingIsNull);
+
+    private sealed record CrossKindOutcome(string? AgentRefused, string? PersonRefused, int AgentRowsNamedAlice, int PersonRowsNamedLaptop);
 
     private sealed record TakenAgentOutcome(string? RefusedHandle, int LaptopRows, string? LaptopPerson, string GeneratedHandle);
 
