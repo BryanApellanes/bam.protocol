@@ -1,7 +1,6 @@
 using System.Text;
 using System.Text.Json;
 using Org.BouncyCastle.Crypto;
-using Org.BouncyCastle.Security;
 
 namespace Bam.Protocol.Server;
 
@@ -81,11 +80,11 @@ public class BamJwtToken
     /// <returns>The encoded JWT string.</returns>
     public string Encode(AsymmetricKeyParameter privateKey)
     {
-        string header = Base64UrlEncode(JsonSerializer.Serialize(new Dictionary<string, object>
+        Dictionary<string, object> header = new Dictionary<string, object>
         {
-            ["alg"] = "ES256",
+            ["alg"] = Es256CompactJws.Algorithm,
             ["typ"] = "JWT",
-        }));
+        };
 
         Dictionary<string, object> claims = new Dictionary<string, object>
         {
@@ -105,18 +104,8 @@ public class BamJwtToken
             claims["aud"] = Audience;
         }
 
-        string payload = Base64UrlEncode(JsonSerializer.Serialize(claims));
-
-        string signingInput = $"{header}.{payload}";
-        byte[] inputBytes = Encoding.UTF8.GetBytes(signingInput);
-
-        ISigner signer = SignerUtilities.GetSigner("SHA256WITHECDSA");
-        signer.Init(true, privateKey);
-        signer.BlockUpdate(inputBytes, 0, inputBytes.Length);
-        byte[] signatureBytes = signer.GenerateSignature();
-
-        string signature = Base64UrlEncode(signatureBytes);
-        return $"{header}.{payload}.{signature}";
+        // DER signatures, as BamJwtToken has always written them; JWS ES256 proper is raw (bam.protocol#315).
+        return Es256CompactJws.Sign(header, claims, privateKey, EcdsaSignatureEncoding.Der);
     }
 
     /// <summary>
@@ -166,40 +155,7 @@ public class BamJwtToken
     /// <returns>True if the signature is valid; otherwise false.</returns>
     public static bool Verify(string token, AsymmetricKeyParameter publicKey)
     {
-        string[] parts = token.Split('.');
-        if (parts.Length != 3)
-        {
-            return false;
-        }
-
-        try
-        {
-            string signingInput = $"{parts[0]}.{parts[1]}";
-            byte[] inputBytes = Encoding.UTF8.GetBytes(signingInput);
-            byte[] signatureBytes = Base64UrlDecode(parts[2]);
-
-            ISigner signer = SignerUtilities.GetSigner("SHA256WITHECDSA");
-            signer.Init(false, publicKey);
-            signer.BlockUpdate(inputBytes, 0, inputBytes.Length);
-            return signer.VerifySignature(signatureBytes);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string Base64UrlEncode(string input)
-    {
-        return Base64UrlEncode(Encoding.UTF8.GetBytes(input));
-    }
-
-    private static string Base64UrlEncode(byte[] input)
-    {
-        return Convert.ToBase64String(input)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_');
+        return Es256CompactJws.Verify(token, publicKey, EcdsaSignatureEncoding.Der);
     }
 
     private static byte[] Base64UrlDecode(string input)

@@ -1,0 +1,134 @@
+using System.Text;
+using System.Text.Json;
+using Bam.Encryption;
+using Bam.Protocol.Server;
+using Bam.Test;
+
+namespace Bam.Protocol.Tests.Unit.Jose;
+
+[UnitTestMenu("Es256CompactJws should")]
+public class Es256CompactJwsShould : UnitTestMenuContainer
+{
+    [UnitTest]
+    public void RoundTripARawSignatureAndRefuseTheOtherEncoding()
+    {
+        When.A<EccPublicPrivateKeyPair>("signs a JWS with a raw signature and verifies it (bam.protocol#315)",
+            () => new EccPublicPrivateKeyPair(),
+            keyPair =>
+            {
+                string jws = Es256CompactJws.Sign(
+                    new Dictionary<string, object> { ["alg"] = Es256CompactJws.Algorithm, ["typ"] = "at+jwt" },
+                    new Dictionary<string, object> { ["sub"] = "alice", ["cnf"] = new Dictionary<string, object> { ["jkt"] = "abc" } },
+                    JoseTestKit.PrivateKey(keyPair));
+                Es256CompactJws.TryParse(jws, out CompactJws? parsed);
+                string[] parts = jws.Split('.');
+                string tampered = $"{parts[0]}.{Base64Url("{\"sub\":\"mallory\"}")}.{parts[2]}";
+                string noneHeader = Es256CompactJws.Sign(
+                    new Dictionary<string, object> { ["alg"] = "none" },
+                    new Dictionary<string, object> { ["sub"] = "alice" },
+                    JoseTestKit.PrivateKey(keyPair));
+                return new RoundTripOutcome(
+                    Es256CompactJws.Verify(jws, JoseTestKit.PublicKey(keyPair)),
+                    parsed?.Signature.Length ?? 0,
+                    parsed?.PayloadString("sub"),
+                    Es256CompactJws.Verify(jws, JoseTestKit.PublicKey(keyPair), EcdsaSignatureEncoding.Der),
+                    Es256CompactJws.Verify(jws, JoseTestKit.PublicKey(new EccPublicPrivateKeyPair())),
+                    Es256CompactJws.Verify(tampered, JoseTestKit.PublicKey(keyPair)),
+                    Es256CompactJws.Verify(noneHeader, JoseTestKit.PublicKey(keyPair)));
+            })
+        .TheTest
+        .ShouldPass<RoundTripOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the raw signature verifies", outcome.Verifies);
+            because.ItsTrue($"it's 64 bytes, r and s ({outcome.SignatureLength})", outcome.SignatureLength == 64);
+            because.ItsTrue("the payload reads back", outcome.Subject == "alice");
+            because.ItsTrue("it doesn't verify as DER", !outcome.VerifiesAsDer);
+            because.ItsTrue("another key doesn't verify it", !outcome.OtherKeyVerifies);
+            because.ItsTrue("a changed payload doesn't verify", !outcome.TamperedVerifies);
+            because.ItsTrue("a header naming another alg doesn't verify, even signed", !outcome.NoneHeaderVerifies);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepBamJwtTokensHeaderPayloadAndDerSignature()
+    {
+        When.A<EccPublicPrivateKeyPair>("encodes a BamJwtToken through the shared JWS without changing it (bam.protocol#315)",
+            () => new EccPublicPrivateKeyPair(),
+            keyPair =>
+            {
+                BamJwtToken token = new BamJwtToken("session-1", "alice", "bam-test")
+                {
+                    KeyFingerprint = new string('a', 64),
+                    Audience = "https://bambot.net",
+                };
+                string encoded = token.Encode(JoseTestKit.PrivateKey(keyPair));
+                string[] parts = encoded.Split('.');
+
+                // What BamJwtToken wrote before the refactor, computed the old way.
+                string legacyHeader = Base64Url(JsonSerializer.Serialize(new Dictionary<string, object> { ["alg"] = "ES256", ["typ"] = "JWT" }));
+                string legacyPayload = Base64Url(JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["sub"] = "alice",
+                    ["sid"] = "session-1",
+                    ["iss"] = "bam-test",
+                    ["iat"] = token.IssuedAt.ToUnixTimeSeconds(),
+                    ["exp"] = token.Expiry.ToUnixTimeSeconds(),
+                    [BamJwtToken.KeyFingerprintClaim] = new string('a', 64),
+                    ["aud"] = "https://bambot.net",
+                }));
+                Es256CompactJws.TryParse(encoded, out CompactJws? parsed);
+                return new BamJwtOutcome(
+                    parts[0] == legacyHeader,
+                    parts[1] == legacyPayload,
+                    BamJwtToken.Verify(encoded, JoseTestKit.PublicKey(keyPair)),
+                    Es256CompactJws.Verify(encoded, JoseTestKit.PublicKey(keyPair), EcdsaSignatureEncoding.Raw),
+                    parsed is not null && parsed.Signature.Length != 64 && parsed.Signature[0] == 0x30);
+            })
+        .TheTest
+        .ShouldPass<BamJwtOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the header is what it was", outcome.SameHeader);
+            because.ItsTrue("the payload is what it was", outcome.SamePayload);
+            because.ItsTrue("BamJwtToken.Verify accepts it", outcome.Verifies);
+            because.ItsTrue("it doesn't verify as a raw signature", !outcome.VerifiesAsRaw);
+            because.ItsTrue("the signature is still a DER sequence", outcome.SignatureIsDer);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseMalformedCompactSerializations()
+    {
+        When.A<string[]>("parses malformed JWS text (bam.protocol#315)",
+            () => new[]
+            {
+                "",
+                "a.b",
+                "a.b.c.d",
+                Base64Url("{}") + "." + Base64Url("[]") + ".AA",
+                Base64Url("{}") + "=." + Base64Url("{}") + ".AA",
+                Base64Url("{}") + "." + Base64Url("not json") + ".AA",
+                new string('a', Es256CompactJws.MaxLength + 1),
+            },
+            samples => samples.Count(sample => Es256CompactJws.TryParse(sample, out CompactJws? _)))
+        .TheTest
+        .ShouldPass<int>((because, accepted) =>
+        {
+            because.ItsTrue($"none of them parse ({accepted} did)", accepted == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static string Base64Url(string text)
+    {
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(text)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private sealed record RoundTripOutcome(bool Verifies, int SignatureLength, string? Subject, bool VerifiesAsDer, bool OtherKeyVerifies, bool TamperedVerifies, bool NoneHeaderVerifies);
+
+    private sealed record BamJwtOutcome(bool SameHeader, bool SamePayload, bool Verifies, bool VerifiesAsRaw, bool SignatureIsDer);
+}
