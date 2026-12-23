@@ -1,6 +1,8 @@
+using Bam.Data.Objects;
 using Bam.DependencyInjection;
 using Bam.Encryption;
 using Bam.Protocol.Data;
+using Bam.Protocol.Data.Keys;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
 using Bam.Test;
@@ -48,6 +50,54 @@ public class ProfileRepositoryServiceRegistrationShould : UnitTestMenuContainer
         .ShouldPass<bool>((because, _, markerInvoked) =>
         {
             because.ItsTrue("the registry-supplied registrar was used, not the self-composed default", markerInvoked);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void PurgeArchivedKeySetsThroughTheRegisteredRepository()
+    {
+        string rootPath = $"./.bam/tests/{nameof(PurgeArchivedKeySetsThroughTheRegisteredRepository)}";
+        if (Directory.Exists(rootPath))
+        {
+            Directory.Delete(rootPath, true);
+        }
+
+        When.A<ServiceRegistry>("deletes alice's key sets, one archived by the audit, through the repository AddEncryptedProfileRepository registers (bam.protocol#316 review, round 3)",
+            () =>
+            {
+                ServiceRegistry registry = new ServiceRegistry();
+                registry.AddEncryptedProfileRepository(rootPath);
+                return registry;
+            },
+            registry =>
+            {
+                ObjectDataRepository store = registry.Get<ObjectDataRepository>();
+                DateTime baseline = DateTime.UtcNow;
+                foreach (int offset in new[] { 0, 1 })
+                {
+                    store.Create(new PublicKeySetData
+                    {
+                        KeySetHandle = "alice",
+                        PublicRsaKey = new RsaPublicPrivateKeyPair().PublicKeyPem,
+                        Created = baseline.AddSeconds(offset),
+                        Uuid = Guid.NewGuid().ToString(),
+                        Cuid = Bam.Cuid.Generate(),
+                    });
+                }
+
+                IPublicKeySetAudit audit = registry.Get<IPublicKeySetAudit>();
+                int archived = audit.Repair(audit.FindDuplicates()).Archived.Count;
+                int deleted = registry.Get<IProfileRepository>().DeletePublicKeySets("alice");
+                return new RegisteredPurgeOutcome(archived, deleted, store.RetrieveAll<RetiredKeyData>().Count());
+            })
+        .TheTest
+        .ShouldPass<RegisteredPurgeOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the audit archived one of alice's rows ({outcome.Archived})", outcome.Archived == 1);
+            because.ItsTrue($"the registered repository deleted the live row and purged the archived one ({outcome.Deleted})", outcome.Deleted == 2);
+            because.ItsTrue($"both rows' keys were retired ({outcome.Retired})", outcome.Retired == 2);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -216,4 +266,6 @@ public class ProfileRepositoryServiceRegistrationShould : UnitTestMenuContainer
     private sealed record RestartOutcome(string? ReadBackPem, string RegisteredPem, bool OtherKeyReads);
 
     private sealed record RefusalOutcome(bool NullRefused, bool EmptyRefused, bool ShortKeyRefused, bool ShortIvRefused, bool ZeroKeyRefused);
+
+    private sealed record RegisteredPurgeOutcome(int Archived, int Deleted, int Retired);
 }
