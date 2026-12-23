@@ -1,5 +1,6 @@
 using Bam.Data.Objects;
 using Bam.Encryption;
+using Bam.Data.Repositories;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Common;
 using Bam.Protocol.Data.Profile;
@@ -218,6 +219,98 @@ public class EncryptedProfileRepository : IProfileRepository
             person.GroupDatas.Add(group);
             SavePerson(person);
         }
+    }
+
+    /// <inheritdoc />
+    public int DeleteProfiles(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        return DeleteAll(Repository.Query<ProfileData>(p => p.PersonHandle == personHandle));
+    }
+
+    /// <inheritdoc />
+    public int DeletePerson(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteDevices(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.Query<DeviceData>(d => d.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgents(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgentCertificates(string agentHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(agentHandle);
+        List<AgentCertificateData> allLinks = Repository.RetrieveAll<AgentCertificateData>().ToList();
+        List<AgentCertificateData> links = allLinks.Where(c => c.AgentHandle == agentHandle).ToList();
+        int deleted = 0;
+
+        // Certificates first, then the link rows: the links are the only way from a handle to its certificates, so
+        // deleting them first would strand a certificate if a later delete failed, and a retry would find nothing
+        // (bam.protocol#290 review). A certificate another agent's link still refers to stays.
+        foreach (string hash in links.Select(c => c.CertificateHash).Where(h => !string.IsNullOrEmpty(h)).Distinct())
+        {
+            if (!allLinks.Any(c => c.CertificateHash == hash && c.AgentHandle != agentHandle))
+            {
+                deleted += DeleteAll(Repository.RetrieveAll<CertificateData>().Where(c => c.Hash == hash));
+            }
+        }
+
+        return deleted + DeleteAll(links);
+    }
+
+    /// <inheritdoc />
+    public int DeletePublicKeySets(string keySetHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(keySetHandle);
+        lock (KeySetRegistrationLock.Sync)
+        {
+            // A full scan, like every delete here, so a row a stale search index misses still goes.
+            List<PublicKeySetData> rows = Repository.RetrieveAll<PublicKeySetData>()
+                .Where(keySet => keySet.KeySetHandle == keySetHandle)
+                .ToList();
+            DateTime retiredUtc = DateTime.UtcNow;
+            foreach (PublicKeySetData row in rows)
+            {
+                // Retire first: a crash between the two leaves the row and its retired keys, and a retry finishes.
+                RetiredKeys.Retire(Repository, row, retiredUtc);
+            }
+
+            return DeleteAll(rows);
+        }
+    }
+
+    /// <summary>
+    /// Deletes each row, throwing when the store refuses one so the caller stops and can retry. The deletes above find
+    /// their rows with lambda queries or <c>RetrieveAll</c>, both full scans of the type, so a stale search index can't
+    /// hide a row.
+    /// </summary>
+    private int DeleteAll<T>(IEnumerable<T> rows) where T : RepoData
+    {
+        int deleted = 0;
+        foreach (T row in rows.ToList())
+        {
+            if (!Repository.Delete(row))
+            {
+                throw new InvalidOperationException($"The profile store refused to delete {typeof(T).Name} {row.Uuid}.");
+            }
+
+            deleted++;
+        }
+
+        return deleted;
     }
 
     public void RemovePersonFromGroup(string personHandle, string groupName)

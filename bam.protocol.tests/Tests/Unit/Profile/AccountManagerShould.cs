@@ -123,4 +123,52 @@ public class AccountManagerShould : UnitTestMenuContainer
         .SoBeHappy()
         .UnlessItFailed();
     }
+
+    [UnitTest]
+    public void DeleteTheServerAccountsOfOneProfileHandle()
+    {
+        // A fresh database each run, so counts from an earlier run don't carry over.
+        File.Delete($"./.bam/tests/{nameof(DeleteTheServerAccountsOfOneProfileHandle)}.sqlite");
+        ServerSessionSchemaRepository repo = CreateServerRepository(nameof(DeleteTheServerAccountsOfOneProfileHandle));
+
+        When.A<SessionSchemaAccountRepository>("deletes profile1's accounts and leaves profile2's (bam.useraccounts#41)",
+            () => new SessionSchemaAccountRepository(repo),
+            (accounts) =>
+            {
+                accounts.Save(new ServerAccountData { ProfileHandle = "profile1", Issuer = "one.server" });
+                accounts.Save(new ServerAccountData { ProfileHandle = "profile1", Issuer = "two.server" });
+                accounts.Save(new ServerAccountData { ProfileHandle = "profile2", Issuer = "one.server" });
+                int first = accounts.DeleteByProfileHandle("profile1");
+                int repeat = accounts.DeleteByProfileHandle("profile1");
+                int blanksRefused = 0;
+                foreach (string? blank in new[] { null, "", " " })
+                {
+                    try
+                    {
+                        accounts.DeleteByProfileHandle(blank!);
+                    }
+                    catch (ArgumentException)
+                    {
+                        blanksRefused++;
+                    }
+                }
+
+                int left1 = repo.ServerAccountDatasWhere(c => c.ProfileHandle == "profile1").Count();
+                int left2 = repo.ServerAccountDatasWhere(c => c.ProfileHandle == "profile2").Count();
+                return new AccountDeleteOutcome(first, repeat, blanksRefused, left1, left2);
+            })
+        .TheTest
+        .ShouldPass<AccountDeleteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"both of profile1's accounts went ({outcome.First})", outcome.First == 2);
+            because.ItsTrue($"a repeat finds none ({outcome.Repeat})", outcome.Repeat == 0);
+            because.ItsTrue($"null, empty and whitespace handles were refused ({outcome.BlanksRefused})", outcome.BlanksRefused == 3);
+            because.ItsTrue($"none of profile1's are left ({outcome.Profile1Left})", outcome.Profile1Left == 0);
+            because.ItsTrue($"profile2's account stays ({outcome.Profile2Left})", outcome.Profile2Left == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record AccountDeleteOutcome(int First, int Repeat, int BlanksRefused, int Profile1Left, int Profile2Left);
 }

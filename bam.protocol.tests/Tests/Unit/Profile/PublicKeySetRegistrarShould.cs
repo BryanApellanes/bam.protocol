@@ -17,6 +17,14 @@ public class PublicKeySetRegistrarShould : UnitTestMenuContainer
 {
     internal static ObjectDataRepository CreateObjectDataRepository(string testName)
     {
+        return CreateObjectDataRepository(testName, deleter => deleter);
+    }
+
+    /// <summary>
+    /// Builds the store with its deleter wrapped, so a test can make the store refuse a delete.
+    /// </summary>
+    internal static ObjectDataRepository CreateObjectDataRepository(string testName, Func<IObjectDataDeleter, IObjectDataDeleter> wrapDeleter)
+    {
         string rootPath = $"./.bam/tests/{testName}";
         // each run starts from a clean store so first-registration-wins tests are repeatable
         if (Directory.Exists(rootPath))
@@ -36,7 +44,7 @@ public class PublicKeySetRegistrarShould : UnitTestMenuContainer
         IObjectDataIndexer indexer = new ObjectDataIndexer(storageManager, compositeKeyCalculator);
         IObjectDataSearchIndexer searchIndexer = new ObjectDataSearchIndexer(storageManager, indexer);
         IObjectDataSearcher searcher = new ObjectDataSearcher(searchIndexer, reader, indexer);
-        IObjectDataDeleter deleter = new ObjectDataDeleter(factory, storageManager, compositeKeyCalculator);
+        IObjectDataDeleter deleter = wrapDeleter(new ObjectDataDeleter(factory, storageManager, compositeKeyCalculator));
         IObjectDataArchiver archiver = new ObjectDataArchiver(factory, storageManager, compositeKeyCalculator);
         return new ObjectDataRepository(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator);
     }

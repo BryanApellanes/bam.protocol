@@ -104,4 +104,57 @@ public interface IProfileRepository
     IEnumerable<GroupData> GetGroupsForPerson(string personHandle);
     void AddPersonToGroup(string personHandle, string groupName);
     void RemovePersonFromGroup(string personHandle, string groupName);
+
+    // Account deletion (bam.useraccounts#41). Each delete finds what is left for the handle and removes it, so a
+    // repeat after a failure part-way finishes the job, and a repeat with nothing left returns 0. Each throws
+    // ArgumentException for a null, empty or whitespace handle, and InvalidOperationException when the store refuses
+    // a delete.
+
+    /// <summary>
+    /// Deletes every profile of a person.
+    /// </summary>
+    /// <param name="personHandle">The person's handle.</param>
+    /// <returns>How many profiles were deleted.</returns>
+    int DeleteProfiles(string personHandle);
+
+    /// <summary>
+    /// Deletes a person. Groups, which other people share, stay. Group memberships aren't persisted separately by the
+    /// object store today (bam.protocol#291); once they are, a by-person delete for them joins this set.
+    /// </summary>
+    /// <param name="handle">The person's handle.</param>
+    /// <returns>How many person rows were deleted.</returns>
+    int DeletePerson(string handle);
+
+    /// <summary>
+    /// Deletes the devices registered under a device handle. A device row doesn't name its person: the link is the
+    /// person's profile, whose <see cref="ProfileData.DeviceHandle"/> holds the latest device registered for them, so a
+    /// caller reads the profiles' device handles before deleting the profiles.
+    /// </summary>
+    /// <param name="handle">The device handle.</param>
+    /// <returns>How many devices were deleted.</returns>
+    int DeleteDevices(string handle);
+
+    /// <summary>
+    /// Deletes the agents registered under an agent handle. Nothing stored links an agent to its person yet
+    /// (bam.protocol#291), so a caller can delete a person's agents only by handles it already knows.
+    /// </summary>
+    /// <param name="handle">The agent handle.</param>
+    /// <returns>How many agents were deleted.</returns>
+    int DeleteAgents(string handle);
+
+    /// <summary>
+    /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.
+    /// </summary>
+    /// <param name="agentHandle">The agent's handle; for a person, their handle.</param>
+    /// <returns>How many agent-certificate and certificate rows were deleted, together.</returns>
+    int DeleteAgentCertificates(string agentHandle);
+
+    /// <summary>
+    /// Deletes a handle's key set: the active row and every rotation or revocation tombstone. Before a row goes, each
+    /// key it holds is recorded as retired (a fingerprint and a date, no handle), and registration and rotation refuse
+    /// a retired key under any handle, as they refuse a revoked one.
+    /// </summary>
+    /// <param name="keySetHandle">The key set's handle.</param>
+    /// <returns>How many key-set rows were deleted.</returns>
+    int DeletePublicKeySets(string keySetHandle);
 }
