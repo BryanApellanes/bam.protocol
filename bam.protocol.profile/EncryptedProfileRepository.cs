@@ -122,15 +122,22 @@ public class EncryptedProfileRepository : IProfileRepository
 
     /// <summary>
     /// Saves an agent. When its <see cref="AgentData.ActorData"/> names a person, the link is also written as an
-    /// <see cref="AgentPersonData"/> row, because the object store doesn't keep nested objects (bam.protocol#291).
+    /// <see cref="AgentPersonData"/> row keyed on the agent row's <c>Uuid</c>, because the object store doesn't keep
+    /// nested objects (bam.protocol#291). Saving the row again for a different person replaces the link; saving it
+    /// without a person leaves an existing link alone.
     /// </summary>
     public AgentData SaveAgent(AgentData agentData)
     {
         AgentData saved = Repository.Create(agentData);
         string? personHandle = agentData.ActorData?.Handle;
-        if (!string.IsNullOrEmpty(personHandle) && PersonHandleOfAgent(agentData.Handle) != personHandle)
+        if (!string.IsNullOrEmpty(personHandle))
         {
-            Repository.Create(new AgentPersonData { AgentHandle = agentData.Handle, PersonHandle = personHandle });
+            List<AgentPersonData> links = AgentLinksFor(saved.Uuid);
+            if (!links.Any(link => link.PersonHandle == personHandle))
+            {
+                DeleteAll(links);
+                Repository.Create(new AgentPersonData { AgentUuid = saved.Uuid, PersonHandle = personHandle });
+            }
         }
 
         return WithPerson(saved);
@@ -150,13 +157,13 @@ public class EncryptedProfileRepository : IProfileRepository
     public IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        HashSet<string> agentHandles = AgentLinksOf(personHandle).Select(link => link.AgentHandle).ToHashSet(StringComparer.Ordinal);
-        return Repository.RetrieveAll<AgentData>().Where(agent => agentHandles.Contains(agent.Handle)).Select(WithPerson).ToList();
+        HashSet<string> agentUuids = AgentLinksOf(personHandle).Select(link => link.AgentUuid).ToHashSet(StringComparer.Ordinal);
+        return Repository.RetrieveAll<AgentData>().Where(agent => agentUuids.Contains(agent.Uuid)).Select(WithPerson).ToList();
     }
 
     private AgentData WithPerson(AgentData agent)
     {
-        if (agent.ActorData == null && PersonHandleOfAgent(agent.Handle) is string personHandle)
+        if (agent.ActorData == null && AgentLinksFor(agent.Uuid).FirstOrDefault()?.PersonHandle is string personHandle)
         {
             agent.ActorData = new ActorData { Handle = personHandle, Name = FindPersonByHandle(personHandle)?.Name! };
         }
@@ -164,9 +171,9 @@ public class EncryptedProfileRepository : IProfileRepository
         return agent;
     }
 
-    private string? PersonHandleOfAgent(string agentHandle)
+    private List<AgentPersonData> AgentLinksFor(string agentUuid)
     {
-        return Repository.RetrieveAll<AgentPersonData>().FirstOrDefault(link => link.AgentHandle == agentHandle)?.PersonHandle;
+        return Repository.RetrieveAll<AgentPersonData>().Where(link => link.AgentUuid == agentUuid).ToList();
     }
 
     private List<AgentPersonData> AgentLinksOf(string personHandle)
@@ -250,6 +257,11 @@ public class EncryptedProfileRepository : IProfileRepository
     public IEnumerable<GroupData> GetGroupsForPerson(string personHandle)
     {
         List<GroupData> groups = new List<GroupData>();
+        if (string.IsNullOrWhiteSpace(personHandle))
+        {
+            return groups;
+        }
+
         foreach (string groupName in MembershipsOf(personHandle).Select(m => m.GroupName).Distinct(StringComparer.Ordinal))
         {
             GroupData? group = FindGroupByName(groupName);
@@ -264,10 +276,19 @@ public class EncryptedProfileRepository : IProfileRepository
 
     /// <summary>
     /// Adds a person to a group, creating the group if it doesn't exist, and records the membership as a
-    /// <see cref="GroupMembershipData"/> row. Adding an existing membership changes nothing.
+    /// <see cref="GroupMembershipData"/> row. Adding an existing membership changes nothing. The person must exist, so
+    /// a membership can't outlive or precede its person.
     /// </summary>
+    /// <exception cref="ArgumentException">Either argument is blank, or no person has the handle.</exception>
     public void AddPersonToGroup(string personHandle, string groupName)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupName);
+        if (FindPersonByHandle(personHandle) == null)
+        {
+            throw new ArgumentException($"No person has the handle '{personHandle}'.", nameof(personHandle));
+        }
+
         if (FindGroupByName(groupName) == null)
         {
             SaveGroup(new GroupData { Name = groupName, Description = groupName });
@@ -290,6 +311,9 @@ public class EncryptedProfileRepository : IProfileRepository
     public int DeletePerson(string handle)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+
+        // Memberships first, while the person row still marks whose they are.
+        DeleteAll(MembershipsOf(handle));
         return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
     }
 
@@ -304,7 +328,13 @@ public class EncryptedProfileRepository : IProfileRepository
     public int DeleteAgents(string handle)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-        return DeleteAll(Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle));
+        List<AgentData> agents = Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle).ToList();
+        HashSet<string> agentUuids = agents.Select(agent => agent.Uuid).ToHashSet(StringComparer.Ordinal);
+
+        // Agents first, then their person links, so a retry still finds what's left.
+        int deleted = DeleteAll(agents);
+        DeleteAll(Repository.RetrieveAll<AgentPersonData>().Where(link => agentUuids.Contains(link.AgentUuid)));
+        return deleted;
     }
 
     /// <inheritdoc />
@@ -312,10 +342,10 @@ public class EncryptedProfileRepository : IProfileRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
         List<AgentPersonData> links = AgentLinksOf(personHandle);
-        HashSet<string> agentHandles = links.Select(link => link.AgentHandle).ToHashSet(StringComparer.Ordinal);
+        HashSet<string> agentUuids = links.Select(link => link.AgentUuid).ToHashSet(StringComparer.Ordinal);
 
         // Agents first, then the links that find them, so a retry after a refused delete still finds what's left.
-        int deleted = DeleteAll(Repository.RetrieveAll<AgentData>().Where(agent => agentHandles.Contains(agent.Handle)));
+        int deleted = DeleteAll(Repository.RetrieveAll<AgentData>().Where(agent => agentUuids.Contains(agent.Uuid)));
         DeleteAll(links);
         return deleted;
     }
@@ -394,8 +424,11 @@ public class EncryptedProfileRepository : IProfileRepository
     /// <summary>
     /// Removes a person from a group by deleting their <see cref="GroupMembershipData"/> rows for it. The group stays.
     /// </summary>
+    /// <exception cref="ArgumentException">Either argument is blank.</exception>
     public void RemovePersonFromGroup(string personHandle, string groupName)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupName);
         DeleteAll(MembershipsOf(personHandle).Where(m => m.GroupName == groupName));
     }
 }

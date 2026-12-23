@@ -126,8 +126,8 @@ public interface IProfileRepository
     int DeleteProfiles(string personHandle);
 
     /// <summary>
-    /// Deletes a person. Their group memberships and agents are separate rows; see <see cref="DeleteGroupMemberships"/>
-    /// and <see cref="DeleteAgentsOfPerson"/>. Groups, which other people share, stay.
+    /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
+    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>
@@ -143,8 +143,8 @@ public interface IProfileRepository
     int DeleteDevices(string handle);
 
     /// <summary>
-    /// Deletes the agents registered under an agent handle. To delete a person's agents, see
-    /// <see cref="DeleteAgentsOfPerson"/>.
+    /// Deletes the agents registered under an agent handle, and their links to people. Agent handles aren't unique, so
+    /// this deletes every agent with the handle; to delete only a person's agents, see <see cref="DeleteAgentsOfPerson"/>.
     /// </summary>
     /// <param name="handle">The agent handle.</param>
     /// <returns>How many agents were deleted.</returns>
