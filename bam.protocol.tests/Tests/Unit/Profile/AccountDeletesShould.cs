@@ -3,6 +3,7 @@ using Bam.Encryption;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Common;
 using Bam.Protocol.Data.Keys;
+using Bam.Protocol.Data.Links;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Tests.TestClasses;
@@ -133,7 +134,8 @@ public class AccountDeletesShould : UnitTestMenuContainer
                 List<Func<string, int>> deletes = new List<Func<string, int>>
                 {
                     profiles.DeleteProfiles, profiles.DeletePerson, profiles.DeleteDevices,
-                    profiles.DeleteAgents, profiles.DeleteAgentCertificates, profiles.DeletePublicKeySets
+                    profiles.DeleteAgents, profiles.DeleteAgentCertificates, profiles.DeletePublicKeySets,
+                    profiles.DeleteAgentsOfPerson, profiles.DeleteGroupMemberships
                 };
                 int refused = 0;
                 foreach (Func<string, int> delete in deletes)
@@ -156,7 +158,7 @@ public class AccountDeletesShould : UnitTestMenuContainer
         .TheTest
         .ShouldPass<int>((because, refused) =>
         {
-            because.ItsTrue($"all 18 calls were refused ({refused})", refused == 18);
+            because.ItsTrue($"all 24 calls were refused ({refused})", refused == 24);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -262,12 +264,13 @@ public class AccountDeletesShould : UnitTestMenuContainer
                 profiles.AddPersonToGroup("alice", "admins");
                 profiles.AddPersonToGroup("bob", "admins");
                 int deleted = profiles.DeletePerson("alice");
-                // Memberships themselves aren't persisted yet (bam.protocol#291), so only the group row and bob's
-                // person row are checked here.
+                int memberships = store.RetrieveAll<GroupMembershipData>().Count(m => m.PersonHandle == "alice");
                 return new GroupOutcome(
                     deleted,
+                    memberships,
                     profiles.FindGroupByName("admins") != null,
-                    profiles.FindPersonByHandle("bob") != null,
+                    profiles.GetGroupsForPerson("bob").Any(g => g.Name == "admins"),
+                    !profiles.GetGroupsForPerson("alice").Any(),
                     profiles.FindPersonByHandle("alice") == null);
             })
         .TheTest
@@ -275,7 +278,9 @@ public class AccountDeletesShould : UnitTestMenuContainer
         {
             because.ItsTrue($"one person row went ({outcome.Deleted})", outcome.Deleted == 1);
             because.ItsTrue("the group stays", outcome.GroupKept);
-            because.ItsTrue("bob is still there", outcome.BobKept);
+            because.ItsTrue($"DeletePerson took alice's membership rows with her ({outcome.Memberships} left)", outcome.Memberships == 0);
+            because.ItsTrue("bob is still in the group", outcome.BobStillMember);
+            because.ItsTrue("alice is in no group", outcome.AliceInNoGroup);
             because.ItsTrue("alice is gone", outcome.AliceGone);
         })
         .SoBeHappy()
@@ -317,6 +322,286 @@ public class AccountDeletesShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void KeepGroupMembershipsInTheStore()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepGroupMembershipsInTheStore));
+
+        When.A<EncryptedProfileRepository>("adds, re-adds and removes memberships, read through a second repository on the same store (bam.protocol#291)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                profiles.SavePerson(new PersonData { Handle = "bob", FirstName = "bob" });
+                profiles.AddPersonToGroup("alice", "admins");
+                profiles.AddPersonToGroup("alice", "admins");
+                profiles.AddPersonToGroup("alice", "editors");
+                profiles.AddPersonToGroup("bob", "admins");
+                EncryptedProfileRepository reread = new EncryptedProfileRepository(store);
+                List<string> aliceGroups = reread.GetGroupsForPerson("alice").Select(g => g.Name).OrderBy(n => n, StringComparer.Ordinal).ToList();
+                int aliceRows = store.RetrieveAll<GroupMembershipData>().Count(m => m.PersonHandle == "alice");
+                reread.RemovePersonFromGroup("alice", "admins");
+                List<string> afterRemove = profiles.GetGroupsForPerson("alice").Select(g => g.Name).ToList();
+                return new MembershipOutcome(string.Join(",", aliceGroups), aliceRows, string.Join(",", afterRemove),
+                    profiles.GetGroupsForPerson("bob").Any(g => g.Name == "admins"), profiles.FindGroupByName("admins") != null);
+            })
+        .TheTest
+        .ShouldPass<MembershipOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"alice is in admins and editors after a reread ({outcome.AliceGroups})", outcome.AliceGroups == "admins,editors");
+            because.ItsTrue($"adding twice wrote one row per group ({outcome.AliceRows})", outcome.AliceRows == 2);
+            because.ItsTrue($"removing admins leaves editors ({outcome.AfterRemove})", outcome.AfterRemove == "editors");
+            because.ItsTrue("bob is still in admins", outcome.BobInAdmins);
+            because.ItsTrue("the group itself stays", outcome.AdminsKept);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void FindAndDeleteAPersonsAgents()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(FindAndDeleteAPersonsAgents));
+
+        When.A<EncryptedProfileRepository>("saves agents for alice and bob, reads them back and deletes alice's (bam.protocol#291)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                profiles.SaveAgent(new AgentData { Handle = "agent-a1", ActorData = new ActorData { Handle = "alice" } });
+                profiles.SaveAgent(new AgentData { Handle = "agent-a2", ActorData = new ActorData { Handle = "alice" } });
+                profiles.SaveAgent(new AgentData { Handle = "agent-b1", ActorData = new ActorData { Handle = "bob" } });
+                profiles.SaveAgent(new AgentData { Handle = "agent-loose" });
+
+                EncryptedProfileRepository reread = new EncryptedProfileRepository(store);
+                string? restoredPerson = reread.FindAgentByHandle("agent-a1")?.ActorData?.Handle;
+                int aliceAgents = reread.FindAgentsByPersonHandle("alice").Count();
+                int deleted = reread.DeleteAgentsOfPerson("alice");
+                int repeat = reread.DeleteAgentsOfPerson("alice");
+                return new AgentOutcome(restoredPerson, aliceAgents, deleted, repeat,
+                    reread.FindAgentByHandle("agent-a1") == null && reread.FindAgentByHandle("agent-a2") == null,
+                    reread.FindAgentsByPersonHandle("bob").Count(), reread.FindAgentByHandle("agent-loose") != null,
+                    store.RetrieveAll<AgentPersonData>().Count(l => l.PersonHandle == "alice"));
+            })
+        .TheTest
+        .ShouldPass<AgentOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"an agent's person is restored after a reread ({outcome.RestoredPerson})", outcome.RestoredPerson == "alice");
+            because.ItsTrue($"alice has two agents ({outcome.AliceAgents})", outcome.AliceAgents == 2);
+            because.ItsTrue($"both went ({outcome.Deleted}), a repeat finds none ({outcome.Repeat})", outcome.Deleted == 2 && outcome.Repeat == 0);
+            because.ItsTrue("neither is found", outcome.AliceAgentsGone);
+            because.ItsTrue($"bob keeps his agent ({outcome.BobAgents})", outcome.BobAgents == 1);
+            because.ItsTrue("an agent with no person stays", outcome.LooseAgentKept);
+            because.ItsTrue($"alice's link rows went ({outcome.AliceLinksLeft})", outcome.AliceLinksLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTwoPeoplesAgentsApartWhenTheyShareAHandle()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepTwoPeoplesAgentsApartWhenTheyShareAHandle));
+
+        When.A<EncryptedProfileRepository>("saves an agent handle for alice and the same handle for mallory, then re-saves alice's row for carol (bam.protocol#293 review)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                AgentData alices = profiles.SaveAgent(new AgentData { Handle = "laptop", ActorData = new ActorData { Handle = "alice" } });
+                profiles.SaveAgent(new AgentData { Handle = "laptop", ActorData = new ActorData { Handle = "mallory" } });
+                EncryptedProfileRepository reread = new EncryptedProfileRepository(store);
+                List<string> aliceUuids = reread.FindAgentsByPersonHandle("alice").Select(a => a.Uuid).ToList();
+                List<string> malloryUuids = reread.FindAgentsByPersonHandle("mallory").Select(a => a.Uuid).ToList();
+                bool aliceOnlyHers = aliceUuids.Count == 1 && aliceUuids[0] == alices.Uuid;
+                bool malloryNotAlices = malloryUuids.Count == 1 && malloryUuids[0] != alices.Uuid;
+
+                alices.ActorData = new ActorData { Handle = "carol" };
+                reread.SaveAgent(alices);
+                int aliceAfterResave = reread.FindAgentsByPersonHandle("alice").Count();
+                int carolAfterResave = reread.FindAgentsByPersonHandle("carol").Count();
+                int linksForRow = store.RetrieveAll<AgentPersonData>().Count(l => l.AgentUuid == alices.Uuid);
+
+                int deleted = reread.DeleteAgentsOfPerson("mallory");
+                bool carolKept = reread.FindAgentsByPersonHandle("carol").Count() == 1;
+                return new SharedHandleOutcome(aliceOnlyHers, malloryNotAlices, aliceAfterResave, carolAfterResave, linksForRow, deleted, carolKept);
+            })
+        .TheTest
+        .ShouldPass<SharedHandleOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("alice finds only her own agent row", outcome.AliceOnlyHers);
+            because.ItsTrue("mallory doesn't find alice's row", outcome.MalloryNotAlices);
+            because.ItsTrue($"after the re-save alice has none ({outcome.AliceAfterResave}) and carol one ({outcome.CarolAfterResave})", outcome.AliceAfterResave == 0 && outcome.CarolAfterResave == 1);
+            because.ItsTrue($"the row has one link, not two ({outcome.LinksForRow})", outcome.LinksForRow == 1);
+            because.ItsTrue($"deleting mallory's agents deletes one ({outcome.MalloryDeleted})", outcome.MalloryDeleted == 1);
+            because.ItsTrue("carol's agent, which shares the handle, stays", outcome.CarolKept);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ForgetAnAgentsPersonWhenItIsDeletedByHandle()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(ForgetAnAgentsPersonWhenItIsDeletedByHandle));
+
+        When.A<EncryptedProfileRepository>("deletes alice's agent by handle, then saves a personless agent under the same handle",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SaveAgent(new AgentData { Handle = "laptop", ActorData = new ActorData { Handle = "alice" } });
+                int deleted = profiles.DeleteAgents("laptop");
+                int linksLeft = store.RetrieveAll<AgentPersonData>().Count();
+                profiles.SaveAgent(new AgentData { Handle = "laptop" });
+                AgentData? found = new EncryptedProfileRepository(store).FindAgentByHandle("laptop");
+                return new ForgetOutcome(deleted, linksLeft, found != null, found?.ActorData == null, profiles.FindAgentsByPersonHandle("alice").Count());
+            })
+        .TheTest
+        .ShouldPass<ForgetOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"one agent went ({outcome.Deleted})", outcome.Deleted == 1);
+            because.ItsTrue($"its link went with it ({outcome.LinksLeft} left)", outcome.LinksLeft == 0);
+            because.ItsTrue("the new agent is found", outcome.NewFound);
+            because.ItsTrue("the new agent has no person", outcome.NoPerson);
+            because.ItsTrue($"alice has no agents ({outcome.AliceAgents})", outcome.AliceAgents == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseBadGroupArguments()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseBadGroupArguments));
+
+        When.A<EncryptedProfileRepository>("calls the group members with blank arguments and an unknown person",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                List<Action> calls = new List<Action>
+                {
+                    () => profiles.AddPersonToGroup("", "admins"),
+                    () => profiles.AddPersonToGroup(" ", "admins"),
+                    () => profiles.AddPersonToGroup("alice", ""),
+                    () => profiles.AddPersonToGroup("alice", " "),
+                    () => profiles.AddPersonToGroup("nobody", "admins"),
+                    () => profiles.RemovePersonFromGroup("", "admins"),
+                    () => profiles.RemovePersonFromGroup("alice", " "),
+                };
+                int refused = 0;
+                foreach (Action call in calls)
+                {
+                    try { call(); } catch (ArgumentException) { refused++; }
+                }
+
+                return new BadGroupOutcome(refused, calls.Count, !profiles.GetGroupsForPerson(" ").Any(),
+                    store.RetrieveAll<GroupMembershipData>().Count(), profiles.FindGroupByName("admins") == null);
+            })
+        .TheTest
+        .ShouldPass<BadGroupOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"every call was refused ({outcome.Refused} of {outcome.Calls})", outcome.Refused == outcome.Calls);
+            because.ItsTrue("a blank handle is in no group", outcome.BlankInNoGroup);
+            because.ItsTrue($"no membership was written ({outcome.Memberships})", outcome.Memberships == 0);
+            because.ItsTrue("no group was created for the unknown person", outcome.NoGroupCreated);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTheLinksWhenTheStoreRefusesAnAgentDelete()
+    {
+        RefusingObjectDataDeleter? refusing = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepTheLinksWhenTheStoreRefusesAnAgentDelete),
+            deleter => refusing = new RefusingObjectDataDeleter(deleter));
+
+        When.A<EncryptedProfileRepository>("deletes alice's agents while the store refuses one (bam.protocol#293 review r2)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SaveAgent(new AgentData { Handle = "agent-a1", ActorData = new ActorData { Handle = "alice" } });
+                profiles.SaveAgent(new AgentData { Handle = "agent-a2", ActorData = new ActorData { Handle = "alice" } });
+
+                refusing!.Refuse = data => data is AgentData agent && agent.Handle == "agent-a2";
+                bool threw = false;
+                try
+                {
+                    profiles.DeleteAgentsOfPerson("alice");
+                }
+                catch (InvalidOperationException)
+                {
+                    threw = true;
+                }
+
+                // Links go after the agents, so both are still there to find what's left. The store promises no order,
+                // so agent-a1 may or may not have gone before the refusal.
+                int linksAfterRefusal = store.RetrieveAll<AgentPersonData>().Count(l => l.PersonHandle == "alice");
+                int agentsAfterRefusal = store.RetrieveAll<AgentData>().Count();
+                refusing.Refuse = null;
+                int repeat = profiles.DeleteAgentsOfPerson("alice");
+                bool allGone = !store.RetrieveAll<AgentData>().Any() && !store.RetrieveAll<AgentPersonData>().Any();
+                return new AgentRefusalOutcome(threw, linksAfterRefusal, agentsAfterRefusal, repeat, allGone);
+            })
+        .TheTest
+        .ShouldPass<AgentRefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the refusal surfaced as InvalidOperationException", outcome.Threw);
+            because.ItsTrue($"both links are still there ({outcome.LinksAfterRefusal})", outcome.LinksAfterRefusal == 2);
+            because.ItsTrue($"the refused agent is still there ({outcome.AgentsAfterRefusal} left)", outcome.AgentsAfterRefusal >= 1);
+            because.ItsTrue($"the repeat took every agent left ({outcome.Repeat})", outcome.Repeat == outcome.AgentsAfterRefusal);
+            because.ItsTrue("no agent or link is left", outcome.AllGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepThePersonWhenTheStoreRefusesAMembershipDelete()
+    {
+        RefusingObjectDataDeleter? refusing = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepThePersonWhenTheStoreRefusesAMembershipDelete),
+            deleter => refusing = new RefusingObjectDataDeleter(deleter));
+
+        When.A<EncryptedProfileRepository>("deletes alice while the store refuses one of her memberships (bam.protocol#293 review r2)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                profiles.AddPersonToGroup("alice", "admins");
+                profiles.AddPersonToGroup("alice", "editors");
+
+                refusing!.Refuse = data => data is GroupMembershipData membership && membership.GroupName == "editors";
+                bool threw = false;
+                try
+                {
+                    profiles.DeletePerson("alice");
+                }
+                catch (InvalidOperationException)
+                {
+                    threw = true;
+                }
+
+                bool personKept = profiles.FindPersonByHandle("alice") != null;
+                bool editorsKept = store.RetrieveAll<GroupMembershipData>().Any(m => m.PersonHandle == "alice" && m.GroupName == "editors");
+                refusing.Refuse = null;
+                int repeat = profiles.DeletePerson("alice");
+                bool allGone = profiles.FindPersonByHandle("alice") == null && !store.RetrieveAll<GroupMembershipData>().Any();
+                return new MembershipRefusalOutcome(threw, personKept, editorsKept, repeat, allGone);
+            })
+        .TheTest
+        .ShouldPass<MembershipRefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the refusal surfaced as InvalidOperationException", outcome.Threw);
+            because.ItsTrue("the person row stays while a membership is left", outcome.PersonKept);
+            because.ItsTrue("the refused membership stays", outcome.EditorsKept);
+            because.ItsTrue($"the repeat deleted the person ({outcome.Repeat})", outcome.Repeat == 1);
+            because.ItsTrue("no membership or person is left", outcome.AllGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static void RecordEverything(EncryptedProfileRepository profiles, string handle)
     {
         profiles.SavePerson(new PersonData { Handle = handle, FirstName = handle });
@@ -352,11 +637,25 @@ public class AccountDeletesShould : UnitTestMenuContainer
         }
     }
 
+    private sealed record AgentRefusalOutcome(bool Threw, int LinksAfterRefusal, int AgentsAfterRefusal, int Repeat, bool AllGone);
+
+    private sealed record MembershipRefusalOutcome(bool Threw, bool PersonKept, bool EditorsKept, int Repeat, bool AllGone);
+
+    private sealed record SharedHandleOutcome(bool AliceOnlyHers, bool MalloryNotAlices, int AliceAfterResave, int CarolAfterResave, int LinksForRow, int MalloryDeleted, bool CarolKept);
+
+    private sealed record ForgetOutcome(int Deleted, int LinksLeft, bool NewFound, bool NoPerson, int AliceAgents);
+
+    private sealed record BadGroupOutcome(int Refused, int Calls, bool BlankInNoGroup, int Memberships, bool NoGroupCreated);
+
+    private sealed record MembershipOutcome(string AliceGroups, int AliceRows, string AfterRemove, bool BobInAdmins, bool AdminsKept);
+
+    private sealed record AgentOutcome(string? RestoredPerson, int AliceAgents, int Deleted, int Repeat, bool AliceAgentsGone, int BobAgents, bool LooseAgentKept, int AliceLinksLeft);
+
     private sealed record RefusalOutcome(bool Threw, int LinksAfterRefusal, int CertificatesAfterRefusal, int Repeat, bool AllGone);
 
     private sealed record RetryOutcome(int Retry, int Repeat, bool AllGone);
 
-    private sealed record GroupOutcome(int Deleted, bool GroupKept, bool BobKept, bool AliceGone);
+    private sealed record GroupOutcome(int Deleted, int Memberships, bool GroupKept, bool BobStillMember, bool AliceInNoGroup, bool AliceGone);
 
     private sealed record RetireOnceOutcome(int Rows, int Records, bool BytesDiffer, bool ReencodedRefused);
 
