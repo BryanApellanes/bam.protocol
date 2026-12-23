@@ -1,487 +1,489 @@
-using Bam.Data.Objects;
-using Bam.Encryption;
-using Bam.Data.Repositories;
-using Bam.Protocol.Data;
-using Bam.Protocol.Data.Common;
-using Bam.Protocol.Data.Links;
-using Bam.Protocol.Data.Profile;
-
-namespace Bam.Protocol.Profile;
-
-public class EncryptedProfileRepository : IProfileRepository
-{
-    /// <summary>
-    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class with the
-    /// default key-set policies — a <see cref="PublicKeySetRegistrar"/> verifying rotation proofs
-    /// via <see cref="KeySetRotationProofChain.Default"/> (RSA, then ECDSA for ECC-only key sets), a <see cref="KeySetRevocation"/> whose
-    /// admin key is unconfigured (revocation fails closed until a break-glass key is supplied),
-    /// and a <see cref="PublicKeySetResolver"/> over the same repository as the resolution
-    /// authority.
-    /// </summary>
-    /// <param name="repository">The object-data repository profile data is persisted in.</param>
-    public EncryptedProfileRepository(ObjectDataRepository repository)
-        : this(repository,
-            new PublicKeySetRegistrar(repository, KeySetRotationProofChain.Default()),
-            new KeySetRevocation(repository, new RsaRevocationAuthority(new RsaSignatureProvider(), new StaticAdminPublicKeySource(null))),
-            new PublicKeySetResolver(repository))
-    {
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class with the
-    /// default resolution authority, a <see cref="PublicKeySetResolver"/> over the same
-    /// repository.
-    /// </summary>
-    /// <param name="repository">The object-data repository profile data is persisted in.</param>
-    /// <param name="publicKeySetRegistrar">The registration policy guarding the key-set trust anchor; see <see cref="IPublicKeySetRegistrar"/>.</param>
-    /// <param name="keySetRevocation">The break-glass revocation policy; see <see cref="IKeySetRevocation"/>.</param>
-    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation)
-        : this(repository, publicKeySetRegistrar, keySetRevocation, new PublicKeySetResolver(repository))
-    {
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class.
-    /// </summary>
-    /// <param name="repository">The object-data repository profile data is persisted in.</param>
-    /// <param name="publicKeySetRegistrar">The registration policy guarding the key-set trust anchor; see <see cref="IPublicKeySetRegistrar"/>.</param>
-    /// <param name="keySetRevocation">The break-glass revocation policy; see <see cref="IKeySetRevocation"/>.</param>
-    /// <param name="publicKeySetResolver">The deterministic key-set resolution authority the read path delegates to; see <see cref="IPublicKeySetResolver"/>.</param>
-    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation, IPublicKeySetResolver publicKeySetResolver)
-        : this(repository, publicKeySetRegistrar, keySetRevocation, publicKeySetResolver, null)
-    {
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class that can purge the store's
-    /// archive, so <see cref="DeletePublicKeySets"/> reaches archived key-set rows too (bam.protocol#314).
-    /// <see cref="ProfileRepositoryServiceRegistration"/> uses this one.
-    /// </summary>
-    /// <param name="repository">The object store.</param>
-    /// <param name="publicKeySetRegistrar">Registers and rotates key sets.</param>
-    /// <param name="keySetRevocation">Revokes key sets.</param>
-    /// <param name="publicKeySetResolver">Resolves key sets.</param>
-    /// <param name="archivePurger">Purges the same store's archive; null when it can't, and archived rows then stay.</param>
-    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation, IPublicKeySetResolver publicKeySetResolver, IObjectDataArchivePurger? archivePurger)
-    {
-        this.ArchivePurger = archivePurger;
-        this.Repository = repository;
-        this.PublicKeySetRegistrar = publicKeySetRegistrar;
-        this.KeySetRevocation = keySetRevocation;
-        this.PublicKeySetResolver = publicKeySetResolver;
-    }
-
-    protected ObjectDataRepository Repository { get; }
-
-    /// <summary>
-    /// Gets the registration policy guarding the key-set trust anchor.  The key-set members
-    /// of this repository delegate to it so the policy stays in one independently testable
-    /// place.
-    /// </summary>
-    protected IPublicKeySetRegistrar PublicKeySetRegistrar { get; }
-
-    /// <summary>
-    /// Gets the break-glass revocation policy.  <see cref="RevokePublicKeySet"/> delegates to it.
-    /// </summary>
-    protected IKeySetRevocation KeySetRevocation { get; }
-
-    /// <summary>
-    /// Gets the deterministic key-set resolution authority the read path delegates to, shared
-    /// with the registrar so resolution and registration-time uniqueness can never disagree.
-    /// </summary>
-    protected IPublicKeySetResolver PublicKeySetResolver { get; }
-
-    /// <summary>
-    /// Gets what purges the store's archive, or null when this repository can't.
-    /// </summary>
-    protected IObjectDataArchivePurger? ArchivePurger { get; }
-
-    public ProfileData SaveProfile(ProfileData profileData)
-    {
-        return Repository.Create(profileData);
-    }
-
-    public ProfileData FindProfileByHandle(string handle)
-    {
-        return Repository.Query<ProfileData>(p => p.ProfileHandle == handle).FirstOrDefault()!;
-    }
-
-    public ProfileData FindProfileByPersonHandle(string personHandle)
-    {
-        return Repository.Query<ProfileData>(p => p.PersonHandle == personHandle).FirstOrDefault()!;
-    }
-
-    public PersonData SavePerson(PersonData personData)
-    {
-        return Repository.Create(personData);
-    }
-
-    public PersonData FindPersonByHandle(string handle)
-    {
-        return Repository.Query<PersonData>(p => p.Handle == handle).FirstOrDefault()!;
-    }
-
-    public DeviceData SaveDevice(DeviceData deviceData)
-    {
-        return Repository.Create(deviceData);
-    }
-
-    public DeviceData FindDeviceByHandle(string handle)
-    {
-        return Repository.Query<DeviceData>(d => d.Handle == handle).FirstOrDefault()!;
-    }
-
-    public OrganizationData SaveOrganization(OrganizationData organizationData)
-    {
-        return Repository.Create(organizationData);
-    }
-
-    public OrganizationData FindOrganizationByHandle(string handle)
-    {
-        return Repository.Query<OrganizationData>(o => o.Handle == handle).FirstOrDefault()!;
-    }
-
-    /// <summary>
-    /// Saves an agent. When its <see cref="AgentData.ActorData"/> names a person, the link is also written as an
-    /// <see cref="AgentPersonData"/> row keyed on the agent row's <c>Uuid</c>, because the object store doesn't keep
-    /// nested objects (bam.protocol#291). Saving the row again for a different person replaces the link; saving it
-    /// without a person leaves an existing link alone.
-    /// </summary>
-    public AgentData SaveAgent(AgentData agentData)
-    {
-        AgentData saved = Repository.Create(agentData);
-        string? personHandle = agentData.ActorData?.Handle;
-        if (!string.IsNullOrEmpty(personHandle))
-        {
-            List<AgentPersonData> links = AgentLinksFor(saved.Uuid);
-            if (!links.Any(link => link.PersonHandle == personHandle))
-            {
-                DeleteAll(links);
-                Repository.Create(new AgentPersonData { AgentUuid = saved.Uuid, PersonHandle = personHandle });
-            }
-        }
-
-        return WithPerson(saved);
-    }
-
-    /// <summary>
-    /// Finds an agent by handle, with <see cref="AgentData.ActorData"/> restored from its <see cref="AgentPersonData"/>
-    /// link when it has one.
-    /// </summary>
-    public AgentData FindAgentByHandle(string handle)
-    {
-        AgentData? agent = Repository.Query<AgentData>(a => a.Handle == handle).FirstOrDefault();
-        return agent == null ? null! : WithPerson(agent);
-    }
-
-    /// <inheritdoc />
-    public IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        HashSet<string> agentUuids = AgentLinksOf(personHandle).Select(link => link.AgentUuid).ToHashSet(StringComparer.Ordinal);
-        return Repository.RetrieveAll<AgentData>().Where(agent => agentUuids.Contains(agent.Uuid)).Select(WithPerson).ToList();
-    }
-
-    private AgentData WithPerson(AgentData agent)
-    {
-        if (agent.ActorData == null && AgentLinksFor(agent.Uuid).FirstOrDefault()?.PersonHandle is string personHandle)
-        {
-            agent.ActorData = new ActorData { Handle = personHandle, Name = FindPersonByHandle(personHandle)?.Name! };
-        }
-
-        return agent;
-    }
-
-    private List<AgentPersonData> AgentLinksFor(string agentUuid)
-    {
-        return Repository.RetrieveAll<AgentPersonData>().Where(link => link.AgentUuid == agentUuid).ToList();
-    }
-
-    private List<AgentPersonData> AgentLinksOf(string personHandle)
-    {
-        return Repository.RetrieveAll<AgentPersonData>().Where(link => link.PersonHandle == personHandle).ToList();
-    }
-
-    private List<GroupMembershipData> MembershipsOf(string personHandle)
-    {
-        return Repository.RetrieveAll<GroupMembershipData>().Where(membership => membership.PersonHandle == personHandle).ToList();
-    }
-
-    /// <inheritdoc />
-    public PublicKeySetData SavePublicKeySet(PublicKeySetData publicKeySetData)
-    {
-        return PublicKeySetRegistrar.Register(publicKeySetData);
-    }
-
-    /// <inheritdoc />
-    public PublicKeySetData RotatePublicKeySet(PublicKeySetData newKeySet, byte[] rotationSignature)
-    {
-        return PublicKeySetRegistrar.Rotate(newKeySet, rotationSignature);
-    }
-
-    /// <inheritdoc />
-    public PublicKeySetData RevokePublicKeySet(string keySetHandle, byte[] adminProof, string? authorizedSuccessorFingerprint)
-    {
-        return KeySetRevocation.Revoke(keySetHandle, adminProof, authorizedSuccessorFingerprint);
-    }
-
-    /// <inheritdoc />
-    public PublicKeySetData FindPublicKeySetByHandle(string keySetHandle)
-    {
-        return PublicKeySetRegistrar.Resolve(keySetHandle)!;
-    }
-
-    /// <inheritdoc />
-    public PublicKeySetData FindPublicKeySetByPublicKey(string publicKeyPem)
-    {
-        return PublicKeySetResolver.ResolveByKeyMaterial(publicKeyPem)!;
-    }
-
-    public IEnumerable<PublicKeySetData> GetAllPublicKeySets()
-    {
-        return Repository.RetrieveAll<PublicKeySetData>();
-    }
-
-    public CertificateData SaveCertificate(CertificateData certificateData)
-    {
-        return Repository.Create(certificateData);
-    }
-
-    public CertificateData FindCertificateByHash(string hash)
-    {
-        return Repository.Query<CertificateData>(c => c.Hash == hash).FirstOrDefault()!;
-    }
-
-    public AgentCertificateData SaveAgentCertificate(AgentCertificateData agentCertificateData)
-    {
-        return Repository.Create(agentCertificateData);
-    }
-
-    public AgentCertificateData FindAgentCertificateByHandle(string agentHandle)
-    {
-        return Repository.Query<AgentCertificateData>(c => c.AgentHandle == agentHandle).FirstOrDefault()!;
-    }
-
-    public GroupData SaveGroup(GroupData groupData)
-    {
-        return Repository.Create(groupData);
-    }
-
-    public GroupData FindGroupByName(string name)
-    {
-        return Repository.Query<GroupData>(g => g.Name == name).FirstOrDefault()!;
-    }
-
-    /// <summary>
-    /// Gets the groups a person belongs to, from their <see cref="GroupMembershipData"/> rows (bam.protocol#291).
-    /// </summary>
-    public IEnumerable<GroupData> GetGroupsForPerson(string personHandle)
-    {
-        List<GroupData> groups = new List<GroupData>();
-        if (string.IsNullOrWhiteSpace(personHandle))
-        {
-            return groups;
-        }
-
-        foreach (string groupName in MembershipsOf(personHandle).Select(m => m.GroupName).Distinct(StringComparer.Ordinal))
-        {
-            GroupData? group = FindGroupByName(groupName);
-            if (group != null)
-            {
-                groups.Add(group);
-            }
-        }
-
-        return groups;
-    }
-
-    /// <summary>
-    /// Adds a person to a group, creating the group if it doesn't exist, and records the membership as a
-    /// <see cref="GroupMembershipData"/> row. Adding an existing membership changes nothing. The person must exist, so
-    /// a membership can't outlive or precede its person.
-    /// </summary>
-    /// <exception cref="ArgumentException">Either argument is blank, or no person has the handle.</exception>
-    public void AddPersonToGroup(string personHandle, string groupName)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupName);
-        if (FindPersonByHandle(personHandle) == null)
-        {
-            throw new ArgumentException($"No person has the handle '{personHandle}'.", nameof(personHandle));
-        }
-
-        if (FindGroupByName(groupName) == null)
-        {
-            SaveGroup(new GroupData { Name = groupName, Description = groupName });
-        }
-
-        if (!MembershipsOf(personHandle).Any(m => m.GroupName == groupName))
-        {
-            Repository.Create(new GroupMembershipData { PersonHandle = personHandle, GroupName = groupName });
-        }
-    }
-
-    /// <inheritdoc />
-    public int DeleteProfiles(string personHandle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        return DeleteAll(Repository.Query<ProfileData>(p => p.PersonHandle == personHandle));
-    }
-
-    /// <inheritdoc />
-    public int DeletePerson(string handle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-
-        // Memberships first, while the person row still marks whose they are.
-        DeleteAll(MembershipsOf(handle));
-        return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
-    }
-
-    /// <inheritdoc />
-    public int DeleteDevices(string handle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-        return DeleteAll(Repository.Query<DeviceData>(d => d.Handle == handle));
-    }
-
-    /// <inheritdoc />
-    public int DeleteAgents(string handle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-        List<AgentData> agents = Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle).ToList();
-        HashSet<string> agentUuids = agents.Select(agent => agent.Uuid).ToHashSet(StringComparer.Ordinal);
-
-        // Agents first, then their person links, so a retry still finds what's left.
-        int deleted = DeleteAll(agents);
-        DeleteAll(Repository.RetrieveAll<AgentPersonData>().Where(link => agentUuids.Contains(link.AgentUuid)));
-        return deleted;
-    }
-
-    /// <inheritdoc />
-    public int DeleteAgentsOfPerson(string personHandle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        List<AgentPersonData> links = AgentLinksOf(personHandle);
-        HashSet<string> agentUuids = links.Select(link => link.AgentUuid).ToHashSet(StringComparer.Ordinal);
-
-        // Agents first, then the links that find them, so a retry after a refused delete still finds what's left.
-        int deleted = DeleteAll(Repository.RetrieveAll<AgentData>().Where(agent => agentUuids.Contains(agent.Uuid)));
-        DeleteAll(links);
-        return deleted;
-    }
-
-    /// <inheritdoc />
-    public int DeleteGroupMemberships(string personHandle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        return DeleteAll(MembershipsOf(personHandle));
-    }
-
-    /// <inheritdoc />
-    public int DeleteAgentCertificates(string agentHandle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(agentHandle);
-        List<AgentCertificateData> allLinks = Repository.RetrieveAll<AgentCertificateData>().ToList();
-        List<AgentCertificateData> links = allLinks.Where(c => c.AgentHandle == agentHandle).ToList();
-        int deleted = 0;
-
-        // Certificates first, then the link rows: the links are the only way from a handle to its certificates, so
-        // deleting them first would strand a certificate if a later delete failed, and a retry would find nothing
-        // (bam.protocol#290 review). A certificate another agent's link still refers to stays.
-        foreach (string hash in links.Select(c => c.CertificateHash).Where(h => !string.IsNullOrEmpty(h)).Distinct())
-        {
-            if (!allLinks.Any(c => c.CertificateHash == hash && c.AgentHandle != agentHandle))
-            {
-                deleted += DeleteAll(Repository.RetrieveAll<CertificateData>().Where(c => c.Hash == hash));
-            }
-        }
-
-        return deleted + DeleteAll(links);
-    }
-
-    /// <inheritdoc />
-    public int DeletePublicKeySets(string keySetHandle)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(keySetHandle);
-        lock (KeySetRegistrationLock.Sync)
-        {
-            // A full scan, like every delete here, so a row a stale search index misses still goes.
-            List<PublicKeySetData> rows = Repository.RetrieveAll<PublicKeySetData>()
-                .Where(keySet => keySet.KeySetHandle == keySetHandle)
-                .ToList();
-            DateTime retiredUtc = DateTime.UtcNow;
-            foreach (PublicKeySetData row in rows)
-            {
-                // Retire first: a crash between the two leaves the row and its retired keys, and a retry finishes.
-                RetiredKeys.Retire(Repository, row, retiredUtc);
-            }
-
-            return DeleteAll(rows) + PurgeArchivedKeySets(keySetHandle, retiredUtc);
-        }
-    }
-
-    /// <summary>
-    /// Retires and purges the handle's archived key-set rows: the duplicates <see cref="PublicKeySetAudit"/> set aside
-    /// keep the handle and their keys (bam.protocol#314). A row's keys are retired as it matches, before the purger
-    /// marks it, so a purge finished on a rerun has already retired them. Throws when any archived row couldn't be
-    /// read or purged, so the caller stops and retries, as for a refused live delete.
-    /// </summary>
-    private int PurgeArchivedKeySets(string keySetHandle, DateTime retiredUtc)
-    {
-        if (ArchivePurger is null)
-        {
-            return 0;
-        }
-
-        IObjectDataArchivePurgeResult result = ArchivePurger.PurgeAsync<PublicKeySetData>(row =>
-        {
-            if (row.KeySetHandle != keySetHandle)
-            {
-                return false;
-            }
-
-            RetiredKeys.Retire(Repository, row, retiredUtc);
-            return true;
-        }).GetAwaiter().GetResult();
-        if (!result.Success)
-        {
-            throw new InvalidOperationException(
-                $"The profile store couldn't purge every archived key-set row: {result.Failures.Count} failed and {result.Unreadable.Count} couldn't be read. {string.Join("; ", result.Failures.Concat(result.Unreadable))}");
-        }
-
-        return result.Purged;
-    }
-
-    /// <summary>
-    /// Deletes each row, throwing when the store refuses one so the caller stops and can retry. The deletes above find
-    /// their rows with lambda queries or <c>RetrieveAll</c>, both full scans of the type, so a stale search index can't
-    /// hide a row.
-    /// </summary>
-    private int DeleteAll<T>(IEnumerable<T> rows) where T : RepoData
-    {
-        int deleted = 0;
-        foreach (T row in rows.ToList())
-        {
-            if (!Repository.Delete(row))
-            {
-                throw new InvalidOperationException($"The profile store refused to delete {typeof(T).Name} {row.Uuid}.");
-            }
-
-            deleted++;
-        }
-
-        return deleted;
-    }
-
-    /// <summary>
-    /// Removes a person from a group by deleting their <see cref="GroupMembershipData"/> rows for it. The group stays.
-    /// </summary>
-    /// <exception cref="ArgumentException">Either argument is blank.</exception>
-    public void RemovePersonFromGroup(string personHandle, string groupName)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupName);
-        DeleteAll(MembershipsOf(personHandle).Where(m => m.GroupName == groupName));
-    }
-}
+using Bam.Data.Objects;
+using Bam.Encryption;
+using Bam.Data.Repositories;
+using Bam.Protocol.Data;
+using Bam.Protocol.Data.Common;
+using Bam.Protocol.Data.Links;
+using Bam.Protocol.Data.Profile;
+
+namespace Bam.Protocol.Profile;
+
+public class EncryptedProfileRepository : IProfileRepository
+{
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class with the
+    /// default key-set policies — a <see cref="PublicKeySetRegistrar"/> verifying rotation proofs
+    /// via <see cref="KeySetRotationProofChain.Default"/> (RSA, then ECDSA for ECC-only key sets), a <see cref="KeySetRevocation"/> whose
+    /// admin key is unconfigured (revocation fails closed until a break-glass key is supplied),
+    /// and a <see cref="PublicKeySetResolver"/> over the same repository as the resolution
+    /// authority.
+    /// </summary>
+    /// <param name="repository">The object-data repository profile data is persisted in.</param>
+    public EncryptedProfileRepository(ObjectDataRepository repository)
+        : this(repository,
+            new PublicKeySetRegistrar(repository, KeySetRotationProofChain.Default()),
+            new KeySetRevocation(repository, new RsaRevocationAuthority(new RsaSignatureProvider(), new StaticAdminPublicKeySource(null))),
+            new PublicKeySetResolver(repository))
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class with the
+    /// default resolution authority, a <see cref="PublicKeySetResolver"/> over the same
+    /// repository.
+    /// </summary>
+    /// <param name="repository">The object-data repository profile data is persisted in.</param>
+    /// <param name="publicKeySetRegistrar">The registration policy guarding the key-set trust anchor; see <see cref="IPublicKeySetRegistrar"/>.</param>
+    /// <param name="keySetRevocation">The break-glass revocation policy; see <see cref="IKeySetRevocation"/>.</param>
+    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation)
+        : this(repository, publicKeySetRegistrar, keySetRevocation, new PublicKeySetResolver(repository))
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class.
+    /// </summary>
+    /// <param name="repository">The object-data repository profile data is persisted in.</param>
+    /// <param name="publicKeySetRegistrar">The registration policy guarding the key-set trust anchor; see <see cref="IPublicKeySetRegistrar"/>.</param>
+    /// <param name="keySetRevocation">The break-glass revocation policy; see <see cref="IKeySetRevocation"/>.</param>
+    /// <param name="publicKeySetResolver">The deterministic key-set resolution authority the read path delegates to; see <see cref="IPublicKeySetResolver"/>.</param>
+    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation, IPublicKeySetResolver publicKeySetResolver)
+        : this(repository, publicKeySetRegistrar, keySetRevocation, publicKeySetResolver, null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class that can purge the store's
+    /// archive, so <see cref="DeletePublicKeySets"/> reaches archived key-set rows too (bam.protocol#314).
+    /// <see cref="ProfileRepositoryServiceRegistration"/> uses this one.
+    /// </summary>
+    /// <param name="repository">The object store.</param>
+    /// <param name="publicKeySetRegistrar">Registers and rotates key sets.</param>
+    /// <param name="keySetRevocation">Revokes key sets.</param>
+    /// <param name="publicKeySetResolver">Resolves key sets.</param>
+    /// <param name="archivePurger">Purges the same store's archive; null when it can't, and archived rows then stay.</param>
+    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation, IPublicKeySetResolver publicKeySetResolver, IObjectDataArchivePurger? archivePurger)
+    {
+        this.ArchivePurger = archivePurger;
+        this.Repository = repository;
+        this.PublicKeySetRegistrar = publicKeySetRegistrar;
+        this.KeySetRevocation = keySetRevocation;
+        this.PublicKeySetResolver = publicKeySetResolver;
+    }
+
+    protected ObjectDataRepository Repository { get; }
+
+    /// <summary>
+    /// Gets the registration policy guarding the key-set trust anchor.  The key-set members
+    /// of this repository delegate to it so the policy stays in one independently testable
+    /// place.
+    /// </summary>
+    protected IPublicKeySetRegistrar PublicKeySetRegistrar { get; }
+
+    /// <summary>
+    /// Gets the break-glass revocation policy.  <see cref="RevokePublicKeySet"/> delegates to it.
+    /// </summary>
+    protected IKeySetRevocation KeySetRevocation { get; }
+
+    /// <summary>
+    /// Gets the deterministic key-set resolution authority the read path delegates to, shared
+    /// with the registrar so resolution and registration-time uniqueness can never disagree.
+    /// </summary>
+    protected IPublicKeySetResolver PublicKeySetResolver { get; }
+
+    /// <summary>
+    /// Gets what purges the store's archive, or null when this repository can't.
+    /// </summary>
+    protected IObjectDataArchivePurger? ArchivePurger { get; }
+
+    public ProfileData SaveProfile(ProfileData profileData)
+    {
+        return Repository.Create(profileData);
+    }
+
+    public ProfileData FindProfileByHandle(string handle)
+    {
+        return Repository.Query<ProfileData>(p => p.ProfileHandle == handle).FirstOrDefault()!;
+    }
+
+    public ProfileData FindProfileByPersonHandle(string personHandle)
+    {
+        return Repository.Query<ProfileData>(p => p.PersonHandle == personHandle).FirstOrDefault()!;
+    }
+
+    public PersonData SavePerson(PersonData personData)
+    {
+        return Repository.Create(personData);
+    }
+
+    public PersonData FindPersonByHandle(string handle)
+    {
+        return Repository.Query<PersonData>(p => p.Handle == handle).FirstOrDefault()!;
+    }
+
+    public DeviceData SaveDevice(DeviceData deviceData)
+    {
+        return Repository.Create(deviceData);
+    }
+
+    public DeviceData FindDeviceByHandle(string handle)
+    {
+        return Repository.Query<DeviceData>(d => d.Handle == handle).FirstOrDefault()!;
+    }
+
+    public OrganizationData SaveOrganization(OrganizationData organizationData)
+    {
+        return Repository.Create(organizationData);
+    }
+
+    public OrganizationData FindOrganizationByHandle(string handle)
+    {
+        return Repository.Query<OrganizationData>(o => o.Handle == handle).FirstOrDefault()!;
+    }
+
+    /// <summary>
+    /// Saves an agent. When its <see cref="AgentData.ActorData"/> names a person, the link is also written as an
+    /// <see cref="AgentPersonData"/> row keyed on the agent row's <c>Uuid</c>, because the object store doesn't keep
+    /// nested objects (bam.protocol#291). Saving the row again for a different person replaces the link; saving it
+    /// without a person leaves an existing link alone.
+    /// </summary>
+    public AgentData SaveAgent(AgentData agentData)
+    {
+        AgentData saved = Repository.Create(agentData);
+        string? personHandle = agentData.ActorData?.Handle;
+        if (!string.IsNullOrEmpty(personHandle))
+        {
+            List<AgentPersonData> links = AgentLinksFor(saved.Uuid);
+            if (!links.Any(link => link.PersonHandle == personHandle))
+            {
+                DeleteAll(links);
+                Repository.Create(new AgentPersonData { AgentUuid = saved.Uuid, PersonHandle = personHandle });
+            }
+        }
+
+        return WithPerson(saved);
+    }
+
+    /// <summary>
+    /// Finds an agent by handle, with <see cref="AgentData.ActorData"/> restored from its <see cref="AgentPersonData"/>
+    /// link when it has one.
+    /// </summary>
+    public AgentData FindAgentByHandle(string handle)
+    {
+        AgentData? agent = Repository.Query<AgentData>(a => a.Handle == handle).FirstOrDefault();
+        return agent == null ? null! : WithPerson(agent);
+    }
+
+    /// <inheritdoc />
+    public IEnumerable<AgentData> FindAgentsByPersonHandle(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        HashSet<string> agentUuids = AgentLinksOf(personHandle).Select(link => link.AgentUuid).ToHashSet(StringComparer.Ordinal);
+        return Repository.RetrieveAll<AgentData>().Where(agent => agentUuids.Contains(agent.Uuid)).Select(WithPerson).ToList();
+    }
+
+    private AgentData WithPerson(AgentData agent)
+    {
+        if (agent.ActorData == null && AgentLinksFor(agent.Uuid).FirstOrDefault()?.PersonHandle is string personHandle)
+        {
+            agent.ActorData = new ActorData { Handle = personHandle, Name = FindPersonByHandle(personHandle)?.Name! };
+        }
+
+        return agent;
+    }
+
+    private List<AgentPersonData> AgentLinksFor(string agentUuid)
+    {
+        return Repository.RetrieveAll<AgentPersonData>().Where(link => link.AgentUuid == agentUuid).ToList();
+    }
+
+    private List<AgentPersonData> AgentLinksOf(string personHandle)
+    {
+        return Repository.RetrieveAll<AgentPersonData>().Where(link => link.PersonHandle == personHandle).ToList();
+    }
+
+    private List<GroupMembershipData> MembershipsOf(string personHandle)
+    {
+        return Repository.RetrieveAll<GroupMembershipData>().Where(membership => membership.PersonHandle == personHandle).ToList();
+    }
+
+    /// <inheritdoc />
+    public PublicKeySetData SavePublicKeySet(PublicKeySetData publicKeySetData)
+    {
+        return PublicKeySetRegistrar.Register(publicKeySetData);
+    }
+
+    /// <inheritdoc />
+    public PublicKeySetData RotatePublicKeySet(PublicKeySetData newKeySet, byte[] rotationSignature)
+    {
+        return PublicKeySetRegistrar.Rotate(newKeySet, rotationSignature);
+    }
+
+    /// <inheritdoc />
+    public PublicKeySetData RevokePublicKeySet(string keySetHandle, byte[] adminProof, string? authorizedSuccessorFingerprint)
+    {
+        return KeySetRevocation.Revoke(keySetHandle, adminProof, authorizedSuccessorFingerprint);
+    }
+
+    /// <inheritdoc />
+    public PublicKeySetData FindPublicKeySetByHandle(string keySetHandle)
+    {
+        return PublicKeySetRegistrar.Resolve(keySetHandle)!;
+    }
+
+    /// <inheritdoc />
+    public PublicKeySetData FindPublicKeySetByPublicKey(string publicKeyPem)
+    {
+        return PublicKeySetResolver.ResolveByKeyMaterial(publicKeyPem)!;
+    }
+
+    public IEnumerable<PublicKeySetData> GetAllPublicKeySets()
+    {
+        return Repository.RetrieveAll<PublicKeySetData>();
+    }
+
+    public CertificateData SaveCertificate(CertificateData certificateData)
+    {
+        return Repository.Create(certificateData);
+    }
+
+    public CertificateData FindCertificateByHash(string hash)
+    {
+        return Repository.Query<CertificateData>(c => c.Hash == hash).FirstOrDefault()!;
+    }
+
+    public AgentCertificateData SaveAgentCertificate(AgentCertificateData agentCertificateData)
+    {
+        return Repository.Create(agentCertificateData);
+    }
+
+    public AgentCertificateData FindAgentCertificateByHandle(string agentHandle)
+    {
+        return Repository.Query<AgentCertificateData>(c => c.AgentHandle == agentHandle).FirstOrDefault()!;
+    }
+
+    public GroupData SaveGroup(GroupData groupData)
+    {
+        return Repository.Create(groupData);
+    }
+
+    public GroupData FindGroupByName(string name)
+    {
+        return Repository.Query<GroupData>(g => g.Name == name).FirstOrDefault()!;
+    }
+
+    /// <summary>
+    /// Gets the groups a person belongs to, from their <see cref="GroupMembershipData"/> rows (bam.protocol#291).
+    /// </summary>
+    public IEnumerable<GroupData> GetGroupsForPerson(string personHandle)
+    {
+        List<GroupData> groups = new List<GroupData>();
+        if (string.IsNullOrWhiteSpace(personHandle))
+        {
+            return groups;
+        }
+
+        foreach (string groupName in MembershipsOf(personHandle).Select(m => m.GroupName).Distinct(StringComparer.Ordinal))
+        {
+            GroupData? group = FindGroupByName(groupName);
+            if (group != null)
+            {
+                groups.Add(group);
+            }
+        }
+
+        return groups;
+    }
+
+    /// <summary>
+    /// Adds a person to a group, creating the group if it doesn't exist, and records the membership as a
+    /// <see cref="GroupMembershipData"/> row. Adding an existing membership changes nothing. The person must exist, so
+    /// a membership can't outlive or precede its person.
+    /// </summary>
+    /// <exception cref="ArgumentException">Either argument is blank, or no person has the handle.</exception>
+    public void AddPersonToGroup(string personHandle, string groupName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupName);
+        if (FindPersonByHandle(personHandle) == null)
+        {
+            throw new ArgumentException($"No person has the handle '{personHandle}'.", nameof(personHandle));
+        }
+
+        if (FindGroupByName(groupName) == null)
+        {
+            SaveGroup(new GroupData { Name = groupName, Description = groupName });
+        }
+
+        if (!MembershipsOf(personHandle).Any(m => m.GroupName == groupName))
+        {
+            Repository.Create(new GroupMembershipData { PersonHandle = personHandle, GroupName = groupName });
+        }
+    }
+
+    /// <inheritdoc />
+    public int DeleteProfiles(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        return DeleteAll(Repository.Query<ProfileData>(p => p.PersonHandle == personHandle));
+    }
+
+    /// <inheritdoc />
+    public int DeletePerson(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+
+        // Memberships first, while the person row still marks whose they are.
+        DeleteAll(MembershipsOf(handle));
+        return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteDevices(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        return DeleteAll(Repository.Query<DeviceData>(d => d.Handle == handle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgents(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        List<AgentData> agents = Repository.RetrieveAll<AgentData>().Where(a => a.Handle == handle).ToList();
+        HashSet<string> agentUuids = agents.Select(agent => agent.Uuid).ToHashSet(StringComparer.Ordinal);
+
+        // Agents first, then their person links, so a retry still finds what's left.
+        int deleted = DeleteAll(agents);
+        DeleteAll(Repository.RetrieveAll<AgentPersonData>().Where(link => agentUuids.Contains(link.AgentUuid)));
+        return deleted;
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgentsOfPerson(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        List<AgentPersonData> links = AgentLinksOf(personHandle);
+        HashSet<string> agentUuids = links.Select(link => link.AgentUuid).ToHashSet(StringComparer.Ordinal);
+
+        // Agents first, then the links that find them, so a retry after a refused delete still finds what's left.
+        int deleted = DeleteAll(Repository.RetrieveAll<AgentData>().Where(agent => agentUuids.Contains(agent.Uuid)));
+        DeleteAll(links);
+        return deleted;
+    }
+
+    /// <inheritdoc />
+    public int DeleteGroupMemberships(string personHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        return DeleteAll(MembershipsOf(personHandle));
+    }
+
+    /// <inheritdoc />
+    public int DeleteAgentCertificates(string agentHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(agentHandle);
+        List<AgentCertificateData> allLinks = Repository.RetrieveAll<AgentCertificateData>().ToList();
+        List<AgentCertificateData> links = allLinks.Where(c => c.AgentHandle == agentHandle).ToList();
+        int deleted = 0;
+
+        // Certificates first, then the link rows: the links are the only way from a handle to its certificates, so
+        // deleting them first would strand a certificate if a later delete failed, and a retry would find nothing
+        // (bam.protocol#290 review). A certificate another agent's link still refers to stays.
+        foreach (string hash in links.Select(c => c.CertificateHash).Where(h => !string.IsNullOrEmpty(h)).Distinct())
+        {
+            if (!allLinks.Any(c => c.CertificateHash == hash && c.AgentHandle != agentHandle))
+            {
+                deleted += DeleteAll(Repository.RetrieveAll<CertificateData>().Where(c => c.Hash == hash));
+            }
+        }
+
+        return deleted + DeleteAll(links);
+    }
+
+    /// <inheritdoc />
+    public int DeletePublicKeySets(string keySetHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(keySetHandle);
+        lock (KeySetRegistrationLock.Sync)
+        {
+            // A full scan, like every delete here, so a row a stale search index misses still goes.
+            List<PublicKeySetData> rows = Repository.RetrieveAll<PublicKeySetData>()
+                .Where(keySet => keySet.KeySetHandle == keySetHandle)
+                .ToList();
+            DateTime retiredUtc = DateTime.UtcNow;
+            IReadOnlySet<string> heldElsewhere = RetiredKeys.HeldByOtherHandles(Repository, keySetHandle);
+            foreach (PublicKeySetData row in rows)
+            {
+                // Retire first: a crash between the two leaves the row and its retired keys, and a retry finishes.
+                RetiredKeys.Retire(Repository, row, retiredUtc, heldElsewhere);
+            }
+
+            return DeleteAll(rows) + PurgeArchivedKeySets(keySetHandle, retiredUtc, heldElsewhere);
+        }
+    }
+
+    /// <summary>
+    /// Retires and purges the handle's archived key-set rows: the duplicates <see cref="PublicKeySetAudit"/> set aside
+    /// keep the handle and their keys (bam.protocol#314). A row's keys are retired as it matches, before the purger
+    /// marks it, so a purge finished on a rerun has already retired them. Throws when any archived row couldn't be
+    /// read or purged, so the caller stops and retries, as for a refused live delete. Keys another handle's active row
+    /// holds aren't retired: the audit archives a row because its key is someone else's.
+    /// </summary>
+    private int PurgeArchivedKeySets(string keySetHandle, DateTime retiredUtc, IReadOnlySet<string> heldElsewhere)
+    {
+        if (ArchivePurger is null)
+        {
+            return 0;
+        }
+
+        IObjectDataArchivePurgeResult result = ArchivePurger.PurgeAsync<PublicKeySetData>(row =>
+        {
+            if (row.KeySetHandle != keySetHandle)
+            {
+                return false;
+            }
+
+            RetiredKeys.Retire(Repository, row, retiredUtc, heldElsewhere);
+            return true;
+        }).GetAwaiter().GetResult();
+        if (!result.Success)
+        {
+            throw new InvalidOperationException(
+                $"The profile store couldn't purge every archived key-set row: {result.Failures.Count} failed and {result.Unreadable.Count} couldn't be read or have their keys retired. {string.Join("; ", result.Failures.Concat(result.Unreadable))}");
+        }
+
+        return result.Purged;
+    }
+
+    /// <summary>
+    /// Deletes each row, throwing when the store refuses one so the caller stops and can retry. The deletes above find
+    /// their rows with lambda queries or <c>RetrieveAll</c>, both full scans of the type, so a stale search index can't
+    /// hide a row.
+    /// </summary>
+    private int DeleteAll<T>(IEnumerable<T> rows) where T : RepoData
+    {
+        int deleted = 0;
+        foreach (T row in rows.ToList())
+        {
+            if (!Repository.Delete(row))
+            {
+                throw new InvalidOperationException($"The profile store refused to delete {typeof(T).Name} {row.Uuid}.");
+            }
+
+            deleted++;
+        }
+
+        return deleted;
+    }
+
+    /// <summary>
+    /// Removes a person from a group by deleting their <see cref="GroupMembershipData"/> rows for it. The group stays.
+    /// </summary>
+    /// <exception cref="ArgumentException">Either argument is blank.</exception>
+    public void RemovePersonFromGroup(string personHandle, string groupName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupName);
+        DeleteAll(MembershipsOf(personHandle).Where(m => m.GroupName == groupName));
+    }
+}
