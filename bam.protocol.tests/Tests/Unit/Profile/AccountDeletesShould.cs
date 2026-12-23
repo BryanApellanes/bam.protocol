@@ -132,7 +132,7 @@ public class AccountDeletesShould : UnitTestMenuContainer
                 List<Func<string, int>> deletes = new List<Func<string, int>>
                 {
                     profiles.DeleteProfiles, profiles.DeletePerson, profiles.DeleteDevices,
-                    profiles.DeleteAgents, profiles.DeleteAgentCertificates, profiles.DeletePublicKeySets
+                    profiles.DeleteAgentsOfPerson, profiles.DeleteAgentCertificates, profiles.DeletePublicKeySets
                 };
                 int refused = 0;
                 foreach (Func<string, int> delete in deletes)
@@ -161,12 +161,113 @@ public class AccountDeletesShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void FinishACertificateDeleteOnRetry()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(FinishACertificateDeleteOnRetry));
+
+        When.A<EncryptedProfileRepository>("retries a certificate delete that stopped after one certificate (bam.protocol#290 review)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                foreach (string hash in new[] { "first-cert", "second-cert" })
+                {
+                    profiles.SaveCertificate(new CertificateData { Hash = hash, HashAlgorithm = "SHA256", Pem = hash });
+                    profiles.SaveAgentCertificate(new AgentCertificateData { AgentHandle = "alice", CertificateHash = hash, CertificateHashAlgorithm = "SHA256" });
+                }
+
+                // The state a failure after the first certificate leaves: certificates go before the links that find
+                // them, so the links are all still there and lead to what's left.
+                store.Delete(profiles.FindCertificateByHash("first-cert"));
+                int retry = profiles.DeleteAgentCertificates("alice");
+                int repeat = profiles.DeleteAgentCertificates("alice");
+                bool allGone = profiles.FindCertificateByHash("second-cert") == null && profiles.FindAgentCertificateByHandle("alice") == null;
+                return new RetryOutcome(retry, repeat, allGone);
+            })
+        .TheTest
+        .ShouldPass<RetryOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the retry took the second certificate and both links ({outcome.Retry})", outcome.Retry == 3);
+            because.ItsTrue($"a repeat finds nothing ({outcome.Repeat})", outcome.Repeat == 0);
+            because.ItsTrue("no certificate or link of alice's is left", outcome.AllGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepAGroupAndItsOtherMembersWhenAPersonIsDeleted()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepAGroupAndItsOtherMembersWhenAPersonIsDeleted));
+
+        When.A<EncryptedProfileRepository>("deletes alice while she and bob share a group",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                profiles.SavePerson(new PersonData { Handle = "bob", FirstName = "bob" });
+                profiles.AddPersonToGroup("alice", "admins");
+                profiles.AddPersonToGroup("bob", "admins");
+                int deleted = profiles.DeletePerson("alice");
+                return new GroupOutcome(
+                    deleted,
+                    profiles.FindGroupByName("admins") != null,
+                    profiles.GetGroupsForPerson("bob").Any(g => g.Name == "admins"),
+                    profiles.FindPersonByHandle("alice") == null);
+            })
+        .TheTest
+        .ShouldPass<GroupOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"one person row went ({outcome.Deleted})", outcome.Deleted == 1);
+            because.ItsTrue("the group stays", outcome.GroupKept);
+            because.ItsTrue("bob is still in it", outcome.BobStillMember);
+            because.ItsTrue("alice is gone", outcome.AliceGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RetireAKeyOnceAndMatchItReencoded()
+    {
+        RsaPublicPrivateKeyPair ginaKey = new RsaPublicPrivateKeyPair();
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RetireAKeyOnceAndMatchItReencoded));
+
+        When.A<EncryptedProfileRepository>("deletes a key set whose key is already retired, then sees it re-encoded",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "gina", PublicRsaKey = ginaKey.PublicKeyPem });
+                string fingerprint = PublicKeyFingerprint.Of(ginaKey.PublicKeyPem)!;
+
+                // As a repeat after a part-way failure finds it: the key is retired but its row is still there.
+                store.Create(new RetiredKeyData { Fingerprint = fingerprint, RetiredUtc = DateTime.UtcNow });
+                int rows = profiles.DeletePublicKeySets("gina");
+                int records = store.RetrieveAll<RetiredKeyData>().Count(r => r.Fingerprint == fingerprint);
+
+                // Same key, different bytes: CRLF line endings and a trailing newline.
+                string reencoded = ginaKey.PublicKeyPem.Replace("\r\n", "\n").Replace("\n", "\r\n") + "\r\n";
+                bool reencodedRefused = Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "hank", PublicRsaKey = reencoded }));
+                return new RetireOnceOutcome(rows, records, reencoded != ginaKey.PublicKeyPem, reencodedRefused);
+            })
+        .TheTest
+        .ShouldPass<RetireOnceOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"gina's row went ({outcome.Rows})", outcome.Rows == 1);
+            because.ItsTrue($"her key is recorded once, not twice ({outcome.Records})", outcome.Records == 1);
+            because.ItsTrue("the re-encoded key differs as text", outcome.BytesDiffer);
+            because.ItsTrue("and is refused as the same key", outcome.ReencodedRefused);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static void RecordEverything(EncryptedProfileRepository profiles, string handle)
     {
         profiles.SavePerson(new PersonData { Handle = handle, FirstName = handle });
         profiles.SaveProfile(new ProfileData { PersonHandle = handle, ProfileHandle = handle + "-profile", Name = handle });
         profiles.SaveDevice(new DeviceData { Handle = handle + "-device" });
-        profiles.SaveAgent(new AgentData { Handle = handle + "-agent" });
+        profiles.SaveAgent(new AgentData { Handle = handle + "-agent", ActorData = new ActorData { Handle = handle, Name = handle } });
         profiles.SaveCertificate(new CertificateData { Hash = handle + "-cert", HashAlgorithm = "SHA256", Pem = handle });
         profiles.SaveAgentCertificate(new AgentCertificateData { AgentHandle = handle, CertificateHash = handle + "-cert", CertificateHashAlgorithm = "SHA256" });
         profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = handle, PublicRsaKey = new RsaPublicPrivateKeyPair().PublicKeyPem });
@@ -178,7 +279,7 @@ public class AccountDeletesShould : UnitTestMenuContainer
             profiles.DeleteProfiles(handle),
             profiles.DeletePerson(handle),
             profiles.DeleteDevices(handle + "-device"),
-            profiles.DeleteAgents(handle + "-agent"),
+            profiles.DeleteAgentsOfPerson(handle),
             profiles.DeleteAgentCertificates(handle),
             profiles.DeletePublicKeySets(handle));
     }
@@ -195,6 +296,12 @@ public class AccountDeletesShould : UnitTestMenuContainer
             return true;
         }
     }
+
+    private sealed record RetryOutcome(int Retry, int Repeat, bool AllGone);
+
+    private sealed record GroupOutcome(int Deleted, bool GroupKept, bool BobStillMember, bool AliceGone);
+
+    private sealed record RetireOnceOutcome(int Rows, int Records, bool BytesDiffer, bool ReencodedRefused);
 
     private sealed record DeleteCounts(int Profiles, int People, int Devices, int Agents, int Certificates, int KeySets);
 

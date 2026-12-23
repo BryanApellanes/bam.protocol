@@ -125,18 +125,21 @@ public interface IProfileRepository
     int DeletePerson(string handle);
 
     /// <summary>
-    /// Deletes the devices registered under a handle.
+    /// Deletes the devices registered under a device handle. A device row doesn't name its person: the link is the
+    /// person's profile, whose <see cref="ProfileData.DeviceHandle"/> holds the latest device registered for them, so a
+    /// caller reads the profiles' device handles before deleting the profiles.
     /// </summary>
     /// <param name="handle">The device handle.</param>
     /// <returns>How many devices were deleted.</returns>
     int DeleteDevices(string handle);
 
     /// <summary>
-    /// Deletes the agents registered under a handle.
+    /// Deletes the agents registered for a person: those whose embedded actor carries the person's handle, as
+    /// <c>ProfileManager.RegisterAgent</c> records it.
     /// </summary>
-    /// <param name="handle">The agent handle.</param>
+    /// <param name="personHandle">The person's handle.</param>
     /// <returns>How many agents were deleted.</returns>
-    int DeleteAgents(string handle);
+    int DeleteAgentsOfPerson(string personHandle);
 
     /// <summary>
     /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.

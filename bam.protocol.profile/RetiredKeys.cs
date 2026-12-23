@@ -21,10 +21,11 @@ internal static class RetiredKeys
     /// <returns>How many keys were newly retired.</returns>
     internal static int Retire(ObjectDataRepository repository, PublicKeySetData row, DateTime retiredUtc)
     {
+        HashSet<string> alreadyRetired = RetiredIdentities(repository);
         int retired = 0;
         foreach (string identity in KeyMaterialIdentity.RowIdentities(row))
         {
-            if (IsRetired(repository, identity))
+            if (!alreadyRetired.Add(identity))
             {
                 continue;
             }
@@ -44,17 +45,16 @@ internal static class RetiredKeys
     /// <returns>Whether the candidate carries a retired key.</returns>
     internal static bool AnyRetired(ObjectDataRepository repository, PublicKeySetData candidate)
     {
-        return KeyMaterialIdentity.CandidateIdentities(candidate).Any(identity => IsRetired(repository, identity));
+        HashSet<string> retired = RetiredIdentities(repository);
+        return KeyMaterialIdentity.CandidateIdentities(candidate).Any(retired.Contains);
     }
 
     /// <summary>
-    /// Asks the search index first, then confirms a miss with a full scan, as the registrar's other blocklist checks
-    /// do: the index of a store written before an index rebuild can miss rows, and a missed retired key would let it
-    /// back in. The scan covers retired keys only, which grow by one or two per deleted account.
+    /// Reads every retired identity in one full scan, not through the search index, so a stale index can't hide a
+    /// retired key. One scan per admission or deletion; the table grows by one or two rows per deleted account.
     /// </summary>
-    private static bool IsRetired(ObjectDataRepository repository, string identity)
+    private static HashSet<string> RetiredIdentities(ObjectDataRepository repository)
     {
-        return repository.Query<RetiredKeyData>(retired => retired.Fingerprint == identity).Any()
-            || repository.RetrieveAll<RetiredKeyData>().Any(retired => retired.Fingerprint == identity);
+        return new HashSet<string>(repository.RetrieveAll<RetiredKeyData>().Select(retired => retired.Fingerprint), StringComparer.Ordinal);
     }
 }
