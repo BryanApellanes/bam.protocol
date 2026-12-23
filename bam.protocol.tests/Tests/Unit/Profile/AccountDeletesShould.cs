@@ -509,6 +509,99 @@ public class AccountDeletesShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void KeepTheLinksWhenTheStoreRefusesAnAgentDelete()
+    {
+        RefusingObjectDataDeleter? refusing = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepTheLinksWhenTheStoreRefusesAnAgentDelete),
+            deleter => refusing = new RefusingObjectDataDeleter(deleter));
+
+        When.A<EncryptedProfileRepository>("deletes alice's agents while the store refuses one (bam.protocol#293 review r2)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SaveAgent(new AgentData { Handle = "agent-a1", ActorData = new ActorData { Handle = "alice" } });
+                profiles.SaveAgent(new AgentData { Handle = "agent-a2", ActorData = new ActorData { Handle = "alice" } });
+
+                refusing!.Refuse = data => data is AgentData agent && agent.Handle == "agent-a2";
+                bool threw = false;
+                try
+                {
+                    profiles.DeleteAgentsOfPerson("alice");
+                }
+                catch (InvalidOperationException)
+                {
+                    threw = true;
+                }
+
+                // Links go after the agents, so both are still there to find what's left. The store promises no order,
+                // so agent-a1 may or may not have gone before the refusal.
+                int linksAfterRefusal = store.RetrieveAll<AgentPersonData>().Count(l => l.PersonHandle == "alice");
+                int agentsAfterRefusal = store.RetrieveAll<AgentData>().Count();
+                refusing.Refuse = null;
+                int repeat = profiles.DeleteAgentsOfPerson("alice");
+                bool allGone = !store.RetrieveAll<AgentData>().Any() && !store.RetrieveAll<AgentPersonData>().Any();
+                return new AgentRefusalOutcome(threw, linksAfterRefusal, agentsAfterRefusal, repeat, allGone);
+            })
+        .TheTest
+        .ShouldPass<AgentRefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the refusal surfaced as InvalidOperationException", outcome.Threw);
+            because.ItsTrue($"both links are still there ({outcome.LinksAfterRefusal})", outcome.LinksAfterRefusal == 2);
+            because.ItsTrue($"the refused agent is still there ({outcome.AgentsAfterRefusal} left)", outcome.AgentsAfterRefusal >= 1);
+            because.ItsTrue($"the repeat took every agent left ({outcome.Repeat})", outcome.Repeat == outcome.AgentsAfterRefusal);
+            because.ItsTrue("no agent or link is left", outcome.AllGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepThePersonWhenTheStoreRefusesAMembershipDelete()
+    {
+        RefusingObjectDataDeleter? refusing = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepThePersonWhenTheStoreRefusesAMembershipDelete),
+            deleter => refusing = new RefusingObjectDataDeleter(deleter));
+
+        When.A<EncryptedProfileRepository>("deletes alice while the store refuses one of her memberships (bam.protocol#293 review r2)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                profiles.AddPersonToGroup("alice", "admins");
+                profiles.AddPersonToGroup("alice", "editors");
+
+                refusing!.Refuse = data => data is GroupMembershipData membership && membership.GroupName == "editors";
+                bool threw = false;
+                try
+                {
+                    profiles.DeletePerson("alice");
+                }
+                catch (InvalidOperationException)
+                {
+                    threw = true;
+                }
+
+                bool personKept = profiles.FindPersonByHandle("alice") != null;
+                bool editorsKept = store.RetrieveAll<GroupMembershipData>().Any(m => m.PersonHandle == "alice" && m.GroupName == "editors");
+                refusing.Refuse = null;
+                int repeat = profiles.DeletePerson("alice");
+                bool allGone = profiles.FindPersonByHandle("alice") == null && !store.RetrieveAll<GroupMembershipData>().Any();
+                return new MembershipRefusalOutcome(threw, personKept, editorsKept, repeat, allGone);
+            })
+        .TheTest
+        .ShouldPass<MembershipRefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the refusal surfaced as InvalidOperationException", outcome.Threw);
+            because.ItsTrue("the person row stays while a membership is left", outcome.PersonKept);
+            because.ItsTrue("the refused membership stays", outcome.EditorsKept);
+            because.ItsTrue($"the repeat deleted the person ({outcome.Repeat})", outcome.Repeat == 1);
+            because.ItsTrue("no membership or person is left", outcome.AllGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static void RecordEverything(EncryptedProfileRepository profiles, string handle)
     {
         profiles.SavePerson(new PersonData { Handle = handle, FirstName = handle });
@@ -543,6 +636,10 @@ public class AccountDeletesShould : UnitTestMenuContainer
             return true;
         }
     }
+
+    private sealed record AgentRefusalOutcome(bool Threw, int LinksAfterRefusal, int AgentsAfterRefusal, int Repeat, bool AllGone);
+
+    private sealed record MembershipRefusalOutcome(bool Threw, bool PersonKept, bool EditorsKept, int Repeat, bool AllGone);
 
     private sealed record SharedHandleOutcome(bool AliceOnlyHers, bool MalloryNotAlices, int AliceAfterResave, int CarolAfterResave, int LinksForRow, int MalloryDeleted, bool CarolKept);
 
