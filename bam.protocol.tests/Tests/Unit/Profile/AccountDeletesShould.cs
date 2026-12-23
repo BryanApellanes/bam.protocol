@@ -1,3 +1,4 @@
+using Bam.Data.Dynamic.Objects;
 using Bam.Data.Objects;
 using Bam.Encryption;
 using Bam.Protocol.Data;
@@ -7,6 +8,7 @@ using Bam.Protocol.Data.Links;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Tests.TestClasses;
+using Bam.Storage;
 using Bam.Test;
 
 namespace Bam.Protocol.Tests.Unit.Profile;
