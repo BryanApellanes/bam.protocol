@@ -48,7 +48,23 @@ public class EncryptedProfileRepository : IProfileRepository
     /// <param name="keySetRevocation">The break-glass revocation policy; see <see cref="IKeySetRevocation"/>.</param>
     /// <param name="publicKeySetResolver">The deterministic key-set resolution authority the read path delegates to; see <see cref="IPublicKeySetResolver"/>.</param>
     public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation, IPublicKeySetResolver publicKeySetResolver)
+        : this(repository, publicKeySetRegistrar, keySetRevocation, publicKeySetResolver, null)
     {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EncryptedProfileRepository"/> class that can purge the store's
+    /// archive, so <see cref="DeletePublicKeySets"/> reaches archived key-set rows too (bam.protocol#314).
+    /// <see cref="ProfileRepositoryServiceRegistration"/> uses this one.
+    /// </summary>
+    /// <param name="repository">The object store.</param>
+    /// <param name="publicKeySetRegistrar">Registers and rotates key sets.</param>
+    /// <param name="keySetRevocation">Revokes key sets.</param>
+    /// <param name="publicKeySetResolver">Resolves key sets.</param>
+    /// <param name="archivePurger">Purges the same store's archive; null when it can't, and archived rows then stay.</param>
+    public EncryptedProfileRepository(ObjectDataRepository repository, IPublicKeySetRegistrar publicKeySetRegistrar, IKeySetRevocation keySetRevocation, IPublicKeySetResolver publicKeySetResolver, IObjectDataArchivePurger? archivePurger)
+    {
+        this.ArchivePurger = archivePurger;
         this.Repository = repository;
         this.PublicKeySetRegistrar = publicKeySetRegistrar;
         this.KeySetRevocation = keySetRevocation;
@@ -74,6 +90,11 @@ public class EncryptedProfileRepository : IProfileRepository
     /// with the registrar so resolution and registration-time uniqueness can never disagree.
     /// </summary>
     protected IPublicKeySetResolver PublicKeySetResolver { get; }
+
+    /// <summary>
+    /// Gets what purges the store's archive, or null when this repository can't.
+    /// </summary>
+    protected IObjectDataArchivePurger? ArchivePurger { get; }
 
     public ProfileData SaveProfile(ProfileData profileData)
     {
@@ -396,8 +417,40 @@ public class EncryptedProfileRepository : IProfileRepository
                 RetiredKeys.Retire(Repository, row, retiredUtc);
             }
 
-            return DeleteAll(rows);
+            return DeleteAll(rows) + PurgeArchivedKeySets(keySetHandle, retiredUtc);
         }
+    }
+
+    /// <summary>
+    /// Retires and purges the handle's archived key-set rows: the duplicates <see cref="PublicKeySetAudit"/> set aside
+    /// keep the handle and their keys (bam.protocol#314). A row's keys are retired as it matches, before the purger
+    /// marks it, so a purge finished on a rerun has already retired them. Throws when any archived row couldn't be
+    /// read or purged, so the caller stops and retries, as for a refused live delete.
+    /// </summary>
+    private int PurgeArchivedKeySets(string keySetHandle, DateTime retiredUtc)
+    {
+        if (ArchivePurger is null)
+        {
+            return 0;
+        }
+
+        IObjectDataArchivePurgeResult result = ArchivePurger.PurgeAsync<PublicKeySetData>(row =>
+        {
+            if (row.KeySetHandle != keySetHandle)
+            {
+                return false;
+            }
+
+            RetiredKeys.Retire(Repository, row, retiredUtc);
+            return true;
+        }).GetAwaiter().GetResult();
+        if (!result.Success)
+        {
+            throw new InvalidOperationException(
+                $"The profile store couldn't purge every archived key-set row: {result.Failures.Count} failed and {result.Unreadable.Count} couldn't be read. {string.Join("; ", result.Failures.Concat(result.Unreadable))}");
+        }
+
+        return result.Purged;
     }
 
     /// <summary>

@@ -175,9 +175,10 @@ public interface IProfileRepository
     /// <summary>
     /// Deletes a handle's key set: the active row and every rotation or revocation tombstone. Before a row goes, each
     /// key it holds is recorded as retired (a fingerprint and a date, no handle), and registration and rotation refuse
-    /// a retired key under any handle, as they refuse a revoked one.
+    /// a retired key under any handle, as they refuse a revoked one. Archived rows for the handle (duplicates the key-set
+    /// audit set aside) are retired and purged too, when the store can purge its archive (bam.protocol#314).
     /// </summary>
     /// <param name="keySetHandle">The key set's handle.</param>
-    /// <returns>How many key-set rows were deleted.</returns>
+    /// <returns>How many key-set rows were deleted, live and archived together.</returns>
     int DeletePublicKeySets(string keySetHandle);
 }

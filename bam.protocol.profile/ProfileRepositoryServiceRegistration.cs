@@ -87,6 +87,7 @@ public static class ProfileRepositoryServiceRegistration
             .For<IObjectDataSearcher>().Use<ObjectDataSearcher>()
             .For<IObjectDataDeleter>().Use<ObjectDataDeleter>()
             .For<IObjectDataArchiver>().Use<ObjectDataArchiver>()
+            .For<IObjectDataArchivePurger>().Use<ObjectDataArchivePurger>()
             .For<ObjectDataRepository>().Use<ObjectDataRepository>()
             .For<ISignatureProvider>().Use<RsaSignatureProvider>()
             // Rotation proofs (bam.protocol#72): a host adds its own (bam.useraccounts adds a
@@ -127,7 +128,8 @@ public static class ProfileRepositoryServiceRegistration
                     serviceRegistry.Get<ObjectDataRepository>(),
                     serviceRegistry.Get<IPublicKeySetRegistrar>(),
                     serviceRegistry.Get<IKeySetRevocation>(),
-                    serviceRegistry.Get<IPublicKeySetResolver>()));
+                    serviceRegistry.Get<IPublicKeySetResolver>(),
+                    serviceRegistry.Get<IObjectDataArchivePurger>()));
 
         // No rotation limit unless the host binds one (bam.protocol#89). Registered only when nothing is bound yet, so a
         // policy the host bound before this call is kept: replacing it with None would fail open, silently.
