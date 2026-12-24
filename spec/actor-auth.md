@@ -82,7 +82,8 @@ nothing by themselves, and are not described here.
 
 A token is three base64url segments joined by `.`: header, payload, signature.
 
-- The header is `{"alg":"ES256","typ":"JWT"}`. The host does not read it.
+- The header is `{"alg":"ES256","typ":"JWT"}`. The host requires `alg` to be exactly `ES256` and refuses a token
+  without it or with any other value (bam.protocol#315); it doesn't read `typ`. The key is P-256.
 - The payload is a JSON object with these claims:
 
   | Claim | Type | Meaning |

@@ -1,9 +1,13 @@
-namespace Bam.Protocol.AspNetCore;
+namespace Bam.Protocol;
 
 /// <summary>
 /// Remembers the request-proof nonces a host has accepted, so a captured proof cannot be replayed while its
-/// timestamp is still inside <see cref="ActorAuthenticationOptions.RequestProofMaxAge"/>. A host with more than one
-/// instance registers a shared implementation; <see cref="MemoryRequestProofNonceStore"/> covers one process.
+/// timestamp is still inside the host's proof age limit (<c>ActorAuthenticationOptions.RequestProofMaxAge</c>). DPoP
+/// proofs claim their <c>jti</c> here too, under the scope <c>dpop:</c> plus the key's thumbprint (bam.protocol#315). A
+/// host with more than one instance registers a shared implementation; <c>MemoryRequestProofNonceStore</c> in
+/// bam.protocol.aspnetcore covers one process. It lives in core bam.protocol so a verifier without ASP.NET can use it;
+/// until bam.protocol#315 it was <c>Bam.Protocol.AspNetCore.IRequestProofNonceStore</c>, so an implementation elsewhere
+/// (bamgateway's <c>PostgresRequestProofNonceStore</c>, bamgateway#180) needs <c>using Bam.Protocol;</c>.
 /// </summary>
 public interface IRequestProofNonceStore
 {
@@ -11,7 +15,7 @@ public interface IRequestProofNonceStore
     /// Records a nonce as used, unless it already is or the store cannot record it. A shared implementation must claim
     /// atomically (two instances racing on one nonce: exactly one gets <see cref="NonceClaimResult.Claimed"/>) and must
     /// keep the nonce through <paramref name="expiresAt"/> inclusive: a store whose expiry rounds down, such as a
-    /// whole-second TTL, would reopen the replay window at the edge of <see cref="ActorAuthenticationOptions.RequestProofMaxAge"/>.
+    /// whole-second TTL, would reopen the replay window at the edge of <c>ActorAuthenticationOptions.RequestProofMaxAge</c>.
     /// </summary>
     /// <param name="scope">Whose nonce this is: the fingerprint of the signing key.</param>
     /// <param name="nonce">The nonce from the request.</param>
@@ -20,7 +24,7 @@ public interface IRequestProofNonceStore
     /// <returns>Whether the nonce was claimed, was already used, or could not be recorded.</returns>
     /// <remarks>
     /// A shared store whose backing storage fails returns <see cref="NonceClaimResult.Unavailable"/> (or throws), and never
-    /// returns <see cref="NonceClaimResult.Claimed"/> for a nonce it did not record. <see cref="RequestProofEvaluator"/>
+    /// returns <see cref="NonceClaimResult.Claimed"/> for a nonce it did not record. <c>RequestProofEvaluator</c>
     /// refuses the proof in both cases and logs the outage. A store's own timeout counts as an outage whatever exception
     /// carries it, <see cref="OperationCanceledException"/> included; only a cancellation caused by the client aborting the
     /// request propagates.
@@ -28,10 +32,10 @@ public interface IRequestProofNonceStore
     NonceClaimResult TryClaim(string scope, string nonce, DateTimeOffset expiresAt, DateTimeOffset now);
 
     /// <summary>
-    /// The form <see cref="RequestProofEvaluator"/> calls: the same claim as <see cref="TryClaim"/>, without holding a
+    /// The form <c>RequestProofEvaluator</c> calls: the same claim as <see cref="TryClaim"/>, without holding a
     /// thread while a shared store waits on its backing storage, and able to stop when the caller goes away
     /// (bam.protocol#59). The default implementation runs <see cref="TryClaim"/> and completes synchronously, so a store
-    /// written before this member existed, or one that never blocks (<see cref="MemoryRequestProofNonceStore"/>),
+    /// written before this member existed, or one that never blocks (<c>MemoryRequestProofNonceStore</c>),
     /// needs no change. A store that does I/O overrides it and passes <paramref name="cancellationToken"/> on.
     /// </summary>
     /// <param name="scope">Whose nonce this is: the fingerprint of the signing key.</param>
