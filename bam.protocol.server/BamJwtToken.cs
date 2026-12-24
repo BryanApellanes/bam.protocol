@@ -74,10 +74,13 @@ public class BamJwtToken
     public string? Audience { get; set; }
 
     /// <summary>
-    /// Encodes this token as a signed JWT string using the specified private key.
+    /// Encodes this token as a signed JWT string using the specified private key. The header is
+    /// <c>{"alg":"ES256","typ":"JWT"}</c> and the signature is DER-encoded ECDSA, as before bam.protocol#315.
     /// </summary>
-    /// <param name="privateKey">The ECDSA private key to sign the token with.</param>
+    /// <param name="privateKey">The ECDSA private key to sign the token with. It must be P-256: ES256 names that curve,
+    /// and since bam.protocol#315 another curve is refused rather than signed with.</param>
     /// <returns>The encoded JWT string.</returns>
+    /// <exception cref="ArgumentException"><paramref name="privateKey"/> isn't a P-256 private key.</exception>
     public string Encode(AsymmetricKeyParameter privateKey)
     {
         Dictionary<string, object> header = new Dictionary<string, object>
@@ -148,11 +151,14 @@ public class BamJwtToken
     }
 
     /// <summary>
-    /// Verifies the signature of a JWT string using the specified public key.
+    /// Verifies the signature of a JWT string using the specified public key. Since bam.protocol#315 the header must name
+    /// <c>alg</c> <c>ES256</c> exactly and the key must be P-256; a token with no <c>alg</c>, another value (<c>es256</c>
+    /// included), or another curve is refused, where earlier versions ignored the header. The C# client, bam.js and bam.py
+    /// all write <c>{"alg":"ES256","typ":"JWT"}</c> (spec/actor-auth.md).
     /// </summary>
     /// <param name="token">The JWT string to verify.</param>
     /// <param name="publicKey">The ECDSA public key to verify the signature against.</param>
-    /// <returns>True if the signature is valid; otherwise false.</returns>
+    /// <returns>True if the signature is valid; otherwise false, never an exception.</returns>
     public static bool Verify(string token, AsymmetricKeyParameter publicKey)
     {
         return Es256CompactJws.Verify(token, publicKey, EcdsaSignatureEncoding.Der);

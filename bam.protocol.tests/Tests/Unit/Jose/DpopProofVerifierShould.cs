@@ -42,6 +42,12 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
                     ["two parts"] = Verify("a.b", new TestNonceStore()),
                     ["store unavailable"] = Check(key, new ProofSpec(), store: new TestNonceStore { Forced = NonceClaimResult.Unavailable }),
                     ["store full"] = Check(key, new ProofSpec(), store: new TestNonceStore { Forced = NonceClaimResult.StoreFull }),
+                    ["key over its quota"] = Check(key, new ProofSpec(), store: new TestNonceStore { Forced = NonceClaimResult.KeyFull }),
+                    ["typ doesn't decode"] = Verify(RawJws("{\"typ\":\"\\ud800\",\"alg\":\"ES256\"}", "{}"), new TestNonceStore()),
+                    ["alg doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"alg\":\"\\udc00\"}", "{}"), new TestNonceStore()),
+                    ["a member name doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"\\ud800\":1}", "{}"), new TestNonceStore()),
+                    ["jwk.x doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"\\ud800\",\"y\":\"AA\"}}", "{}"), new TestNonceStore()),
+                    ["jti doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\"}", "{\"jti\":\"\\ud800\",\"htm\":\"POST\"}"), new TestNonceStore()),
                     ["store throws"] = Check(key, new ProofSpec(), store: new TestNonceStore { Throws = true }),
                 };
                 return results;
@@ -70,7 +76,13 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
             Expect(because, results, "no proof", DpopProofStatus.Malformed);
             Expect(because, results, "two parts", DpopProofStatus.Malformed);
             Expect(because, results, "store unavailable", DpopProofStatus.NonceStoreUnavailable);
-            Expect(because, results, "store full", DpopProofStatus.NonceStoreUnavailable);
+            Expect(because, results, "store full", DpopProofStatus.NonceStoreFull);
+            Expect(because, results, "key over its quota", DpopProofStatus.KeyQuotaExceeded);
+            Expect(because, results, "typ doesn't decode", DpopProofStatus.Malformed);
+            Expect(because, results, "alg doesn't decode", DpopProofStatus.Malformed);
+            Expect(because, results, "a member name doesn't decode", DpopProofStatus.Malformed);
+            Expect(because, results, "jwk.x doesn't decode", DpopProofStatus.Malformed);
+            Expect(because, results, "jti doesn't decode", DpopProofStatus.Malformed);
             Expect(because, results, "store throws", DpopProofStatus.NonceStoreUnavailable);
         })
         .SoBeHappy()
@@ -111,6 +123,59 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void FailClosedOnAStoreTimeoutButPropagateTheCallersCancellation()
+    {
+        When.A<EccPublicPrivateKeyPair>("verifies proofs against a store that throws, with a live and a cancelled caller token (bam.protocol#318 review)",
+            () => new EccPublicPrivateKeyPair(),
+            key =>
+            {
+                DpopProofVerifier timingOut = new DpopProofVerifier(new TestNonceStore { ThrowsCancellation = true }, new FixedTimeProvider(JoseTestKit.Now));
+                DpopProofResult storeTimeout = timingOut.VerifyAsync(JoseTestKit.Proof(key, new ProofSpec()), "POST", TokenEndpoint, null, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+                DpopProofVerifier throwing = new DpopProofVerifier(new TestNonceStore { Throws = true }, new FixedTimeProvider(JoseTestKit.Now));
+                DpopProofResult outage = throwing.VerifyAsync(JoseTestKit.Proof(key, new ProofSpec()), "POST", TokenEndpoint, null, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+                using CancellationTokenSource cancelled = new CancellationTokenSource();
+                cancelled.Cancel();
+                bool propagated = false;
+                try
+                {
+                    timingOut.VerifyAsync(JoseTestKit.Proof(key, new ProofSpec()), "POST", TokenEndpoint, null, cancelled.Token).AsTask().GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                    propagated = true;
+                }
+
+                return new CancellationOutcome(storeTimeout.Status, storeTimeout.StoreError is OperationCanceledException, outage.Status, outage.StoreError is TimeoutException, propagated);
+            })
+        .TheTest
+        .ShouldPass<CancellationOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a store's own OperationCanceledException with a live caller token fails closed ({outcome.StoreTimeoutStatus})", outcome.StoreTimeoutStatus == DpopProofStatus.NonceStoreUnavailable);
+            because.ItsTrue("and the result carries what the store threw", outcome.StoreTimeoutKept);
+            because.ItsTrue($"a store that throws is an outage ({outcome.OutageStatus})", outcome.OutageStatus == DpopProofStatus.NonceStoreUnavailable);
+            because.ItsTrue("with the exception kept for the host's log", outcome.OutageKept);
+            because.ItsTrue("the caller's own cancellation propagates", outcome.CallerCancellationPropagated);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    /// <summary>
+    /// A JWS from raw JSON text with a dummy signature, for inputs no signer would produce.
+    /// </summary>
+    private static string RawJws(string headerJson, string payloadJson)
+    {
+        return $"{Base64Url(headerJson)}.{Base64Url(payloadJson)}.AA";
+    }
+
+    private static string Base64Url(string text)
+    {
+        return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
     private static DpopProofStatus Check(EccPublicPrivateKeyPair key, ProofSpec spec, string? accessToken = null, Uri? uri = null, TestNonceStore? store = null)
     {
         return Verify(JoseTestKit.Proof(key, spec), store ?? new TestNonceStore(), accessToken, uri);
@@ -126,6 +191,8 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
     {
         because.ItsTrue($"{name}: {expected} (was {results[name]})", results[name] == expected);
     }
+
+    private sealed record CancellationOutcome(DpopProofStatus StoreTimeoutStatus, bool StoreTimeoutKept, DpopProofStatus OutageStatus, bool OutageKept, bool CallerCancellationPropagated);
 
     private sealed record ReplayOutcome(DpopProofStatus First, DpopProofStatus Replay, DpopProofStatus Refused, DpopProofStatus AfterRefusal, bool JktReported, bool ScopedByKey);
 }

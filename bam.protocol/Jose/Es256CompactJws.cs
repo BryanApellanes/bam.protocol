@@ -54,8 +54,10 @@ public static class Es256CompactJws
 
     /// <summary>
     /// Splits and decodes a compact JWS without verifying it. Refuses anything that isn't exactly three base64url parts
-    /// (no padding, no other alphabet) whose header and payload are JSON objects, and anything longer than
-    /// <see cref="MaxLength"/>.
+    /// (no padding, no other alphabet) whose header and payload are JSON objects, anything longer than
+    /// <see cref="MaxLength"/>, and JSON with a member name or string value that doesn't decode to valid UTF-16, such as
+    /// an unpaired <c>\ud800</c> escape. Reading such a string would throw, turning a refusal into an error
+    /// (bam.protocol#318 review).
     /// </summary>
     /// <param name="jws">The compact JWS.</param>
     /// <param name="parsed">The parts, when the JWS is well formed.</param>
@@ -159,10 +161,59 @@ public static class Es256CompactJws
                 return false;
             }
 
+            if (!Decodes(document.RootElement))
+            {
+                return false;
+            }
+
             element = document.RootElement.Clone();
             return true;
         }
         catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when every member name and string value under <paramref name="element"/> decodes. <see cref="JsonDocument"/>
+    /// limits nesting to 64 levels, so the recursion is bounded.
+    /// </summary>
+    private static bool Decodes(JsonElement element)
+    {
+        try
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (JsonProperty property in element.EnumerateObject())
+                    {
+                        _ = property.Name;
+                        if (!Decodes(property.Value))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case JsonValueKind.Array:
+                    foreach (JsonElement item in element.EnumerateArray())
+                    {
+                        if (!Decodes(item))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case JsonValueKind.String:
+                    _ = element.GetString();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        catch (InvalidOperationException)
         {
             return false;
         }

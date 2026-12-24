@@ -181,7 +181,16 @@ public sealed record Jwk(string Kty, string Crv, string X, string Y)
 
     private static string? StringOf(JsonElement element, string name)
     {
-        return element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        // A string that doesn't decode (an unpaired surrogate escape) reads as missing, so TryParse refuses the key
+        // rather than throwing (bam.protocol#318 review).
+        try
+        {
+            return element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 }
 

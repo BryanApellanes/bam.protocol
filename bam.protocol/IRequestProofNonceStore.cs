@@ -5,7 +5,9 @@ namespace Bam.Protocol;
 /// timestamp is still inside the host's proof age limit (<c>ActorAuthenticationOptions.RequestProofMaxAge</c>). DPoP
 /// proofs claim their <c>jti</c> here too, under the scope <c>dpop:</c> plus the key's thumbprint (bam.protocol#315). A
 /// host with more than one instance registers a shared implementation; <c>MemoryRequestProofNonceStore</c> in
-/// bam.protocol.aspnetcore covers one process. It lives in core bam.protocol so a verifier without ASP.NET can use it.
+/// bam.protocol.aspnetcore covers one process. It lives in core bam.protocol so a verifier without ASP.NET can use it;
+/// until bam.protocol#315 it was <c>Bam.Protocol.AspNetCore.IRequestProofNonceStore</c>, so an implementation elsewhere
+/// (bamgateway's <c>PostgresRequestProofNonceStore</c>, bamgateway#180) needs <c>using Bam.Protocol;</c>.
 /// </summary>
 public interface IRequestProofNonceStore
 {

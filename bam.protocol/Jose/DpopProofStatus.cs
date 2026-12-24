@@ -43,4 +43,16 @@ public enum DpopProofStatus
 
     /// <summary>An access token was presented, and the proof's <c>ath</c> is missing or isn't its hash.</summary>
     AccessTokenHashMismatch = 12,
+
+    /// <summary>
+    /// The proof's key holds as many unexpired <c>jti</c>s as one key may (<see cref="NonceClaimResult.KeyFull"/>). Only
+    /// this key's proofs are refused; a host answers 429, not an outage.
+    /// </summary>
+    KeyQuotaExceeded = 13,
+
+    /// <summary>
+    /// The nonce store holds as many nonces as it may in total (<see cref="NonceClaimResult.StoreFull"/>). The proof is
+    /// refused (fail closed); this is load, so a host answers 503 and logs it.
+    /// </summary>
+    NonceStoreFull = 14,
 }

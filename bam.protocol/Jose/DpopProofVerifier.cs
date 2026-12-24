@@ -143,15 +143,19 @@ public sealed class DpopProofVerifier
         {
             throw;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return DpopProofResult.Refused(DpopProofStatus.NonceStoreUnavailable);
+            // A store's own timeout counts as an outage whatever exception carries it, OperationCanceledException
+            // included; only the caller's cancellation propagates (the IRequestProofNonceStore contract).
+            return new DpopProofResult(DpopProofStatus.NonceStoreUnavailable, null) { StoreError = ex };
         }
 
         return claim switch
         {
             NonceClaimResult.Claimed => new DpopProofResult(DpopProofStatus.Valid, new DpopProof(jwk, jkt, htm, htu, iat, jti, ath)),
             NonceClaimResult.AlreadyUsed => DpopProofResult.Refused(DpopProofStatus.Replayed),
+            NonceClaimResult.KeyFull => DpopProofResult.Refused(DpopProofStatus.KeyQuotaExceeded),
+            NonceClaimResult.StoreFull => DpopProofResult.Refused(DpopProofStatus.NonceStoreFull),
             _ => DpopProofResult.Refused(DpopProofStatus.NonceStoreUnavailable),
         };
     }

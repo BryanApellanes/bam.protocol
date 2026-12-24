@@ -18,14 +18,14 @@ public sealed record CompactJws(string EncodedHeader, string EncodedPayload, byt
     public string SigningInput => $"{EncodedHeader}.{EncodedPayload}";
 
     /// <summary>
-    /// Gets a string member of the header, or null when it's missing or isn't a string.
+    /// Gets a string member of the header, or null when it's missing, isn't a string, or doesn't decode.
     /// </summary>
     /// <param name="name">The member name.</param>
     /// <returns>The value, or null.</returns>
     public string? HeaderString(string name) => StringOf(Header, name);
 
     /// <summary>
-    /// Gets a string member of the payload, or null when it's missing or isn't a string.
+    /// Gets a string member of the payload, or null when it's missing, isn't a string, or doesn't decode.
     /// </summary>
     /// <param name="name">The member name.</param>
     /// <returns>The value, or null.</returns>
@@ -33,6 +33,14 @@ public sealed record CompactJws(string EncodedHeader, string EncodedPayload, byt
 
     private static string? StringOf(JsonElement element, string name)
     {
-        return element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        // Es256CompactJws.TryParse refuses undecodable strings, but this record can be built from any JsonElement.
+        try
+        {
+            return element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 }

@@ -95,6 +95,11 @@ internal sealed class TestNonceStore : IRequestProofNonceStore
 
     public bool Throws { get; set; }
 
+    /// <summary>
+    /// Throws <see cref="OperationCanceledException"/>, as a store's own timeout can.
+    /// </summary>
+    public bool ThrowsCancellation { get; set; }
+
     public List<string> Scopes { get; } = new List<string>();
 
     public NonceClaimResult TryClaim(string scope, string nonce, DateTimeOffset expiresAt, DateTimeOffset now)
@@ -102,6 +107,11 @@ internal sealed class TestNonceStore : IRequestProofNonceStore
         if (Throws)
         {
             throw new TimeoutException("the store didn't answer");
+        }
+
+        if (ThrowsCancellation)
+        {
+            throw new OperationCanceledException("the store's own timeout");
         }
 
         if (Forced is NonceClaimResult forced)

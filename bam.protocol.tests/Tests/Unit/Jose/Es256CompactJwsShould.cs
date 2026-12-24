@@ -100,6 +100,49 @@ public class Es256CompactJwsShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseBamJwtTokensWhoseHeaderDoesntNameEs256()
+    {
+        When.A<EccPublicPrivateKeyPair>("verifies BamJwtTokens signed with the right key but a header without alg, with es256, or with an alg that doesn't decode (bam.protocol#318 review)",
+            () => new EccPublicPrivateKeyPair(),
+            keyPair =>
+            {
+                Dictionary<string, object> claims = new Dictionary<string, object> { ["sub"] = "alice", ["sid"] = "s", ["iss"] = "bam" };
+                string noAlg = Es256CompactJws.Sign(new Dictionary<string, object> { ["typ"] = "JWT" }, claims, JoseTestKit.PrivateKey(keyPair), EcdsaSignatureEncoding.Der);
+                string lowercase = Es256CompactJws.Sign(new Dictionary<string, object> { ["alg"] = "es256", ["typ"] = "JWT" }, claims, JoseTestKit.PrivateKey(keyPair), EcdsaSignatureEncoding.Der);
+                string[] good = new BamJwtToken("s", "alice", "bam").Encode(JoseTestKit.PrivateKey(keyPair)).Split('.');
+                string undecodable = $"{Base64Url("{\"alg\":\"\\ud800\",\"typ\":\"JWT\"}")}.{good[1]}.{good[2]}";
+                bool threw = false;
+                bool undecodableVerified = true;
+                try
+                {
+                    undecodableVerified = BamJwtToken.Verify(undecodable, JoseTestKit.PublicKey(keyPair));
+                }
+                catch (Exception)
+                {
+                    threw = true;
+                }
+
+                return new HeaderRuleOutcome(
+                    BamJwtToken.Verify(string.Join('.', good), JoseTestKit.PublicKey(keyPair)),
+                    BamJwtToken.Verify(noAlg, JoseTestKit.PublicKey(keyPair)),
+                    BamJwtToken.Verify(lowercase, JoseTestKit.PublicKey(keyPair)),
+                    undecodableVerified,
+                    threw);
+            })
+        .TheTest
+        .ShouldPass<HeaderRuleOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("a token with the ES256 header verifies", outcome.GoodVerifies);
+            because.ItsTrue("a token with no alg is refused", !outcome.NoAlgVerifies);
+            because.ItsTrue("a token with alg es256 is refused", !outcome.LowercaseVerifies);
+            because.ItsTrue("a token whose alg doesn't decode is refused", !outcome.UndecodableVerifies);
+            because.ItsTrue("without throwing", !outcome.Threw);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseMalformedCompactSerializations()
     {
         When.A<string[]>("parses malformed JWS text (bam.protocol#315)",
@@ -111,6 +154,8 @@ public class Es256CompactJwsShould : UnitTestMenuContainer
                 Base64Url("{}") + "." + Base64Url("[]") + ".AA",
                 Base64Url("{}") + "=." + Base64Url("{}") + ".AA",
                 Base64Url("{}") + "." + Base64Url("not json") + ".AA",
+                Base64Url("{\"alg\":\"\\ud800\"}") + "." + Base64Url("{}") + ".AA",
+                Base64Url("{}") + "." + Base64Url("{\"a\":[\"\\udc00\"]}") + ".AA",
                 new string('a', Es256CompactJws.MaxLength + 1),
             },
             samples => samples.Count(sample => Es256CompactJws.TryParse(sample, out CompactJws? _)))
@@ -129,6 +174,8 @@ public class Es256CompactJwsShould : UnitTestMenuContainer
     }
 
     private sealed record RoundTripOutcome(bool Verifies, int SignatureLength, string? Subject, bool VerifiesAsDer, bool OtherKeyVerifies, bool TamperedVerifies, bool NoneHeaderVerifies);
+
+    private sealed record HeaderRuleOutcome(bool GoodVerifies, bool NoAlgVerifies, bool LowercaseVerifies, bool UndecodableVerifies, bool Threw);
 
     private sealed record BamJwtOutcome(bool SameHeader, bool SamePayload, bool Verifies, bool VerifiesAsRaw, bool SignatureIsDer);
 }
