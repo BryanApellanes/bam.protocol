@@ -89,7 +89,7 @@ public sealed class DpopProofVerifier
         string? jti = jws.PayloadString("jti");
         string? htm = jws.PayloadString("htm");
         string? htu = jws.PayloadString("htu");
-        if (string.IsNullOrEmpty(jti) || jti.Length > MaxJtiLength || string.IsNullOrEmpty(htm) || string.IsNullOrEmpty(htu)
+        if (string.IsNullOrEmpty(jti) || jti.Length > MaxJtiLength || !IsPrintableAscii(jti) || string.IsNullOrEmpty(htm) || string.IsNullOrEmpty(htu)
             || !jws.Payload.TryGetProperty("iat", out JsonElement iatElement) || iatElement.ValueKind != JsonValueKind.Number
             || !iatElement.TryGetInt64(out long iatSeconds))
         {
@@ -128,7 +128,7 @@ public sealed class DpopProofVerifier
         }
 
         string? ath = jws.PayloadString("ath");
-        if (accessToken is not null && (ath is null || !FixedTimeEquals(ath, AccessTokenHash(accessToken))))
+        if (accessToken is not null && (ath is null || !IsPrintableAscii(accessToken) || !FixedTimeEquals(ath, AccessTokenHash(accessToken))))
         {
             return DpopProofResult.Refused(DpopProofStatus.AccessTokenHashMismatch);
         }
@@ -163,11 +163,18 @@ public sealed class DpopProofVerifier
     /// <summary>
     /// Gets the <c>ath</c> an access token's proofs must carry: base64url SHA-256 of the token's ASCII bytes.
     /// </summary>
-    /// <param name="accessToken">The access token.</param>
+    /// <param name="accessToken">The access token: printable ASCII, as RFC 6750's <c>b64token</c> is.</param>
     /// <returns>The hash.</returns>
+    /// <exception cref="ArgumentException">The token holds a character outside printable ASCII, which ASCII encoding would
+    /// turn into <c>?</c> and so give two tokens one hash.</exception>
     public static string AccessTokenHash(string accessToken)
     {
         ArgumentNullException.ThrowIfNull(accessToken);
+        if (!IsPrintableAscii(accessToken))
+        {
+            throw new ArgumentException("An access token must be printable ASCII.", nameof(accessToken));
+        }
+
         return AccountKeyText.Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(accessToken)));
     }
 
@@ -190,6 +197,23 @@ public sealed class DpopProofVerifier
     private static string Target(Uri uri)
     {
         return uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+    }
+
+    /// <summary>
+    /// Whether every character is printable ASCII (0x21 to 0x7E). A <c>jti</c> outside that range could hold <c>\u0000</c>,
+    /// which a Postgres <c>text</c> column can't store, so a bad proof would read as a store outage.
+    /// </summary>
+    private static bool IsPrintableAscii(string value)
+    {
+        foreach (char c in value)
+        {
+            if (c < '!' || c > '~')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool FixedTimeEquals(string left, string right)

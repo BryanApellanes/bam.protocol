@@ -15,8 +15,10 @@ namespace Bam.Protocol;
 
 /// <summary>
 /// An EC P-256 public key as a JWK (RFC 7517, RFC 7518 §6.2): the form DPoP proofs and JWKS documents carry
-/// (bam.protocol#315). Only public P-256 keys exist as this type: <see cref="TryParse"/> refuses a private member, another
-/// curve, or a point that isn't on the curve.
+/// (bam.protocol#315). <see cref="TryParse"/>, <see cref="FromPem"/> and <see cref="FromKey"/> are the checked ways in: they
+/// refuse a private member, another curve, or a point that isn't on the curve. The record's constructor, <c>with</c> and
+/// JSON deserialization don't check, and <see cref="Thumbprint"/> hashes whatever members it holds, so build a key from
+/// untrusted input only through those three.
 /// </summary>
 /// <param name="Kty">Always <c>EC</c>.</param>
 /// <param name="Crv">Always <c>P-256</c>.</param>

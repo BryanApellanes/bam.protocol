@@ -48,6 +48,10 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
                     ["a member name doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"\\ud800\":1}", "{}"), new TestNonceStore()),
                     ["jwk.x doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"\\ud800\",\"y\":\"AA\"}}", "{}"), new TestNonceStore()),
                     ["jti doesn't decode"] = Verify(RawJws("{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\"}", "{\"jti\":\"\\ud800\",\"htm\":\"POST\"}"), new TestNonceStore()),
+                    ["jti with a NUL"] = Check(key, new ProofSpec { Jti = "a\u0000b" }),
+                    ["jti with a space"] = Check(key, new ProofSpec { Jti = "a b" }),
+                    ["jti not ASCII"] = Check(key, new ProofSpec { Jti = "caf\u00e9" }),
+                    ["access token not ASCII"] = Check(key, new ProofSpec { Ath = DpopProofVerifier.AccessTokenHash("caf?") }, accessToken: "caf\u00e9"),
                     ["store throws"] = Check(key, new ProofSpec(), store: new TestNonceStore { Throws = true }),
                 };
                 return results;
@@ -83,6 +87,10 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
             Expect(because, results, "a member name doesn't decode", DpopProofStatus.Malformed);
             Expect(because, results, "jwk.x doesn't decode", DpopProofStatus.Malformed);
             Expect(because, results, "jti doesn't decode", DpopProofStatus.Malformed);
+            Expect(because, results, "jti with a NUL", DpopProofStatus.Malformed);
+            Expect(because, results, "jti with a space", DpopProofStatus.Malformed);
+            Expect(because, results, "jti not ASCII", DpopProofStatus.Malformed);
+            Expect(because, results, "access token not ASCII", DpopProofStatus.AccessTokenHashMismatch);
             Expect(because, results, "store throws", DpopProofStatus.NonceStoreUnavailable);
         })
         .SoBeHappy()
