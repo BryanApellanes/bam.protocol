@@ -179,7 +179,7 @@ public static class Es256CompactJws
     /// True when every member name and string value under <paramref name="element"/> decodes. <see cref="JsonDocument"/>
     /// limits nesting to 64 levels, so the recursion is bounded.
     /// </summary>
-    private static bool Decodes(JsonElement element)
+    internal static bool Decodes(JsonElement element)
     {
         try
         {

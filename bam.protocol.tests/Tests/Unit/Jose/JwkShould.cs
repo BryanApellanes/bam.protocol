@@ -61,6 +61,8 @@ public class JwkShould : UnitTestMenuContainer
                 "[]",
                 $"{{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"\\ud800\",\"y\":\"{VectorY}\"}}",
                 $"{{\"kty\":\"\\ud800\",\"crv\":\"P-256\",\"x\":\"{VectorX}\",\"y\":\"{VectorY}\"}}",
+                $"{{\"\\ud800\":1,\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"{VectorX}\",\"y\":\"{VectorY}\"}}",
+                $"{{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"{VectorX}\",\"y\":\"{VectorY}\",\"ext\":[\"\\udc00\"]}}",
             },
             samples => samples.Count(sample => Parse(sample) is not null))
         .TheTest

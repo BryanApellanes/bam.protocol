@@ -94,7 +94,10 @@ public sealed record Jwk(string Kty, string Crv, string X, string Y)
     public static bool TryParse(JsonElement element, out Jwk? jwk)
     {
         jwk = null;
+        // Refuse names or strings that don't decode before reading any member: TryGetProperty itself can throw on an
+        // undecodable member name (bam.protocol#318 review).
         if (element.ValueKind != JsonValueKind.Object
+            || !Es256CompactJws.Decodes(element)
             || element.TryGetProperty("d", out JsonElement _)
             || StringOf(element, "kty") != EllipticCurve
             || StringOf(element, "crv") != CurveP256
