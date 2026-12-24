@@ -143,6 +143,39 @@ public class Es256CompactJwsShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseSignedTokensThatListCriticalExtensions()
+    {
+        When.A<EccPublicPrivateKeyPair>("verifies signed JWSs whose header lists an unknown crit extension or b64 (bam.protocol#318 review r2)",
+            () => new EccPublicPrivateKeyPair(),
+            keyPair =>
+            {
+                Dictionary<string, object> claims = new Dictionary<string, object> { ["sub"] = "alice" };
+                string plain = Es256CompactJws.Sign(new Dictionary<string, object> { ["alg"] = Es256CompactJws.Algorithm }, claims, JoseTestKit.PrivateKey(keyPair));
+                string unknown = Es256CompactJws.Sign(
+                    new Dictionary<string, object> { ["alg"] = Es256CompactJws.Algorithm, ["crit"] = new[] { "exp2" }, ["exp2"] = 1 },
+                    claims, JoseTestKit.PrivateKey(keyPair));
+                string b64 = Es256CompactJws.Sign(
+                    new Dictionary<string, object> { ["alg"] = Es256CompactJws.Algorithm, ["crit"] = new[] { "b64" }, ["b64"] = false },
+                    claims, JoseTestKit.PrivateKey(keyPair));
+                return new CritOutcome(
+                    Es256CompactJws.Verify(plain, JoseTestKit.PublicKey(keyPair)),
+                    Es256CompactJws.Verify(unknown, JoseTestKit.PublicKey(keyPair)),
+                    Es256CompactJws.Verify(b64, JoseTestKit.PublicKey(keyPair)),
+                    Es256CompactJws.TryParse(unknown, out CompactJws? _));
+            })
+        .TheTest
+        .ShouldPass<CritOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the same token without crit verifies", outcome.PlainVerifies);
+            because.ItsTrue("a token listing an unknown crit extension is refused", !outcome.UnknownCritVerifies);
+            because.ItsTrue("a token listing b64 is refused", !outcome.B64Verifies);
+            because.ItsTrue("and it doesn't parse", !outcome.UnknownCritParses);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseMalformedCompactSerializations()
     {
         When.A<string[]>("parses malformed JWS text (bam.protocol#315)",
@@ -156,6 +189,9 @@ public class Es256CompactJwsShould : UnitTestMenuContainer
                 Base64Url("{}") + "." + Base64Url("not json") + ".AA",
                 Base64Url("{\"alg\":\"\\ud800\"}") + "." + Base64Url("{}") + ".AA",
                 Base64Url("{}") + "." + Base64Url("{\"a\":[\"\\udc00\"]}") + ".AA",
+                Base64Url(InvalidUtf8("{\"alg\":\"ES", "256\"}")) + "." + Base64Url("{}") + ".AA",
+                Base64Url("{}") + "." + Base64Url(InvalidUtf8("{\"jti\":\"a", "b\"}")) + ".AA",
+                Base64Url("{\"alg\":\"ES256\",\"crit\":[\"exp2\"],\"exp2\":1}") + "." + Base64Url("{}") + ".AA",
                 new string('a', Es256CompactJws.MaxLength + 1),
             },
             samples => samples.Count(sample => Es256CompactJws.TryParse(sample, out CompactJws? _)))
@@ -170,10 +206,26 @@ public class Es256CompactJwsShould : UnitTestMenuContainer
 
     private static string Base64Url(string text)
     {
-        return Convert.ToBase64String(Encoding.UTF8.GetBytes(text)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        return Base64Url(Encoding.UTF8.GetBytes(text));
+    }
+
+    private static string Base64Url(byte[] bytes)
+    {
+        return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    /// <summary>
+    /// UTF-8 for <paramref name="before"/> and <paramref name="after"/> with a raw <c>0xFF</c> byte between them, which no
+    /// valid UTF-8 contains, so it reaches the decoder as bytes rather than as an escape.
+    /// </summary>
+    private static byte[] InvalidUtf8(string before, string after)
+    {
+        return Encoding.UTF8.GetBytes(before).Concat(new byte[] { 0xFF }).Concat(Encoding.UTF8.GetBytes(after)).ToArray();
     }
 
     private sealed record RoundTripOutcome(bool Verifies, int SignatureLength, string? Subject, bool VerifiesAsDer, bool OtherKeyVerifies, bool TamperedVerifies, bool NoneHeaderVerifies);
+
+    private sealed record CritOutcome(bool PlainVerifies, bool UnknownCritVerifies, bool B64Verifies, bool UnknownCritParses);
 
     private sealed record HeaderRuleOutcome(bool GoodVerifies, bool NoAlgVerifies, bool LowercaseVerifies, bool UndecodableVerifies, bool Threw);
 

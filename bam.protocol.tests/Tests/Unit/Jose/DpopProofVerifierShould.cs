@@ -53,6 +53,8 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
                     ["jti not ASCII"] = Check(key, new ProofSpec { Jti = "caf\u00e9" }),
                     ["access token not ASCII"] = Check(key, new ProofSpec { Ath = DpopProofVerifier.AccessTokenHash("caf?") }, accessToken: "caf\u00e9"),
                     ["store throws"] = Check(key, new ProofSpec(), store: new TestNonceStore { Throws = true }),
+                    ["unknown crit"] = Check(key, new ProofSpec { ExtraHeader = new Dictionary<string, object> { ["crit"] = new[] { "exp2" }, ["exp2"] = 1 } }),
+                    ["crit b64"] = Check(key, new ProofSpec { ExtraHeader = new Dictionary<string, object> { ["crit"] = new[] { "b64" }, ["b64"] = false } }),
                 };
                 return results;
             })
@@ -92,6 +94,8 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
             Expect(because, results, "jti not ASCII", DpopProofStatus.Malformed);
             Expect(because, results, "access token not ASCII", DpopProofStatus.AccessTokenHashMismatch);
             Expect(because, results, "store throws", DpopProofStatus.NonceStoreUnavailable);
+            Expect(because, results, "unknown crit", DpopProofStatus.Malformed);
+            Expect(because, results, "crit b64", DpopProofStatus.Malformed);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -126,6 +130,35 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
             because.ItsTrue($"and its jti is still free for a valid proof ({outcome.AfterRefusal})", outcome.AfterRefusal == DpopProofStatus.Valid);
             because.ItsTrue("the result names the key's thumbprint", outcome.JktReported);
             because.ItsTrue("jtis are claimed under dpop: and the key's thumbprint", outcome.ScopedByKey);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepEachJtiUntilItsProofExpires()
+    {
+        When.A<EccPublicPrivateKeyPair>("claims jtis for a fresh proof and one at the future-skew limit (bam.protocol#318 review r2)",
+            () => new EccPublicPrivateKeyPair(),
+            key =>
+            {
+                long now = JoseTestKit.Now.ToUnixTimeSeconds();
+                TestNonceStore store = new TestNonceStore();
+                DpopProofStatus fresh = Check(key, new ProofSpec(), store: store);
+                DpopProofStatus ahead = Check(key, new ProofSpec { Iat = now + 5 }, store: store);
+                return new ExpiryOutcome(fresh, ahead, store.Expiries.ToArray());
+            })
+        .TheTest
+        .ShouldPass<ExpiryOutcome>((because, outcome) =>
+        {
+            TimeSpan maxAge = new DpopProofOptions().MaxAge;
+            because.ItsTrue($"a fresh proof is accepted ({outcome.Fresh})", outcome.Fresh == DpopProofStatus.Valid);
+            because.ItsTrue($"a proof 5 s ahead, at the skew limit, is accepted ({outcome.Ahead})", outcome.Ahead == DpopProofStatus.Valid);
+            because.ItsTrue($"both jtis were claimed ({outcome.Expiries.Length})", outcome.Expiries.Length == 2);
+            because.ItsTrue("the fresh proof's jti is kept until iat + MaxAge",
+                outcome.Expiries.Length == 2 && outcome.Expiries[0] == JoseTestKit.Now + maxAge);
+            because.ItsTrue("the ahead proof's jti is kept until its own iat + MaxAge",
+                outcome.Expiries.Length == 2 && outcome.Expiries[1] == JoseTestKit.Now.AddSeconds(5) + maxAge);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -199,6 +232,8 @@ public class DpopProofVerifierShould : UnitTestMenuContainer
     {
         because.ItsTrue($"{name}: {expected} (was {results[name]})", results[name] == expected);
     }
+
+    private sealed record ExpiryOutcome(DpopProofStatus Fresh, DpopProofStatus Ahead, DateTimeOffset[] Expiries);
 
     private sealed record CancellationOutcome(DpopProofStatus StoreTimeoutStatus, bool StoreTimeoutKept, DpopProofStatus OutageStatus, bool OutageKept, bool CallerCancellationPropagated);
 

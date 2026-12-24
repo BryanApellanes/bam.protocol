@@ -57,7 +57,9 @@ public static class Es256CompactJws
     /// (no padding, no other alphabet) whose header and payload are JSON objects, anything longer than
     /// <see cref="MaxLength"/>, and JSON with a member name or string value that doesn't decode to valid UTF-16, such as
     /// an unpaired <c>\ud800</c> escape. Reading such a string would throw, turning a refusal into an error
-    /// (bam.protocol#318 review).
+    /// (bam.protocol#318 review). It also refuses a header with a <c>crit</c> member: RFC 7515 §4.1.11 makes a JWS
+    /// invalid when it lists an extension the recipient doesn't support, and this class supports none, so honoring
+    /// <c>crit</c> means refusing it (an extension such as RFC 7797's <c>b64</c> would change what the signature covers).
     /// </summary>
     /// <param name="jws">The compact JWS.</param>
     /// <param name="parsed">The parts, when the JWS is well formed.</param>
@@ -76,7 +78,8 @@ public static class Es256CompactJws
             || !AccountKeyText.TryBase64Url(parts[1], out byte[] payloadBytes)
             || !AccountKeyText.TryBase64Url(parts[2], out byte[] signature)
             || !TryObject(headerBytes, out JsonElement header)
-            || !TryObject(payloadBytes, out JsonElement payload))
+            || !TryObject(payloadBytes, out JsonElement payload)
+            || header.TryGetProperty("crit", out JsonElement _))
         {
             return false;
         }

@@ -25,6 +25,11 @@ internal sealed class ProofSpec
     public string? Ath { get; init; }
 
     public EccPublicPrivateKeyPair? HeaderKey { get; init; }
+
+    /// <summary>
+    /// Extra header members, such as <c>crit</c>.
+    /// </summary>
+    public Dictionary<string, object>? ExtraHeader { get; init; }
 }
 
 internal static class JoseTestKit
@@ -49,6 +54,11 @@ internal static class JoseTestKit
         }
 
         Dictionary<string, object> header = new Dictionary<string, object> { ["typ"] = spec.Typ, ["alg"] = spec.Alg, ["jwk"] = jwk };
+        foreach (KeyValuePair<string, object> member in spec.ExtraHeader ?? new Dictionary<string, object>())
+        {
+            header[member.Key] = member.Value;
+        }
+
         Dictionary<string, object> claims = new Dictionary<string, object>
         {
             ["htm"] = spec.Htm,
@@ -102,6 +112,11 @@ internal sealed class TestNonceStore : IRequestProofNonceStore
 
     public List<string> Scopes { get; } = new List<string>();
 
+    /// <summary>
+    /// The <c>expiresAt</c> of each claim, in order, so a test can check how long a <c>jti</c> is kept.
+    /// </summary>
+    public List<DateTimeOffset> Expiries { get; } = new List<DateTimeOffset>();
+
     public NonceClaimResult TryClaim(string scope, string nonce, DateTimeOffset expiresAt, DateTimeOffset now)
     {
         if (Throws)
@@ -120,6 +135,7 @@ internal sealed class TestNonceStore : IRequestProofNonceStore
         }
 
         Scopes.Add(scope);
+        Expiries.Add(expiresAt);
         return _used.Add(scope + "|" + nonce) ? NonceClaimResult.Claimed : NonceClaimResult.AlreadyUsed;
     }
 }
