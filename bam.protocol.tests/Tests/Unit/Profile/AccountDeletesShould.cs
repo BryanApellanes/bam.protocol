@@ -1,3 +1,4 @@
+using Bam.Data.Dynamic.Objects;
 using Bam.Data.Objects;
 using Bam.Encryption;
 using Bam.Protocol.Data;
@@ -7,6 +8,7 @@ using Bam.Protocol.Data.Links;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Tests.TestClasses;
+using Bam.Storage;
 using Bam.Test;
 
 namespace Bam.Protocol.Tests.Unit.Profile;
@@ -602,6 +604,235 @@ public class AccountDeletesShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void PurgeAHandlesArchivedKeySetsAndRetireTheirKeys()
+    {
+        RsaPublicPrivateKeyPair aliceKey = new RsaPublicPrivateKeyPair();
+        RsaPublicPrivateKeyPair aliceDuplicateKey = new RsaPublicPrivateKeyPair();
+        RsaPublicPrivateKeyPair bobKey = new RsaPublicPrivateKeyPair();
+        RsaPublicPrivateKeyPair bobDuplicateKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(PurgeAHandlesArchivedKeySetsAndRetireTheirKeys));
+
+        When.A<EncryptedProfileRepository>("deletes alice's key sets after the audit archived a duplicate of hers and of bob's (bam.protocol#314)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "alice", aliceKey.PublicKeyPem, baseline);
+                PlantKeySet(store.Repository, "alice", aliceDuplicateKey.PublicKeyPem, baseline.AddSeconds(1));
+                PlantKeySet(store.Repository, "bob", bobKey.PublicKeyPem, baseline);
+                PlantKeySet(store.Repository, "bob", bobDuplicateKey.PublicKeyPem, baseline.AddSeconds(1));
+                PublicKeySetRepairResult repair = store.Audit.Repair(store.Audit.FindDuplicates());
+
+                int deleted = profiles.DeletePublicKeySets("alice");
+                int repeat = profiles.DeletePublicKeySets("alice");
+                List<string> archivedHandles = ArchivedKeySetHandles(store);
+                // The audit keeps one row per handle and archives the other; take each archived row's key from its report.
+                string aliceArchivedKey = repair.Archived.Single(row => row.KeySetHandle == "alice").PublicRsaKey;
+                string bobArchivedKey = repair.Archived.Single(row => row.KeySetHandle == "bob").PublicRsaKey;
+                bool aliceDuplicateRefused = Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "erin", PublicRsaKey = aliceArchivedKey }));
+                bool bobDuplicateAllowed = !Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "frank", PublicRsaKey = bobArchivedKey }));
+                return new ArchivedKeySetsOutcome(repair.Archived.Count, deleted, repeat, archivedHandles,
+                    profiles.FindPublicKeySetByHandle("bob") != null, aliceDuplicateRefused, bobDuplicateAllowed);
+            })
+        .TheTest
+        .ShouldPass<ArchivedKeySetsOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the audit archived one duplicate per handle ({outcome.ArchivedByAudit})", outcome.ArchivedByAudit == 2);
+            because.ItsTrue($"alice's live row and archived row went ({outcome.Deleted})", outcome.Deleted == 2);
+            because.ItsTrue($"a repeat finds nothing ({outcome.Repeat})", outcome.Repeat == 0);
+            because.ItsTrue($"only bob's archived row is left ({string.Join(", ", outcome.ArchivedHandles)})", outcome.ArchivedHandles.SequenceEqual(new[] { "bob" }));
+            because.ItsTrue("bob's live key set is untouched", outcome.BobLiveKept);
+            because.ItsTrue("the key in alice's archived row is retired: refused under another handle", outcome.AliceDuplicateRefused);
+            because.ItsTrue("the key in bob's archived row isn't retired", outcome.BobDuplicateAllowed);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LeaveAKeyAnotherHandleStillHoldsUnretired()
+    {
+        RsaPublicPrivateKeyPair sharedKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(LeaveAKeyAnotherHandleStillHoldsUnretired));
+
+        When.A<EncryptedProfileRepository>("deletes alice whose archived row shares a key with bob's live row (bam.protocol#316 review)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                // A legacy store: bob and alice hold the same key, bob's row older; the audit keeps bob's and archives alice's.
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "bob", sharedKey.PublicKeyPem, baseline);
+                PlantKeySet(store.Repository, "alice", sharedKey.PublicKeyPem, baseline.AddSeconds(1));
+                PublicKeySetRepairResult repair = store.Audit.Repair(store.Audit.FindDuplicates());
+
+                int deleted = profiles.DeletePublicKeySets("alice");
+                int retiredAfterAlice = store.Repository.RetrieveAll<RetiredKeyData>().Count();
+
+                // bob rotates, keeping the shared key and adding an ECC key, signed with the shared key.
+                PublicKeySetData bobRotation = new PublicKeySetData
+                {
+                    KeySetHandle = "bob",
+                    PublicRsaKey = sharedKey.PublicKeyPem,
+                    PublicEccKey = new EccPublicPrivateKeyPair().PublicKeyPem,
+                };
+                bool bobRotated = !RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                bool refusedForCarol = RefusedAny(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "carol", PublicRsaKey = sharedKey.PublicKeyPem }));
+
+                profiles.DeletePublicKeySets("bob");
+                bool retiredAfterBob = Refused(() => profiles.SavePublicKeySet(new PublicKeySetData { KeySetHandle = "dan", PublicRsaKey = sharedKey.PublicKeyPem }));
+                return new SharedKeyOutcome(repair.Archived.Count(row => row.KeySetHandle == "alice"), deleted, retiredAfterAlice, bobRotated, refusedForCarol, retiredAfterBob);
+            })
+        .TheTest
+        .ShouldPass<SharedKeyOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the audit archived alice's row ({outcome.AliceArchived})", outcome.AliceArchived == 1);
+            because.ItsTrue($"alice's archived row went ({outcome.Deleted})", outcome.Deleted == 1);
+            because.ItsTrue($"deleting alice retired nothing bob still holds ({outcome.RetiredAfterAlice})", outcome.RetiredAfterAlice == 0);
+            because.ItsTrue("bob can still rotate, keeping the shared key", outcome.BobRotated);
+            because.ItsTrue("the shared key is still refused under a third handle while bob holds it", outcome.RefusedForCarol);
+            because.ItsTrue("after bob is deleted too, the key is retired", outcome.RetiredAfterBob);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LeaveALiveSharedKeyUnretiredWithoutAnAudit()
+    {
+        RsaPublicPrivateKeyPair sharedKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(LeaveALiveSharedKeyUnretiredWithoutAnAudit));
+
+        When.A<EncryptedProfileRepository>("deletes alice whose live row shares a key with bob's, before any audit (bam.protocol#316 review, round 2)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "bob", sharedKey.PublicKeyPem, baseline);
+                PlantKeySet(store.Repository, "alice", sharedKey.PublicKeyPem, baseline.AddSeconds(1));
+
+                int deleted = profiles.DeletePublicKeySets("alice");
+                int retired = store.Repository.RetrieveAll<RetiredKeyData>().Count();
+                PublicKeySetData bobRotation = new PublicKeySetData
+                {
+                    KeySetHandle = "bob",
+                    PublicRsaKey = sharedKey.PublicKeyPem,
+                    PublicEccKey = new EccPublicPrivateKeyPair().PublicKeyPem,
+                };
+                bool bobRotated = !RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                return new LiveSharedKeyOutcome(deleted, retired, bobRotated);
+            })
+        .TheTest
+        .ShouldPass<LiveSharedKeyOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"alice's live row went ({outcome.Deleted})", outcome.Deleted == 1);
+            because.ItsTrue($"nothing bob holds was retired ({outcome.Retired})", outcome.Retired == 0);
+            because.ItsTrue("bob can still rotate, keeping the shared key", outcome.BobRotated);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepARevokedSharedKeyRefusedAfterTheRevokingHandleIsDeleted()
+    {
+        RsaPublicPrivateKeyPair sharedKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(KeepARevokedSharedKeyRefusedAfterTheRevokingHandleIsDeleted));
+
+        When.A<EncryptedProfileRepository>("deletes alice whose revoked row holds a key bob's active row still has (bam.protocol#316 review, round 2)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "bob", sharedKey.PublicKeyPem, baseline);
+                PublicKeySetData aliceRevoked = PlantKeySet(store.Repository, "alice", sharedKey.PublicKeyPem, baseline.AddSeconds(1));
+                aliceRevoked.RevokedUtc = baseline.AddSeconds(2);
+                store.Repository.Update(aliceRevoked);
+
+                PublicKeySetData bobRotation = new PublicKeySetData
+                {
+                    KeySetHandle = "bob",
+                    PublicRsaKey = sharedKey.PublicKeyPem,
+                    PublicEccKey = new EccPublicPrivateKeyPair().PublicKeyPem,
+                };
+                bool refusedBefore = RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                profiles.DeletePublicKeySets("alice");
+                bool refusedAfter = RefusedAny(() => profiles.RotatePublicKeySet(bobRotation, PublicKeySetRegistrarShould.SignRotation(sharedKey, sharedKey.PublicKeyPem, bobRotation)));
+                return new RevokedSharedKeyOutcome(refusedBefore, refusedAfter, store.Repository.RetrieveAll<RetiredKeyData>().Count());
+            })
+        .TheTest
+        .ShouldPass<RevokedSharedKeyOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("bob's rotation keeping the revoked key is refused before the delete", outcome.RefusedBefore);
+            because.ItsTrue("and still refused after alice is deleted", outcome.RefusedAfter);
+            because.ItsTrue($"the revoked row's key was retired ({outcome.Retired})", outcome.Retired == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void StopWhenAnArchivedKeySetCanNotBeRead()
+    {
+        RsaPublicPrivateKeyPair aliceKey = new RsaPublicPrivateKeyPair();
+        PurgingStore store = PurgingStore.Create(nameof(StopWhenAnArchivedKeySetCanNotBeRead));
+
+        When.A<EncryptedProfileRepository>("refuses to report a key-set delete done while an archived row can't be read (bam.protocol#314)",
+            () => store.Profiles,
+            (profiles) =>
+            {
+                DateTime baseline = DateTime.UtcNow;
+                PlantKeySet(store.Repository, "alice", aliceKey.PublicKeyPem, baseline);
+                PlantKeySet(store.Repository, "alice", new RsaPublicPrivateKeyPair().PublicKeyPem, baseline.AddSeconds(1));
+                store.Audit.Repair(store.Audit.FindDuplicates());
+                string archived = Directory.GetDirectories(ArchivePaths.GetTypeDirectory(store.RootPath, typeof(PublicKeySetData))).Single();
+                File.WriteAllText(Path.Combine(archived, nameof(PublicKeySetData.KeySetHandle), "1", "dat"), new string('0', 64));
+
+                string? refusal = null;
+                try
+                {
+                    profiles.DeletePublicKeySets("alice");
+                }
+                catch (InvalidOperationException ex)
+                {
+                    refusal = ex.Message;
+                }
+
+                return new UnreadableArchiveOutcome(refusal, Directory.Exists(archived));
+            })
+        .TheTest
+        .ShouldPass<UnreadableArchiveOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the delete throws, naming the unreadable row ({outcome.Refusal})", outcome.Refusal is not null && outcome.Refusal.Contains("couldn't be read"));
+            because.ItsTrue("the unreadable archived row is kept for an operator", outcome.ArchiveKept);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static PublicKeySetData PlantKeySet(ObjectDataRepository repository, string handle, string rsaPem, DateTime created)
+    {
+        return repository.Create(new PublicKeySetData
+        {
+            KeySetHandle = handle,
+            PublicRsaKey = rsaPem,
+            Created = created,
+            Uuid = Guid.NewGuid().ToString(),
+            Cuid = Bam.Cuid.Generate()
+        });
+    }
+
+    private static List<string> ArchivedKeySetHandles(PurgingStore store)
+    {
+        List<string> handles = new List<string>();
+        store.Purger.PurgeAsync<PublicKeySetData>(row =>
+        {
+            handles.Add(row.KeySetHandle);
+            return false;
+        }).GetAwaiter().GetResult();
+        return handles;
+    }
+
     private static void RecordEverything(EncryptedProfileRepository profiles, string handle)
     {
         profiles.SavePerson(new PersonData { Handle = handle, FirstName = handle });
@@ -622,6 +853,84 @@ public class AccountDeletesShould : UnitTestMenuContainer
             profiles.DeleteAgents(handle + "-agent"),
             profiles.DeleteAgentCertificates(handle),
             profiles.DeletePublicKeySets(handle));
+    }
+
+    /// <summary>
+    /// A profile store whose repository can purge its archive, with the audit that archives duplicates into it.
+    /// </summary>
+    private sealed class PurgingStore
+    {
+        public required string RootPath { get; init; }
+
+        public required ObjectDataRepository Repository { get; init; }
+
+        public required IObjectDataArchivePurger Purger { get; init; }
+
+        public required PublicKeySetAudit Audit { get; init; }
+
+        public required EncryptedProfileRepository Profiles { get; init; }
+
+        public static PurgingStore Create(string testName)
+        {
+            string rootPath = Path.GetFullPath($"./.bam/tests/{testName}");
+            if (Directory.Exists(rootPath))
+            {
+                Directory.Delete(rootPath, true);
+            }
+
+            AesKey aesKey = new AesKey();
+            ICompositeKeyCalculator compositeKeyCalculator = new CompositeKeyCalculator();
+            IObjectDataFactory factory = new ObjectDataFactory(new ObjectDataLocatorFactory(new ObjectDataIdentityCalculator()), new JsonObjectDataEncoder());
+            IObjectDataStorageManager storageManager = new EncryptedFsObjectDataStorageManager(new RootStorageHolder(rootPath), factory, new AesEncryptor(aesKey), new AesDecryptor(aesKey));
+            IObjectDataReader reader = new ObjectDataReader(storageManager);
+            IObjectDataIndexer indexer = new ObjectDataIndexer(storageManager, compositeKeyCalculator);
+            IObjectDataSearchIndexer searchIndexer = new ObjectDataSearchIndexer(storageManager, indexer);
+            IObjectDataArchiver archiver = new ObjectDataArchiver(factory, storageManager, compositeKeyCalculator);
+            ObjectDataRepository repository = new ObjectDataRepository(factory, new ObjectDataWriter(factory, storageManager), indexer,
+                new ObjectDataDeleter(factory, storageManager, compositeKeyCalculator), archiver, reader,
+                new ObjectDataSearcher(searchIndexer, reader, indexer), searchIndexer, compositeKeyCalculator);
+            IObjectDataArchivePurger purger = new ObjectDataArchivePurger(factory, storageManager);
+            EncryptedProfileRepository profiles = new EncryptedProfileRepository(repository,
+                new PublicKeySetRegistrar(repository, KeySetRotationProofChain.Default()),
+                new KeySetRevocation(repository, new RsaRevocationAuthority(new RsaSignatureProvider(), new StaticAdminPublicKeySource(null))),
+                new PublicKeySetResolver(repository),
+                purger);
+            return new PurgingStore
+            {
+                RootPath = rootPath,
+                Repository = repository,
+                Purger = purger,
+                Audit = new PublicKeySetAudit(repository, archiver, searchIndexer),
+                Profiles = profiles
+            };
+        }
+    }
+
+    private sealed record ArchivedKeySetsOutcome(int ArchivedByAudit, int Deleted, int Repeat, List<string> ArchivedHandles, bool BobLiveKept, bool AliceDuplicateRefused, bool BobDuplicateAllowed);
+
+    private sealed record UnreadableArchiveOutcome(string? Refusal, bool ArchiveKept);
+
+    private sealed record LiveSharedKeyOutcome(int Deleted, int Retired, bool BobRotated);
+
+    private sealed record RevokedSharedKeyOutcome(bool RefusedBefore, bool RefusedAfter, int Retired);
+
+    private sealed record SharedKeyOutcome(int AliceArchived, int Deleted, int RetiredAfterAlice, bool BobRotated, bool RefusedForCarol, bool RetiredAfterBob);
+
+    /// <summary>
+    /// True when registration or rotation refuses the key for any reason: retired, revoked, or held by another handle.
+    /// </summary>
+    private static bool RefusedAny(Action present)
+    {
+        try
+        {
+            present();
+            return false;
+        }
+        catch (KeySetRegistrationException)
+        {
+            // RevokedKeyMaterialException and PublicKeySetKeyMaterialConflictException both derive from it.
+            return true;
+        }
     }
 
     private static bool Refused(Action present)
