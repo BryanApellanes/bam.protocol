@@ -63,6 +63,8 @@ public class DpopProofSignerShould : UnitTestMenuContainer
                 ["a P-384 key"] = DpopProofSigner.FromPkcs8(B64(p384.ExportPkcs8PrivateKey())) is null,
                 ["a key with bytes after it"] = DpopProofSigner.FromPkcs8(B64(valid.Concat(new byte[] { 0 }).ToArray())) is null,
                 ["too long"] = DpopProofSigner.FromPkcs8(new string('A', DpopProofSigner.MaxEncodedKeyLength + 1)) is null,
+                ["an unknown curve OID"] = RefusedWithoutThrowing(B64(UnknownCurve(valid))),
+                ["explicit curve parameters"] = RefusedWithoutThrowing(ExplicitCurveKey()),
             };
             return new KeyOutcome(original.Thumbprint, read?.Thumbprint, proof, refused);
         })
@@ -79,25 +81,112 @@ public class DpopProofSignerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
-    public void RefuseARelativeUri()
+    public void RefuseTargetsNoServerWouldAccept()
     {
-        When.A<string>("asks for a proof with a relative URI (bam.protocol#320)", () => "/oauth/token", (path) =>
+        When.A<string>("asks for proofs with a relative URI, a non-HTTP URI and a blank method (bam.protocol#320)", () => "targets", (_) =>
         {
             using DpopProofSigner signer = DpopProofSigner.Create();
-            try
+            Dictionary<string, bool> thrown = new Dictionary<string, bool>(StringComparer.Ordinal)
             {
-                signer.Proof("POST", new Uri(path, UriKind.Relative), JoseTestKit.Now);
-                return false;
-            }
-            catch (ArgumentException)
-            {
-                return true;
-            }
+                ["relative"] = Throws(() => signer.Proof("POST", new Uri("/oauth/token", UriKind.Relative), JoseTestKit.Now)),
+                ["file"] = Throws(() => signer.Proof("POST", new Uri("file:///c:/x"), JoseTestKit.Now)),
+                ["ftp"] = Throws(() => signer.Proof("POST", new Uri("ftp://test.whoiam.is/oauth/token"), JoseTestKit.Now)),
+                ["blank method"] = Throws(() => signer.Proof("  ", TokenEndpoint, JoseTestKit.Now)),
+            };
+            return thrown;
         })
         .TheTest
-        .ShouldPass<bool>((because, refused) => because.ItsTrue("it throws rather than signing a proof no server would accept", refused))
+        .ShouldPass<Dictionary<string, bool>>((because, thrown) =>
+        {
+            List<string> signed = thrown.Where(pair => !pair.Value).Select(pair => pair.Key).ToList();
+            because.ItsTrue($"each throws rather than signing a proof no server would accept (signed: {string.Join(", ", signed)})", signed.Count == 0);
+        })
         .SoBeHappy()
         .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepUserInfoOutAndWriteTheHostAsAServerSeesIt()
+    {
+        When.A<string>("signs proofs for a URI with user info and for an internationalized host (bam.protocol#320)", () => "hosts", (_) =>
+        {
+            using DpopProofSigner signer = DpopProofSigner.Create();
+            string withUser = signer.Proof("POST", new Uri("https://user:secret@test.whoiam.is/oauth/token?q=1#f"), JoseTestKit.Now);
+            string idn = signer.Proof("POST", new Uri("https://b\u00fccher.example/oauth/token"), JoseTestKit.Now);
+            Es256CompactJws.TryParse(withUser, out CompactJws? withUserJws);
+            Es256CompactJws.TryParse(idn, out CompactJws? idnJws);
+            DpopProofResult userVerified = Verify(withUser, "POST", TokenEndpoint, null);
+            DpopProofResult idnVerified = Verify(idn, "POST", new Uri("https://xn--bcher-kva.example/oauth/token"), null);
+            return new HostOutcome(withUserJws!.PayloadString("htu"), idnJws!.PayloadString("htu"), userVerified, idnVerified);
+        })
+        .TheTest
+        .ShouldPass<HostOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"user info is left out of htu ({outcome.UserHtu})", outcome.UserHtu == TokenEndpoint.ToString());
+            because.ItsTrue($"and the proof verifies against the plain endpoint ({outcome.UserVerified.Status})", outcome.UserVerified.IsValid);
+            because.ItsTrue($"an internationalized host is written in punycode ({outcome.IdnHtu})", outcome.IdnHtu == "https://xn--bcher-kva.example/oauth/token");
+            because.ItsTrue($"so it verifies against the request a server sees ({outcome.IdnVerified.Status})", outcome.IdnVerified.IsValid);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static bool Throws(Action action)
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Returns true only when <see cref="DpopProofSigner.FromPkcs8"/> returns null; an exception counts as not refused.
+    /// </summary>
+    private static bool RefusedWithoutThrowing(string encoded)
+    {
+        try
+        {
+            using DpopProofSigner? read = DpopProofSigner.FromPkcs8(encoded);
+            return read is null;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The same key with its curve OID (1.2.840.10045.3.1.7) changed to one no platform knows.
+    /// </summary>
+    private static byte[] UnknownCurve(byte[] pkcs8)
+    {
+        byte[] p256 = { 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
+        byte[] copy = (byte[])pkcs8.Clone();
+        for (int i = 0; i <= copy.Length - p256.Length; i++)
+        {
+            if (copy.AsSpan(i, p256.Length).SequenceEqual(p256))
+            {
+                copy[i + p256.Length - 1] = 0x63;
+                return copy;
+            }
+        }
+
+        throw new InvalidOperationException("the P-256 OID wasn't found in the key");
+    }
+
+    /// <summary>
+    /// A P-256 key written with explicit curve parameters, so its curve has no OID.
+    /// </summary>
+    private static string ExplicitCurveKey()
+    {
+        using ECDsa named = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa explicitKey = ECDsa.Create(named.ExportExplicitParameters(true));
+        return B64(explicitKey.ExportPkcs8PrivateKey());
     }
 
     private static string B64(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -108,6 +197,8 @@ public class DpopProofSignerShould : UnitTestMenuContainer
     }
 
     private sealed record ProofOutcome(string Thumbprint, DpopProofResult Token, DpopProofResult UserInfo, DpopProofResult OtherToken, CompactJws TokenJws, CompactJws UserInfoJws, CompactJws AnotherJws);
+
+    private sealed record HostOutcome(string? UserHtu, string? IdnHtu, DpopProofResult UserVerified, DpopProofResult IdnVerified);
 
     private sealed record KeyOutcome(string Thumbprint, string? ReadThumbprint, DpopProofResult Proof, Dictionary<string, bool> Refused);
 }

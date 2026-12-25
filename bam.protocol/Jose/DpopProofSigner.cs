@@ -44,7 +44,7 @@ public sealed class DpopProofSigner : IDisposable
 
     /// <summary>Reads a key written by <see cref="ToPkcs8"/>.</summary>
     /// <param name="encoded">The base64url PKCS#8 private key.</param>
-    /// <returns>The signer, or null when it isn't a P-256 private key.</returns>
+    /// <returns>The signer, or null when it isn't a P-256 private key on the named curve, whatever went wrong reading it.</returns>
     public static DpopProofSigner? FromPkcs8(string? encoded)
     {
         if (string.IsNullOrEmpty(encoded) || encoded.Length > MaxEncodedKeyLength || !AccountKeyText.TryBase64Url(encoded, out byte[] bytes))
@@ -56,7 +56,7 @@ public sealed class DpopProofSigner : IDisposable
         try
         {
             key.ImportPkcs8PrivateKey(bytes, out int read);
-            if (read != bytes.Length || key.ExportParameters(false).Curve.Oid.Value != ECCurve.NamedCurves.nistP256.Oid.Value)
+            if (read != bytes.Length || !IsNamedP256(key.ExportParameters(false).Curve))
             {
                 key.Dispose();
                 return null;
@@ -64,8 +64,9 @@ public sealed class DpopProofSigner : IDisposable
 
             return new DpopProofSigner(key);
         }
-        catch (CryptographicException)
+        catch (Exception reading) when (reading is CryptographicException or PlatformNotSupportedException)
         {
+            // An unknown curve OID throws PlatformNotSupportedException on Linux and CryptographicException on Windows.
             key.Dispose();
             return null;
         }
@@ -80,18 +81,19 @@ public sealed class DpopProofSigner : IDisposable
 
     /// <summary>Makes a proof for one request.</summary>
     /// <param name="method">The request's method, such as <c>POST</c>.</param>
-    /// <param name="uri">The request's URI; its query and fragment are left out, as RFC 9449 section 4.2 asks.</param>
+    /// <param name="uri">The request's absolute http or https URI.  <c>htu</c> keeps only its scheme, host (in its ASCII
+    /// form), port and path: the query and fragment are left out, as RFC 9449 section 4.2 asks, and so is any user info.</param>
     /// <param name="now">The time to stamp; it's written in whole seconds, since a provider may refuse a fractional <c>iat</c>.</param>
     /// <param name="accessToken">The access token the request presents, for <c>ath</c>; null at the token endpoint.</param>
     /// <param name="nonce">The server's DPoP nonce, when it asked for one (<c>use_dpop_nonce</c> and the <c>DPoP-Nonce</c> header).</param>
     /// <returns>The compact JWS proof, for the request's <c>DPoP</c> header.</returns>
     public string Proof(string method, Uri uri, DateTimeOffset now, string? accessToken = null, string? nonce = null)
     {
-        ArgumentException.ThrowIfNullOrEmpty(method);
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
         ArgumentNullException.ThrowIfNull(uri);
-        if (!uri.IsAbsoluteUri)
+        if (!uri.IsAbsoluteUri || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
         {
-            throw new ArgumentException("A DPoP proof needs the request's absolute URI.", nameof(uri));
+            throw new ArgumentException("A DPoP proof needs the request's absolute http or https URI.", nameof(uri));
         }
 
         Dictionary<string, object> jwk = new Dictionary<string, object>();
@@ -104,7 +106,7 @@ public sealed class DpopProofSigner : IDisposable
         Dictionary<string, object> claims = new Dictionary<string, object>
         {
             ["htm"] = method,
-            ["htu"] = uri.GetLeftPart(UriPartial.Path),
+            ["htu"] = Target(uri),
             ["iat"] = now.ToUnixTimeSeconds(),
             ["jti"] = AccountKeyText.Base64Url(RandomNumberGenerator.GetBytes(16)),
         };
@@ -119,6 +121,22 @@ public sealed class DpopProofSigner : IDisposable
         }
 
         return Es256CompactJws.Sign(header, claims, _key.ExportPkcs8PrivateKeyPem().PemToKey());
+    }
+
+    /// <summary>
+    /// The proof's <c>htu</c>: what <see cref="DpopProofVerifier"/> compares, with the host as a server reads it from the
+    /// <c>Host</c> header (punycode for an internationalized name) and no user info, so a password in the URI never
+    /// reaches the <c>DPoP</c> header.
+    /// </summary>
+    private static string Target(Uri uri)
+    {
+        UriBuilder ascii = new UriBuilder(uri) { Host = uri.IdnHost, UserName = string.Empty, Password = string.Empty, Query = string.Empty, Fragment = string.Empty };
+        return ascii.Uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+    }
+
+    private static bool IsNamedP256(ECCurve curve)
+    {
+        return curve.IsNamed && curve.Oid?.Value == ECCurve.NamedCurves.nistP256.Oid.Value;
     }
 
     /// <inheritdoc />
