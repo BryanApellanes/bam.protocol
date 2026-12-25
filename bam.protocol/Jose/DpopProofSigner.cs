@@ -87,6 +87,9 @@ public sealed class DpopProofSigner : IDisposable
     /// <param name="accessToken">The access token the request presents, for <c>ath</c>; null at the token endpoint.</param>
     /// <param name="nonce">The server's DPoP nonce, when it asked for one (<c>use_dpop_nonce</c> and the <c>DPoP-Nonce</c> header).</param>
     /// <returns>The compact JWS proof, for the request's <c>DPoP</c> header.</returns>
+    /// <exception cref="ArgumentException"><paramref name="method"/> is empty or white space, or <paramref name="uri"/> isn't an
+    /// absolute http or https URI.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="method"/> or <paramref name="uri"/> is null.</exception>
     public string Proof(string method, Uri uri, DateTimeOffset now, string? accessToken = null, string? nonce = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
@@ -125,12 +128,13 @@ public sealed class DpopProofSigner : IDisposable
 
     /// <summary>
     /// The proof's <c>htu</c>: what <see cref="DpopProofVerifier"/> compares, with the host as a server reads it from the
-    /// <c>Host</c> header (punycode for an internationalized name).  The components it asks for leave out user info, so a password in the URI never
-    /// reaches the <c>DPoP</c> header.
+    /// <c>Host</c> header (punycode for an internationalized name).  User info is cleared before the builder rebuilds the URI, since
+    /// <see cref="UriBuilder"/> can't write a password without a user name (bam.protocol#322), and the components asked for leave it out
+    /// besides, so a password in the URI never reaches the <c>DPoP</c> header.
     /// </summary>
     private static string Target(Uri uri)
     {
-        UriBuilder ascii = new UriBuilder(uri) { Host = uri.IdnHost };
+        UriBuilder ascii = new UriBuilder(uri) { Host = uri.IdnHost, UserName = string.Empty, Password = string.Empty };
         return ascii.Uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
     }
 

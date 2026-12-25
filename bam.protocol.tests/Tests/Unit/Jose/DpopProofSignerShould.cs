@@ -108,22 +108,25 @@ public class DpopProofSignerShould : UnitTestMenuContainer
     [UnitTest]
     public void KeepUserInfoOutAndWriteTheHostAsAServerSeesIt()
     {
-        When.A<string>("signs proofs for a URI with user info and for an internationalized host (bam.protocol#320)", () => "hosts", (_) =>
+        When.A<string>("signs proofs for a URI with user info, one with only a password, and an internationalized host (bam.protocol#320, #322)", () => "hosts", (_) =>
         {
             using DpopProofSigner signer = DpopProofSigner.Create();
             string withUser = signer.Proof("POST", new Uri("https://user:secret@test.whoiam.is/oauth/token?q=1#f"), JoseTestKit.Now);
             string idn = signer.Proof("POST", new Uri("https://b\u00fccher.example/oauth/token"), JoseTestKit.Now);
+            string passwordOnly = signer.Proof("POST", new Uri("https://:secret@test.whoiam.is/oauth/token"), JoseTestKit.Now);
             Es256CompactJws.TryParse(withUser, out CompactJws? withUserJws);
+            Es256CompactJws.TryParse(passwordOnly, out CompactJws? passwordOnlyJws);
             Es256CompactJws.TryParse(idn, out CompactJws? idnJws);
             DpopProofResult userVerified = Verify(withUser, "POST", TokenEndpoint, null);
             DpopProofResult idnVerified = Verify(idn, "POST", new Uri("https://xn--bcher-kva.example/oauth/token"), null);
-            return new HostOutcome(withUserJws!.PayloadString("htu"), idnJws!.PayloadString("htu"), userVerified, idnVerified);
+            return new HostOutcome(withUserJws!.PayloadString("htu"), idnJws!.PayloadString("htu"), userVerified, idnVerified, passwordOnlyJws!.PayloadString("htu"));
         })
         .TheTest
         .ShouldPass<HostOutcome>((because, outcome) =>
         {
             because.ItsTrue($"user info is left out of htu ({outcome.UserHtu})", outcome.UserHtu == TokenEndpoint.ToString());
             because.ItsTrue($"and the proof verifies against the plain endpoint ({outcome.UserVerified.Status})", outcome.UserVerified.IsValid);
+            because.ItsTrue($"a password with no user name is left out too, rather than throwing ({outcome.PasswordOnlyHtu})", outcome.PasswordOnlyHtu == TokenEndpoint.ToString());
             because.ItsTrue($"an internationalized host is written in punycode ({outcome.IdnHtu})", outcome.IdnHtu == "https://xn--bcher-kva.example/oauth/token");
             because.ItsTrue($"so it verifies against the request a server sees ({outcome.IdnVerified.Status})", outcome.IdnVerified.IsValid);
         })
@@ -198,7 +201,7 @@ public class DpopProofSignerShould : UnitTestMenuContainer
 
     private sealed record ProofOutcome(string Thumbprint, DpopProofResult Token, DpopProofResult UserInfo, DpopProofResult OtherToken, CompactJws TokenJws, CompactJws UserInfoJws, CompactJws AnotherJws);
 
-    private sealed record HostOutcome(string? UserHtu, string? IdnHtu, DpopProofResult UserVerified, DpopProofResult IdnVerified);
+    private sealed record HostOutcome(string? UserHtu, string? IdnHtu, DpopProofResult UserVerified, DpopProofResult IdnVerified, string? PasswordOnlyHtu);
 
     private sealed record KeyOutcome(string Thumbprint, string? ReadThumbprint, DpopProofResult Proof, Dictionary<string, bool> Refused);
 }
