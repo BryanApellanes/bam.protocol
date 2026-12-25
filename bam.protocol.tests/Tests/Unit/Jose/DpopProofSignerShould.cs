@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using Bam.Protocol.Accounts;
 using Bam.Test;
 
 namespace Bam.Protocol.Tests.Unit.Jose;
@@ -60,9 +59,9 @@ public class DpopProofSignerShould : UnitTestMenuContainer
                 ["null"] = DpopProofSigner.FromPkcs8(null) is null,
                 ["empty"] = DpopProofSigner.FromPkcs8(string.Empty) is null,
                 ["not base64url"] = DpopProofSigner.FromPkcs8("not+base64/url=") is null,
-                ["not a key"] = DpopProofSigner.FromPkcs8(AccountKeyText.Base64Url(new byte[] { 1, 2, 3, 4 })) is null,
-                ["a P-384 key"] = DpopProofSigner.FromPkcs8(AccountKeyText.Base64Url(p384.ExportPkcs8PrivateKey())) is null,
-                ["a key with bytes after it"] = DpopProofSigner.FromPkcs8(AccountKeyText.Base64Url(valid.Concat(new byte[] { 0 }).ToArray())) is null,
+                ["not a key"] = DpopProofSigner.FromPkcs8(B64(new byte[] { 1, 2, 3, 4 })) is null,
+                ["a P-384 key"] = DpopProofSigner.FromPkcs8(B64(p384.ExportPkcs8PrivateKey())) is null,
+                ["a key with bytes after it"] = DpopProofSigner.FromPkcs8(B64(valid.Concat(new byte[] { 0 }).ToArray())) is null,
                 ["too long"] = DpopProofSigner.FromPkcs8(new string('A', DpopProofSigner.MaxEncodedKeyLength + 1)) is null,
             };
             return new KeyOutcome(original.Thumbprint, read?.Thumbprint, proof, refused);
@@ -100,6 +99,8 @@ public class DpopProofSignerShould : UnitTestMenuContainer
         .SoBeHappy()
         .UnlessItFailed();
     }
+
+    private static string B64(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private static DpopProofResult Verify(string proof, string method, Uri uri, string? accessToken)
     {
