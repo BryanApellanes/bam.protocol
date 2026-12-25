@@ -125,12 +125,12 @@ public sealed class DpopProofSigner : IDisposable
 
     /// <summary>
     /// The proof's <c>htu</c>: what <see cref="DpopProofVerifier"/> compares, with the host as a server reads it from the
-    /// <c>Host</c> header (punycode for an internationalized name) and no user info, so a password in the URI never
+    /// <c>Host</c> header (punycode for an internationalized name).  The components it asks for leave out user info, so a password in the URI never
     /// reaches the <c>DPoP</c> header.
     /// </summary>
     private static string Target(Uri uri)
     {
-        UriBuilder ascii = new UriBuilder(uri) { Host = uri.IdnHost, UserName = string.Empty, Password = string.Empty, Query = string.Empty, Fragment = string.Empty };
+        UriBuilder ascii = new UriBuilder(uri) { Host = uri.IdnHost };
         return ascii.Uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
     }
 
