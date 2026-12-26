@@ -17,6 +17,7 @@
       <ProjectReference Include="..\bam.protocol.client\bam.protocol.client.csproj" />
       <ProjectReference Include="..\bam.protocol.server\bam.protocol.server.csproj" />
       <ProjectReference Include="..\bam.protocol\bam.protocol.csproj" />
+      <ProjectReference Include="..\bam.protocol.accounts\bam.protocol.accounts.csproj" />
     </ItemGroup>
 
     <ItemGroup>
