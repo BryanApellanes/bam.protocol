@@ -642,6 +642,53 @@ public class AccessDirectoryShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void RefuseAStrangersStatementAfterTheOwnersInALogLoadedInOnePass()
+    {
+        When.A<AccessDirectoryShould>("loads a log where the owner creates a group, then a key outside 'owner' signs a statement adding itself to 'owner'", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner stranger = new TestSigner("mallory");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("team", "owner", "team"), owner);
+            byte[] strangers = log.Sign(AccessChange.AddMember("owner", stranger.Actor), stranger);
+            List<byte[]> envelopes = log.Log.Envelopes.Append(strangers).ToList();
+            return AccessLogBuilder.Describe(AccessStatementLog.Load(envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint));
+        })
+        .TheTest
+        .ShouldPass<string>((because, outcome) =>
+        {
+            because.ItsTrue($"the stranger's statement is refused even right after one the owner signed ({outcome})", outcome == "NotAManager@2");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LowerAGrantWhenTheSameGroupIsGrantedLessOnTheSameResource()
+    {
+        When.A<AccessDirectoryShould>("grants a group Write on a resource, keeps that directory, then grants the same group Read on the same resource", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner member = new TestSigner("sam");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("team", "owner", "team"), owner)
+                .Must(AccessChange.AddMember("team", member.Actor), owner)
+                .Must(AccessChange.Grant("team", Service, BamAccess.Write), owner);
+            AccessDirectory before = log.Directory;
+            log.Must(AccessChange.Grant("team", Service, BamAccess.Read), owner);
+            return new LoweredGrantOutcome(log.Directory.LevelFor(new[] { member.Actor }, Service), before.LevelFor(new[] { member.Actor }, Service));
+        })
+        .TheTest
+        .ShouldPass<LoweredGrantOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the lowered grant replaces the old one ({outcome.After})", outcome.After == BamAccess.Read);
+            because.ItsTrue($"a directory held from before the change keeps its own level ({outcome.Before})", outcome.Before == BamAccess.Write);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void CheckAGrantAgainstEachAncestorOnce()
     {
         When.A<AccessDirectoryShould>("puts the owner's key in 100 groups, grants each on a long resource, then times one more grant by counting lookups", () => this, _ =>
@@ -713,6 +760,8 @@ public class AccessDirectoryShould : UnitTestMenuContainer
         Org.BouncyCastle.Math.BigInteger n = new Org.BouncyCastle.Math.BigInteger(order.ToString());
         return new Org.BouncyCastle.Asn1.DerSequence(new Org.BouncyCastle.Asn1.DerInteger(r), new Org.BouncyCastle.Asn1.DerInteger(n.Subtract(s))).GetEncoded();
     }
+
+    private sealed record LoweredGrantOutcome(BamAccess After, BamAccess Before);
 
     private sealed record NestingOutcome(List<string> AgentGroups, BamAccess Pause, BamAccess Admin, BamAccess Other, BamAccess OwnerOther, BamAccess Outsider, BamAccess OtherKey, BamAccess GroupAsPrincipal, BamAccess Nobody);
 
