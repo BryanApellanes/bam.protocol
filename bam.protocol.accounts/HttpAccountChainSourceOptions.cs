@@ -1,6 +1,6 @@
 namespace Bam.Protocol.Accounts;
 
-/// <summary>Limits and cache rules for <see cref="HttpAccountChainSource"/>.</summary>
+/// <summary>Limits and cache rules for <c>HttpAccountChainSource</c> (in bam.protocol).</summary>
 public sealed class HttpAccountChainSourceOptions
 {
     /// <summary>

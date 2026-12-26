@@ -147,7 +147,7 @@ public sealed class AccountKeyState
     /// entry that added its device key; a process certificate's names the same entry, which lists the request key
     /// beside the device key. Whether the key is still current is <see cref="KeyStatusAt"/>'s question, not this one's.
     /// </summary>
-    /// <param name="reference">The reference, from <see cref="AccountChainRefCodec.FromCertificate"/>.</param>
+    /// <param name="reference">The reference, from <c>AccountChainRefCodec.FromCertificate</c> (in bam.protocol).</param>
     /// <param name="keyFingerprint">The fingerprint of the key the certificate speaks for: the device key for a device
     /// certificate, the issuing request key for a process certificate.</param>
     /// <param name="role">Which of the device's keys that is.</param>
