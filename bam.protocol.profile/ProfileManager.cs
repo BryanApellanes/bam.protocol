@@ -139,6 +139,12 @@ public class ProfileManager : IProfileManager
         return Repository.SaveOrganization(organizationData);
     }
 
+    /// <inheritdoc />
+    public bool IsRetiredOrganizationHandle(string handle)
+    {
+        return Repository.IsRetiredOrganizationHandle(handle);
+    }
+
     public OrganizationData FindOrganizationByHandle(string handle)
     {
         return Repository.FindOrganizationByHandle(handle);

@@ -5,6 +5,7 @@ using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Profile.Registration;
 using Bam.Test;
+using Bam.Protocol.Tests.TestClasses;
 
 namespace Bam.Protocol.Tests.Unit.Profile;
 
@@ -34,7 +35,9 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
                 string reRegistered = Catch(() => profiles.RegisterOrganization(new OrganizationRegistrationData { Handle = "contoso", Name = "Someone else" }) is not null);
                 string otherCase = Catch(() => profiles.RegisterOrganization(new OrganizationRegistrationData { Handle = "CONTOSO", Name = "Someone else" }) is not null);
                 string fresh = Catch(() => profiles.RegisterOrganization(new OrganizationRegistrationData { Handle = "contoso2", Name = "Contoso 2" }) is not null);
-                return new EmptyOutcome(removed, again, unknown, contosoGone, profiles.FindOrganizationByHandle("fabrikam") is not null, blank, reRegistered, otherCase, fresh, profiles.FindOrganizationByHandle("contoso") is null);
+                IProfileManager asked = profiles;
+                string retired = $"{asked.IsRetiredOrganizationHandle("contoso")},{asked.IsRetiredOrganizationHandle("Contoso")},{asked.IsRetiredOrganizationHandle("fabrikam")},{asked.IsRetiredOrganizationHandle("contoso2")}";
+                return new EmptyOutcome(removed, again, unknown, contosoGone, profiles.FindOrganizationByHandle("fabrikam") is not null, blank, reRegistered, otherCase, fresh, profiles.FindOrganizationByHandle("contoso") is null, retired);
             })
         .TheTest
         .ShouldPass<EmptyOutcome>((because, outcome) =>
@@ -45,8 +48,9 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
             because.ItsTrue("contoso is no longer found", outcome.ContosoGone);
             because.ItsTrue("fabrikam is still there", outcome.FabrikamKept);
             because.ItsTrue($"a blank handle is refused ({outcome.Blank})", outcome.Blank.StartsWith(nameof(ArgumentException), StringComparison.Ordinal));
-            because.ItsTrue($"the deleted handle stays reserved ({outcome.ReRegistered})", Refused(outcome.ReRegistered, "belonged to a deleted organization"));
-            because.ItsTrue($"in any case ({outcome.OtherCase})", Refused(outcome.OtherCase, "belonged to a deleted organization"));
+            because.ItsTrue($"the deleted handle stays reserved, with an exception callers can catch ({outcome.ReRegistered})", outcome.ReRegistered == "OrganizationHandleRetiredException: The handle 'contoso' belonged to a deleted organization and can't be registered again.");
+            because.ItsTrue($"in any case ({outcome.OtherCase})", outcome.OtherCase.StartsWith(nameof(OrganizationHandleRetiredException) + ":", StringComparison.Ordinal));
+            because.ItsTrue($"and the manager's interface can tell first ({outcome.Retired})", outcome.Retired == "True,True,False,False");
             because.ItsTrue($"a different handle still registers ({outcome.Fresh})", outcome.Fresh == "no exception");
             because.ItsTrue("and nothing took contoso again", outcome.StillGone);
         })
@@ -164,7 +168,51 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
         }
     }
 
-    private sealed record EmptyOutcome(bool Removed, bool Again, bool Unknown, bool ContosoGone, bool FabrikamKept, string Blank, string ReRegistered, string OtherCase, string Fresh, bool StillGone);
+    [UnitTest]
+    public void TreatCaseVariantsAsOneHandleAndRetireItBeforeDeleting()
+    {
+        RefusingObjectDataDeleter? refusing = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(TreatCaseVariantsAsOneHandleAndRetireItBeforeDeleting),
+            deleter => refusing = new RefusingObjectDataDeleter(deleter));
+
+        When.A<EncryptedProfileRepository>("deletes contoso while Contoso exists, northwind while NORTHWIND holds a certificate, and woodgrove while the store refuses the delete (bam.protocol#345 review r2)",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                profiles.SaveOrganization(new OrganizationData { Handle = "contoso", Name = "Contoso" });
+                profiles.SaveOrganization(new OrganizationData { Handle = "Contoso", Name = "Contoso again" });
+                string variants = Catch(() => profiles.DeleteOrganization("contoso") > 0);
+
+                profiles.SaveOrganization(new OrganizationData { Handle = "northwind", Name = "Northwind" });
+                store.Create(new OrganizationCertificateData { OrganizationHandle = "NORTHWIND", CertificateHash = "nw-cert", CertificateHashAlgorithm = "SHA256" });
+                string certificate = Catch(() => profiles.DeleteOrganization("northwind") > 0);
+
+                profiles.SaveOrganization(new OrganizationData { Handle = "woodgrove", Name = "Woodgrove" });
+                refusing!.Refuse = data => data is OrganizationData organization && organization.Handle == "woodgrove";
+                string refused = Catch(() => profiles.DeleteOrganization("woodgrove") > 0);
+                refusing.Refuse = null;
+
+                return new VariantsOutcome(variants, profiles.IsRetiredOrganizationHandle("contoso"), certificate, profiles.IsRetiredOrganizationHandle("northwind"),
+                    refused, profiles.FindOrganizationByHandle("woodgrove") is not null, profiles.IsRetiredOrganizationHandle("woodgrove"));
+            })
+        .TheTest
+        .ShouldPass<VariantsOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"contoso and Contoso are one handle, so neither is deleted ({outcome.Variants})", Refused(outcome.Variants, "2 organizations have the handle 'contoso'"));
+            because.ItsTrue("and the handle isn't retired", !outcome.ContosoRetired);
+            because.ItsTrue($"a certificate under NORTHWIND holds northwind ({outcome.Certificate})", Refused(outcome.Certificate, "a certificate"));
+            because.ItsTrue("so northwind isn't retired either", !outcome.NorthwindRetired);
+            because.ItsTrue($"a refused delete fails ({outcome.Refused})", Refused(outcome.Refused, "refused to delete"));
+            because.ItsTrue("woodgrove is left in place", outcome.WoodgroveKept);
+            because.ItsTrue("but its handle was retired first, so it's reserved, never free", outcome.WoodgroveRetired);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record VariantsOutcome(string Variants, bool ContosoRetired, string Certificate, bool NorthwindRetired, string Refused, bool WoodgroveKept, bool WoodgroveRetired);
+
+    private sealed record EmptyOutcome(bool Removed, bool Again, bool Unknown, bool ContosoGone, bool FabrikamKept, string Blank, string ReRegistered, string OtherCase, string Fresh, bool StillGone, string Retired);
 
     private sealed record RecordsOutcome(string WithCertificate, string WithProperties, string Shared, int Tailspins, string OtherCase, string Unreadable, bool AllKept);
 

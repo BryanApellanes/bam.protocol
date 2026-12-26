@@ -12,7 +12,22 @@ public interface IProfileManager
     IProfile RegisterDeviceProfile(DeviceRegistrationData deviceRegistrationData, string personHandle);
     DeviceData FindDeviceByHandle(string handle);
 
+    /// <summary>
+    /// Registers an organization. A handle a deleted organization held is refused, in any case (bam.protocol#345);
+    /// check first with <see cref="IsRetiredOrganizationHandle"/>.
+    /// </summary>
+    /// <param name="organizationRegistrationData">The organization to register.</param>
+    /// <returns>The registered organization.</returns>
+    /// <exception cref="OrganizationHandleRetiredException">The handle belonged to a deleted organization.</exception>
     OrganizationData RegisterOrganization(OrganizationRegistrationData organizationRegistrationData);
+
+    /// <summary>
+    /// Whether <paramref name="handle"/>, in any case, belonged to a deleted organization, so it can't be registered
+    /// again. A preview that plans a registration asks this first.
+    /// </summary>
+    /// <param name="handle">The handle to check.</param>
+    /// <returns>True when the handle is retired.</returns>
+    bool IsRetiredOrganizationHandle(string handle);
     OrganizationData FindOrganizationByHandle(string handle);
 
     /// <summary>

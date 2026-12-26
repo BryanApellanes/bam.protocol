@@ -135,17 +135,17 @@ public class EncryptedProfileRepository : IProfileRepository
     /// <summary>
     /// Saves an organization. A handle retired by <see cref="DeleteOrganization"/> is refused in any case.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The handle belonged to a deleted organization.</exception>
+    /// <exception cref="OrganizationHandleRetiredException">The handle belonged to a deleted organization.</exception>
     public OrganizationData SaveOrganization(OrganizationData organizationData)
     {
         if (!string.IsNullOrEmpty(organizationData.Handle) && IsRetiredOrganizationHandle(organizationData.Handle))
         {
-            throw new InvalidOperationException($"The handle '{organizationData.Handle}' belonged to a deleted organization and can't be registered again.");
+            throw new OrganizationHandleRetiredException(organizationData.Handle);
         }
         return Repository.Create(organizationData);
     }
 
-    /// <summary>Whether <paramref name="handle"/>, in any case, belonged to a deleted organization.</summary>
+    /// <inheritdoc />
     public bool IsRetiredOrganizationHandle(string handle)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
@@ -408,7 +408,8 @@ public class EncryptedProfileRepository : IProfileRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
 
-        List<OrganizationData> organizations = Repository.Query<OrganizationData>(o => o.Handle == handle).ToList();
+        // Case doesn't tell organizations apart: Contoso and contoso are one handle, so both count here.
+        List<OrganizationData> organizations = Repository.Query<OrganizationData>(o => string.Equals(o.Handle, handle, StringComparison.OrdinalIgnoreCase)).ToList();
         if (organizations.Count == 0)
         {
             return 0;
@@ -438,15 +439,15 @@ public class EncryptedProfileRepository : IProfileRepository
         {
             held.Add("a group membership that can't be read");
         }
-        if (Repository.RetrieveAll<OrganizationMailingAddress>().Any(a => a.OrganizationHandle == handle))
+        if (Repository.RetrieveAll<OrganizationMailingAddress>().Any(a => string.Equals(a.OrganizationHandle, handle, StringComparison.OrdinalIgnoreCase)))
         {
             held.Add("a mailing address");
         }
-        if (Repository.RetrieveAll<OrganizationCertificateData>().Any(c => c.OrganizationHandle == handle))
+        if (Repository.RetrieveAll<OrganizationCertificateData>().Any(c => string.Equals(c.OrganizationHandle, handle, StringComparison.OrdinalIgnoreCase)))
         {
             held.Add("a certificate");
         }
-        if (Repository.RetrieveAll<OrganizationAdditionalProperties>().Any(p => p.OrganizationHandle == handle))
+        if (Repository.RetrieveAll<OrganizationAdditionalProperties>().Any(p => string.Equals(p.OrganizationHandle, handle, StringComparison.OrdinalIgnoreCase)))
         {
             held.Add("additional properties");
         }
