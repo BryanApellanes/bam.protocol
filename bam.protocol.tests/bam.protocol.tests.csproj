@@ -13,6 +13,7 @@
       <ProjectReference Include="..\..\bam.encryption\bam.encryption\bam.encryption.csproj" />
       <ProjectReference Include="..\..\bam.generators\bam.generators\bam.generators.csproj" />
       <ProjectReference Include="..\..\bam.test\bam.test\bam.test.csproj" />
+      <ProjectReference Include="..\bam.protocol.access\bam.protocol.access.csproj" />
       <ProjectReference Include="..\bam.protocol.client\bam.protocol.client.csproj" />
       <ProjectReference Include="..\bam.protocol.server\bam.protocol.server.csproj" />
       <ProjectReference Include="..\bam.protocol\bam.protocol.csproj" />
