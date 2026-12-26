@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Bam.Encryption.DeviceKeys;
 
 namespace Bam.Protocol.Access;
 
@@ -38,11 +39,10 @@ public sealed class AccessCodecResult<T>
 public static class AccessStatementCodec
 {
     /// <summary>
-    /// The payload's tag. bam.encryption reserves it as <c>TaggedPayload.Access</c> (bam.protocol#242), so no other
-    /// signed payload uses it and its device-key builder refuses it. It's spelt here until bam.protocol records a
-    /// bam.encryption that has the constant.
+    /// The payload's tag, <see cref="TaggedPayload.Access"/>. bam.encryption reserves it (bam.encryption#81), so no other
+    /// signed payload uses it and its device-key builder refuses it.
     /// </summary>
-    public const string Tag = "BAM-ACCESS-1";
+    public const string Tag = TaggedPayload.Access;
 
     private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
