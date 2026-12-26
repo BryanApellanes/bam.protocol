@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!--
+      The account key chain (Bam.Protocol.Accounts): entries, envelopes, the verifier, the appender, push rules and the
+      key-history document. It references bam.encryption and bam.base only, so an app (a MAUI phone app above all) can
+      use the chain without bam.protocol's data, storage and server layers (bam.protocol#333). bam.protocol references
+      this project, so its consumers see the same types.
+    -->
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <RootNamespace>Bam.Protocol.Accounts</RootNamespace>
+        <Authors>Bryan Apellanes</Authors>
+        <Company>Three Headz</Company>
+        <Description>Bam Framework account key chain</Description>
+        <PackageVersion>3.0.0</PackageVersion>
+        <NoPackageAnalysis>true</NoPackageAnalysis>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <ProjectReference Include="..\..\bam.base\bam.base\bam.base.csproj" />
+      <ProjectReference Include="..\..\bam.encryption\bam.encryption\bam.encryption.csproj" />
+    </ItemGroup>
+
+</Project>
