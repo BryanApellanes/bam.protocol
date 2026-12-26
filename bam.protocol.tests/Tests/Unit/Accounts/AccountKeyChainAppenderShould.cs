@@ -93,7 +93,7 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
                 "refused SoftwareKeyCannotAddDevice at 1",
                 "refused UnknownKey at 1",
                 "refused BadSignature at 0",
-                "refused EmptyChain at 0",
+                "refused EmptyChain at -1",
                 "refused SeqOutOfOrder at 1",
                 "refused SignerNotCurrent at 0",
             };
