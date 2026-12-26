@@ -58,6 +58,7 @@ The project also defines cryptographic primitives such as `IKeySet` (RSA + ECC p
 
 ### Project References
 - `bam.base` -- Core framework utilities, extension methods, logging
+- `bam.protocol.accounts` -- The account key chain (`Bam.Protocol.Accounts`): entries, envelopes, the verifier, the appender, push rules and the key-history document. It references only `bam.base` and `bam.encryption`, so an app can use the chain without the data and storage layers below (bam.protocol#333)
 - `bam.configuration` -- Configuration management (`IConfigurable`, `Config`)
 - `bam.data.objects` -- Object data encoding/decoding (`IObjectEncoderDecoder`)
 - `bam.data` -- Data framework primitives

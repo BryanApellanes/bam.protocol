@@ -1,6 +1,6 @@
 namespace Bam.Protocol.Accounts;
 
-/// <summary>Why <see cref="HttpAccountChainSource"/> refused a document the repository sent.</summary>
+/// <summary>Why <c>HttpAccountChainSource</c> refused a document the repository sent.</summary>
 public enum AccountChainLookupRefusal
 {
     /// <summary>Not a refusal.</summary>
@@ -33,7 +33,7 @@ public enum AccountChainLookupRefusal
 }
 
 /// <summary>
-/// What <see cref="HttpAccountChainSource.LookupAsync"/> found. A chain is only ever returned after it verified from
+/// What <c>HttpAccountChainSource.LookupAsync</c> found. A chain is only ever returned after it verified from
 /// genesis at this source's level; everything else is a typed outcome, never an exception for what the repository
 /// sent.
 /// </summary>
