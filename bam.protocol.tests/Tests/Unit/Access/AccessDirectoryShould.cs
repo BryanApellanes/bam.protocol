@@ -532,7 +532,7 @@ public class AccessDirectoryShould : UnitTestMenuContainer
                 because.ItsTrue("timing runs only with BAM_ACCESS_TIMING=1", true);
                 return;
             }
-            Console.WriteLine($"ACCESS-TIMING pairs {outcome.PairsCount} statements {outcome.PairsMs} ms; flat {outcome.FlatCount} {outcome.FlatMs} ms; four layers of 40 {outcome.LayersCount} {outcome.LayersMs} ms; 40x40 shared with 1,000 pairs {outcome.SharedCount} {outcome.SharedMs} ms");
+            System.Console.WriteLine($"ACCESS-TIMING pairs {outcome.PairsCount} statements {outcome.PairsMs} ms; flat {outcome.FlatCount} {outcome.FlatMs} ms; four layers of 40 {outcome.LayersCount} {outcome.LayersMs} ms; 40x40 shared with 1,000 pairs {outcome.SharedCount} {outcome.SharedMs} ms");
             because.ItsTrue($"a flat log loads in about the time of the 3-group log ({outcome.FlatMs} ms vs {outcome.PairsMs} ms)", outcome.FlatMs <= 3 * outcome.PairsMs + 500);
             because.ItsTrue($"four layers of shared parents load in about the time of the 3-group log ({outcome.LayersMs} ms for {outcome.LayersCount})", outcome.LayersMs <= 3 * outcome.PairsMs + 500);
             because.ItsTrue($"40 x 40 shared parents with 1,000 pairs load in about the time of the 3-group log ({outcome.SharedMs} ms for {outcome.SharedCount})", outcome.SharedMs <= 3 * outcome.PairsMs + 500);
