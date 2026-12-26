@@ -25,6 +25,24 @@ public static class AccountKeyDerSignature
     public static bool IsCanonical(byte[] der) => TryParse(der, out BigInteger r, out BigInteger s) && r < Order && s <= HalfOrder;
 
     /// <summary>
+    /// Canonicalizes <paramref name="der"/> when it is a strict DER P-256 ECDSA signature, without throwing.
+    /// </summary>
+    /// <param name="der">The signature.</param>
+    /// <param name="canonical">The low-S form, or empty when <paramref name="der"/> isn't a strict signature.</param>
+    /// <returns>Whether it was.</returns>
+    public static bool TryCanonicalize(byte[] der, out byte[] canonical)
+    {
+        if (der is null || !TryParse(der, out BigInteger r, out BigInteger s) || r >= Order || s >= Order)
+        {
+            canonical = Array.Empty<byte>();
+            return false;
+        }
+
+        canonical = Encode(r, s > HalfOrder ? Order - s : s);
+        return true;
+    }
+
+    /// <summary>
     /// The canonical form of a valid P-256 DER signature: strict DER with S replaced by n - S when S is above n/2. Both
     /// forms verify, so a writer calls this on whatever its ECDSA library produced before enveloping it.
     /// </summary>
