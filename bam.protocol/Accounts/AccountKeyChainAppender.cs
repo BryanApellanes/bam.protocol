@@ -97,6 +97,10 @@ public sealed class AccountKeyChainAppender
     {
         ArgumentNullException.ThrowIfNull(genesis);
         ArgumentNullException.ThrowIfNull(key);
+        if (genesis.Level != _verifier.ExpectedLevel)
+        {
+            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.WrongLevel, 0, $"The genesis entry names {AccountKeyEntryCodec.LevelName(genesis.Level)}; this verifier accepts {AccountKeyEntryCodec.LevelName(_verifier.ExpectedLevel)} chains.");
+        }
         DeviceKeyResult<DeviceKeyInfo> described = await DescribeAsync(key, cancellationToken).ConfigureAwait(false);
         if (!described.Succeeded || described.Value == null)
         {

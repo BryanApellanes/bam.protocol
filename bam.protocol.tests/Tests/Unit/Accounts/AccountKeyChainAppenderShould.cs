@@ -80,6 +80,7 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
                 Describe(appender.AppendAsync(new AccountKeyChain(Array.Empty<byte[]>()), new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
                 Describe(appender.AppendAsync(chain, new GenesisOperation(laptop.Key, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()),
                 Describe(appender.BeginAsync(new GenesisOperation(laptop.Key, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), ProcessModes.Prod), phone.Id).GetAwaiter().GetResult()),
             };
             return new RefusalOutcome(results, store.Signs - before);
         })
@@ -96,6 +97,7 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
                 "refused EmptyChain at -1",
                 "refused SeqOutOfOrder at 1",
                 "refused SignerNotCurrent at 0",
+                "refused WrongLevel at 0",
             };
             because.ItsTrue($"each is refused with its rule ({string.Join(" | ", outcome.Results)})", outcome.Results.SequenceEqual(expected));
             because.ItsTrue($"and nobody was prompted ({outcome.Prompts})", outcome.Prompts == 0);

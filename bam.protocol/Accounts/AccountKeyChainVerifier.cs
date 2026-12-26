@@ -97,6 +97,9 @@ public sealed class AccountKeyChainVerifier
         _passkeys = new AccountKeyPasskeyCheck(relyingParties, signatures);
     }
 
+    /// <summary>The level whose chains this verifier accepts: a genesis entry must name it.</summary>
+    public ProcessModes ExpectedLevel => _options.ExpectedLevel;
+
     /// <summary>
     /// Verifies a whole chain from genesis.
     /// </summary>
