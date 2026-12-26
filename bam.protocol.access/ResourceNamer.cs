@@ -46,8 +46,11 @@ public sealed class ResourceNamer
     /// Names the service operation a resolved method is: <c>bam://&lt;product&gt;/service/&lt;Type&gt;/&lt;Method&gt;</c>,
     /// where <c>Type</c> is the simple name of the type that declares the method. This is the form an access check
     /// uses: resolve the caller's request to the method that will run, against the registered types, then name and
-    /// authorize that method and dispatch the same one. An inherited method is named by its base type, because the
-    /// base type's method is what runs.
+    /// authorize that method and dispatch the same one. An inherited method is named by the type that declares it.
+    /// For a virtual or interface method, that is the declaration, not the override that runs: <c>B.V</c> resolved
+    /// on a <c>D</c> runs <c>D.V</c> but is named <c>service/B/V</c>, so a grant on <c>service/B</c> covers every
+    /// override registered behind <c>B</c>. Resolve to the most derived <see cref="MethodInfo"/> (for example
+    /// through <c>D</c>'s own type) when an override must be authorized separately.
     /// </summary>
     /// <param name="method">The method that will run.</param>
     /// <returns>The name, or <see langword="null"/> when the method has no declaring type, has open generic parameters, or its type or name isn't a segment.</returns>

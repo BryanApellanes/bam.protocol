@@ -14,8 +14,11 @@ and rules are in [spec/access-directory.md](../spec/access-directory.md).
 - **Source:** `FileAccessDirectorySource` (dev and test) re-reads the log file every 30 seconds and fails closed on a
   log that doesn't verify, a rollback, or an unreadable file past the 10-minute grace period.
 
-Coming in the next change for #242: the principal resolver (including verified OIDC access tokens), the resource
-namer, and `DirectoryActorAccessPolicy` with the owner-pin fallback.
+- **Names:** `ResourceNamer` names what a check is about: the product, a service operation from the resolved
+  `MethodInfo` (`bam://<product>/service/<Type>/<Method>`), a command, or a route.
+
+Coming in the next change for #242: the principal resolver (including verified OIDC access tokens) and
+`DirectoryActorAccessPolicy` with the owner-pin fallback.
 
 ## Signing a statement
 
