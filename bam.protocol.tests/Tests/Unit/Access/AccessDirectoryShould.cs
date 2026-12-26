@@ -308,7 +308,7 @@ public class AccessDirectoryShould : UnitTestMenuContainer
                 text + "\n",
                 text.Replace("BAM-ACCESS-1", "BAM-ACCESS-2"),
             };
-            AccessStatement lineBreak = new AccessStatement(AccessDirectoryLevel.Dev, 1, new string('a', 64), AccessChange.CreateGroup("g", "owner", "two lines"), 5, owner.Fingerprint);
+            AccessStatement lineBreak = new AccessStatement(AccessDirectoryLevel.Dev, 1, new string('a', 64), AccessChange.CreateGroup("g", "owner", "two\u2028lines"), 5, owner.Fingerprint);
             return new SpellingOutcome(
                 goodResources.Count(value => ResourceName.TryParse(value, out ResourceName? parsed) && parsed!.Value == value),
                 badResources.Where(value => ResourceName.TryParse(value, out ResourceName? _)).ToList(),
