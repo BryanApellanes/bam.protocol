@@ -379,13 +379,13 @@ public class AccessDirectoryShould : UnitTestMenuContainer
             using TestSigner stranger = new TestSigner("mallory");
             AccessLogBuilder theirs = new AccessLogBuilder(stranger).Must(AccessChange.CreateGroup("g1", "owner", "one"), stranger);
             AccessLogBuilder mine = new AccessLogBuilder(owner).Must(AccessChange.CreateGroup("g1", "owner", "one"), owner);
-            return new OwnerOutcome(
+            return new GenesisOwnerOutcome(
                 AccessLogBuilder.Describe(AccessStatementLog.Load(new List<byte[]>(), AccessDirectoryLevel.Dev, owner.Fingerprint)),
                 AccessLogBuilder.Describe(AccessStatementLog.Load(theirs.Log.Envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint)),
                 AccessLogBuilder.Describe(AccessStatementLog.Load(mine.Log.Envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint)));
         })
         .TheTest
-        .ShouldPass<OwnerOutcome>((because, outcome) =>
+        .ShouldPass<GenesisOwnerOutcome>((because, outcome) =>
         {
             because.ItsTrue($"an empty log is refused ({outcome.Empty})", outcome.Empty == "NoGenesis@0");
             because.ItsTrue($"a log another key started is refused at genesis ({outcome.Stranger})", outcome.Stranger == "WrongOwner@0");
@@ -474,7 +474,7 @@ public class AccessDirectoryShould : UnitTestMenuContainer
 
     private sealed record OwnerOutcome(string RemoveOne, string RemoveLast, string RemoveDirectWithNested, string EmptyNested, string Revoke, string Lower, string Same, string Again, string NotMember, string UnknownGrant, BamAccess OwnerLevel);
 
-    private sealed record OwnerOutcome(string Empty, string Stranger, string Mine);
+    private sealed record GenesisOwnerOutcome(string Empty, string Stranger, string Mine);
 
     private sealed record ClockOutcome(string TooFar, string WithinSkew, string RealTime);
 
