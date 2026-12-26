@@ -125,6 +125,11 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             using CancellationTokenSource cancelled = new CancellationTokenSource();
             cancelled.Cancel();
             results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id, null, cancelled.Token).GetAwaiter().GetResult()));
+            store.ThrowOnCancel = true;
+            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id, null, cancelled.Token).GetAwaiter().GetResult()));
+            store.ThrowOnCancel = false;
+            store.SignAs = store.Create("impostor").Id;
+            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
             return new FailureOutcome(results);
         })
         .TheTest
@@ -139,6 +144,8 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             because.ItsTrue($"a sign failure comes back as the store gave it ({string.Join(" | ", outcome.Results)})", outcome.Results.Take(3).SequenceEqual(expected));
             because.ItsTrue($"a missing key is the store's KeyNotFound ({outcome.Results[3]})", outcome.Results[3].StartsWith("failed KeyNotFound", StringComparison.Ordinal));
             because.ItsTrue($"a cancelled token is the store's Cancelled ({outcome.Results[4]})", outcome.Results[4].StartsWith("failed Cancelled", StringComparison.Ordinal));
+            because.ItsTrue($"and a store that throws on a cancelled token still gives Cancelled, not an exception ({outcome.Results[5]})", outcome.Results[5] == "failed Cancelled: The request was cancelled.");
+            because.ItsTrue($"a store that signs with the wrong key is caught by the check after signing, and flagged ({outcome.Results[6]})", outcome.Results[6] == "refused BadSignature at 1 after signing");
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -154,7 +161,7 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
     private static string Describe(AccountKeyAppendResult result) => result switch
     {
         AccountKeyAppendResult.Appended => "appended",
-        AccountKeyAppendResult.Refused refused => $"refused {refused.Code} at {refused.Seq}",
+        AccountKeyAppendResult.Refused refused => $"refused {refused.Code} at {refused.Seq}" + (refused.AfterSigning ? " after signing" : string.Empty),
         AccountKeyAppendResult.DeviceKeyFailed failed => $"failed {failed.Error.Category}: {failed.Error.Message}",
         _ => "unknown",
     };
@@ -170,6 +177,10 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
 
         public DeviceKeyError? FailSign { get; set; }
 
+        public bool ThrowOnCancel { get; set; }
+
+        public DeviceKeyId? SignAs { get; set; }
+
         public DeviceKeyInfo Create(string alias)
             => _inner.CreateAsync(new DeviceKeyCreateRequest { Scope = "account", Alias = alias, MinimumProtection = DeviceKeyProtection.Software }).GetAwaiter().GetResult().Value!;
 
@@ -180,16 +191,27 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
         public Task<DeviceKeyResult<DeviceKeySignature>> SignAsync(DeviceKeyId id, byte[] data, string? promptReason = null, CancellationToken cancellationToken = default)
         {
             Signs++;
+            if (ThrowOnCancel)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
             if (promptReason != null)
             {
                 Reasons.Add(promptReason);
             }
             return FailSign != null
                 ? Task.FromResult(DeviceKeyResult<DeviceKeySignature>.Failure(FailSign.Category, FailSign.Message))
-                : _inner.SignAsync(id, data, promptReason, cancellationToken);
+                : _inner.SignAsync(SignAs ?? id, data, promptReason, cancellationToken);
         }
 
-        public Task<DeviceKeyResult<DeviceKeyInfo>> GetAsync(DeviceKeyId id, CancellationToken cancellationToken = default) => _inner.GetAsync(id, cancellationToken);
+        public Task<DeviceKeyResult<DeviceKeyInfo>> GetAsync(DeviceKeyId id, CancellationToken cancellationToken = default)
+        {
+            if (ThrowOnCancel)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return _inner.GetAsync(id, cancellationToken);
+        }
 
         public Task<DeviceKeyResult<IReadOnlyList<DeviceKeyInfo>>> ListAsync(string scope, CancellationToken cancellationToken = default) => _inner.ListAsync(scope, cancellationToken);
 

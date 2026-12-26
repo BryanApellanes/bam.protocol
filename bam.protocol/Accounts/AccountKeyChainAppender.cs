@@ -18,6 +18,8 @@ public abstract record AccountKeyAppendResult
     /// <param name="Envelope">The encoded envelope, ready to push to the home domain.</param>
     /// <param name="Chain">The chain with the envelope appended.</param>
     /// <param name="State">The verified state of that chain; its head is the new entry.</param>
+    /// <remarks>Record equality compares <paramref name="Envelope"/> by reference; compare envelopes by content
+    /// (or by <see cref="AccountKeyEnvelopeCodec.Hash"/>).</remarks>
     public sealed record Appended(AccountKeyEntry Entry, byte[] Envelope, AccountKeyChain Chain, AccountKeyState State) : AccountKeyAppendResult
     {
         /// <inheritdoc />
@@ -32,7 +34,10 @@ public abstract record AccountKeyAppendResult
     /// <param name="Seq">The seq of the entry that breaks it: an existing entry when the chain itself is refused,
     /// otherwise the entry being appended.</param>
     /// <param name="Message">Why, for people.</param>
-    public sealed record Refused(AccountKeyRefusal Code, long Seq, string Message) : AccountKeyAppendResult
+    /// <param name="AfterSigning">True when the refusal came after the person was prompted and the store signed: the
+    /// signed chain didn't verify. The pre-checks should make this impossible, so it points at a bug or a store that
+    /// signed with the wrong key; worth logging.</param>
+    public sealed record Refused(AccountKeyRefusal Code, long Seq, string Message, bool AfterSigning = false) : AccountKeyAppendResult
     {
         /// <inheritdoc />
         public override bool IsAppended => false;
@@ -58,6 +63,10 @@ public abstract record AccountKeyAppendResult
 /// It doesn't push. The chain it's given is the caller's view; if the home domain's head has moved by the time the
 /// envelope is pushed, the push reports the conflict (<see cref="AccountKeyPushResult"/>) and the app asks the person
 /// to confirm again. The appender never signs twice for one call, and holds no lock while the store prompts.
+/// </para>
+/// <para>
+/// A cancelled token gives <see cref="AccountKeyAppendResult.DeviceKeyFailed"/> with
+/// <see cref="DeviceKeyErrorCategory.Cancelled"/>, even from a store that throws <see cref="OperationCanceledException"/>.
 /// </para>
 /// </summary>
 public sealed class AccountKeyChainAppender
@@ -88,7 +97,7 @@ public sealed class AccountKeyChainAppender
     {
         ArgumentNullException.ThrowIfNull(genesis);
         ArgumentNullException.ThrowIfNull(key);
-        DeviceKeyResult<DeviceKeyInfo> described = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+        DeviceKeyResult<DeviceKeyInfo> described = await DescribeAsync(key, cancellationToken).ConfigureAwait(false);
         if (!described.Succeeded || described.Value == null)
         {
             return Failed(described.Error);
@@ -126,7 +135,7 @@ public sealed class AccountKeyChainAppender
             return new AccountKeyAppendResult.Refused(refused.Code, refused.Seq, refused.Message);
         }
         AccountKeyState state = ((AccountKeyVerification.Verified)before).State;
-        DeviceKeyResult<DeviceKeyInfo> described = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+        DeviceKeyResult<DeviceKeyInfo> described = await DescribeAsync(key, cancellationToken).ConfigureAwait(false);
         if (!described.Succeeded || described.Value == null)
         {
             return Failed(described.Error);
@@ -157,7 +166,15 @@ public sealed class AccountKeyChainAppender
         {
             return new AccountKeyAppendResult.Refused(AccountKeyRefusal.MalformedEntry, entry.Seq, payload.Error ?? "The entry can't be encoded.");
         }
-        DeviceKeyResult<DeviceKeySignature> signed = await _store.SignAsync(key, payload.Value, promptReason, cancellationToken).ConfigureAwait(false);
+        DeviceKeyResult<DeviceKeySignature> signed;
+        try
+        {
+            signed = await _store.SignAsync(key, payload.Value, promptReason, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return Failed(new DeviceKeyError(DeviceKeyErrorCategory.Cancelled, "The request was cancelled."));
+        }
         if (!signed.Succeeded || signed.Value == null)
         {
             return Failed(signed.Error);
@@ -165,15 +182,27 @@ public sealed class AccountKeyChainAppender
         AccountKeyCodecResult<byte[]> envelope = AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload.Value, AccountKeyDerSignature.Canonicalize(signed.Value.Der)));
         if (envelope.Value == null)
         {
-            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.MalformedEnvelope, entry.Seq, envelope.Error ?? "The envelope can't be encoded.");
+            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.MalformedEnvelope, entry.Seq, envelope.Error ?? "The envelope can't be encoded.", true);
         }
         AccountKeyChain appended = chain.Append(envelope.Value);
         AccountKeyVerification after = _verifier.Verify(appended);
         if (after is AccountKeyVerification.Refused refused)
         {
-            return new AccountKeyAppendResult.Refused(refused.Code, refused.Seq, refused.Message);
+            return new AccountKeyAppendResult.Refused(refused.Code, refused.Seq, refused.Message, true);
         }
         return new AccountKeyAppendResult.Appended(entry, envelope.Value, appended, ((AccountKeyVerification.Verified)after).State);
+    }
+
+    private async Task<DeviceKeyResult<DeviceKeyInfo>> DescribeAsync(DeviceKeyId key, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return DeviceKeyResult<DeviceKeyInfo>.Failure(DeviceKeyErrorCategory.Cancelled, "The request was cancelled.");
+        }
     }
 
     private static AccountDeviceKey? CurrentDevice(AccountKeyState state, byte[]? signerSpki)
