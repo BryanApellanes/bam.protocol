@@ -50,14 +50,22 @@ public sealed class McpHttpClient : IAsyncDisposable
     /// <summary>How long a request other than a tool call may take, answer included.  Default 30 seconds.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>How long a tool call may take, answer included.  Default 5 minutes.</summary>
+    /// <summary>
+    /// How long a tool call may take, answer included.  Default 5 minutes.  Each request also asks its access token to
+    /// last this long (see <see cref="DpopHttpHandler.MinimumTokenLifetime"/>); <see cref="Timeout.InfiniteTimeSpan"/>
+    /// asks for as long as a token can last.
+    /// </summary>
     public TimeSpan ToolCallTimeout { get; init; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// The longest answer a tool call may send, in bytes (4 MiB unless set); a tool can return a file or a long
-    /// listing.  Every other answer is held to <see cref="OauthReply.MaxBytes"/>.
+    /// listing.  Every other answer is held to <see cref="OauthReply.MaxBytes"/>.  An event stream may also carry at
+    /// most <see cref="MaxUnreadableEvents"/> events that aren't JSON.
     /// </summary>
     public int MaxToolAnswerBytes { get; init; } = 4 * 1024 * 1024;
+
+    /// <summary>How many events that aren't JSON an answer's event stream may carry before it's given up on.</summary>
+    public const int MaxUnreadableEvents = 100;
 
     /// <summary>The server's session id, once it has handed one out.</summary>
     public string? SessionId => _sessionId;
@@ -81,10 +89,17 @@ public sealed class McpHttpClient : IAsyncDisposable
         };
         JsonElement result = await CallAsync("initialize", parameters, cancellationToken).ConfigureAwait(false);
         string version = Text(result, "protocolVersion") ?? ProtocolVersion;
+        if (version.Length > 64 || !version.All(c => c >= '!' && c <= '~'))
+        {
+            throw new McpClientException($"The server named a protocol version that can't be sent back ({ServerText.Printable(version)}).");
+        }
+
         JsonElement info = result.TryGetProperty("serverInfo", out JsonElement serverInfo) ? serverInfo : default;
-        Server = new McpServerInfo(info.ValueKind == JsonValueKind.Object ? Text(info, "name") : null, info.ValueKind == JsonValueKind.Object ? Text(info, "version") : null, version);
+        McpServerInfo server = new McpServerInfo(info.ValueKind == JsonValueKind.Object ? Text(info, "name") : null, info.ValueKind == JsonValueKind.Object ? Text(info, "version") : null, version);
         _negotiatedVersion = version;
         await NotifyAsync("notifications/initialized", cancellationToken).ConfigureAwait(false);
+        // Set last: a call that sees Server skips the start, so the session has to be fully open by then.
+        Server = server;
         return Server;
     }
 
@@ -274,7 +289,7 @@ public sealed class McpHttpClient : IAsyncDisposable
     {
         int id = Interlocked.Increment(ref _nextId);
         JsonObject message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters };
-        int maxBytes = method == "tools/call" ? Math.Max(MaxToolAnswerBytes, OauthReply.MaxBytes) : OauthReply.MaxBytes;
+        int maxBytes = method == "tools/call" ? MaxToolAnswerBytes : OauthReply.MaxBytes;
         McpReply reply = await PostAsync(message, timeout ?? RequestTimeout, cancellationToken, maxBytes).ConfigureAwait(false);
         if (reply.Status == HttpStatusCode.Accepted)
         {
@@ -321,13 +336,19 @@ public sealed class McpHttpClient : IAsyncDisposable
             request.Headers.Add("MCP-Protocol-Version", _negotiatedVersion);
         }
 
+        string? sent = _sessionId;
         OauthReply reply = await SendAsync(request, timeout, cancellationToken, maxBytes).ConfigureAwait(false);
         if (!reply.IsSuccess)
         {
-            if (reply.Status == HttpStatusCode.NotFound && _sessionId is not null)
+            if (reply.Status == HttpStatusCode.NotFound && sent is not null)
             {
-                // The session has ended; the next call has to start a new one, without this id.
-                ForgetSession();
+                // The session has ended; the next call has to start a new one, without this id.  Another call may have
+                // started a new session meanwhile, and that one is kept.
+                if (string.Equals(_sessionId, sent, StringComparison.Ordinal))
+                {
+                    ForgetSession();
+                }
+
                 throw new McpClientException("The server has ended this session (404). Call again to start a new one.", reply.Status, "session_ended");
             }
 
@@ -339,11 +360,9 @@ public sealed class McpHttpClient : IAsyncDisposable
 
     private async Task<OauthReply> SendAsync(HttpRequestMessage request, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes)
     {
-        if (timeout != Timeout.InfiniteTimeSpan)
-        {
-            // bambot stops a request when its access token expires, so the token has to outlast the call.
-            request.Options.Set(DpopHttpHandler.MinimumTokenLifetime, timeout);
-        }
+        // bambot stops a request when its access token expires, so the token should outlast the call; a call with no
+        // limit asks for as long as a token can last.
+        request.Options.Set(DpopHttpHandler.MinimumTokenLifetime, timeout == Timeout.InfiniteTimeSpan ? TimeSpan.MaxValue : timeout);
 
         using (CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
@@ -420,6 +439,7 @@ public sealed class McpHttpClient : IAsyncDisposable
         IEnumerable<string> messages = string.Equals(reply.ContentType, "text/event-stream", StringComparison.OrdinalIgnoreCase)
             ? EventData(reply.Body)
             : new[] { reply.Body };
+        int unreadable = 0;
         foreach (string text in messages)
         {
             JsonElement root;
@@ -432,6 +452,11 @@ public sealed class McpHttpClient : IAsyncDisposable
             }
             catch (JsonException)
             {
+                if (++unreadable > MaxUnreadableEvents)
+                {
+                    throw new McpClientException($"The server's answer to {method} carried more than {MaxUnreadableEvents} events that weren't JSON, so it was given up on.", reply.Status);
+                }
+
                 continue;
             }
 

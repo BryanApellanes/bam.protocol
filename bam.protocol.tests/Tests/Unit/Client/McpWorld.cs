@@ -92,6 +92,12 @@ internal sealed class McpWorld : HttpMessageHandler
 
     internal bool ServerRequestsFirst { get; set; }
 
+    /// <summary>How many events that aren't JSON go before the answer in an event stream.</summary>
+    internal int UnreadableEvents { get; set; }
+
+    /// <summary>The protocol version initialize answers with.</summary>
+    internal string ProtocolVersionAnswer { get; set; } = "2025-11-25";
+
     internal int Initializations { get; private set; }
 
     internal bool StallMcpBody { get; set; }
@@ -335,7 +341,7 @@ internal sealed class McpWorld : HttpMessageHandler
                     await InitializeGate.Task;
                 }
 
-                result = new JsonObject { ["protocolVersion"] = "2025-11-25", ["capabilities"] = new JsonObject(), ["serverInfo"] = new JsonObject { ["name"] = "bambot", ["version"] = "1" } };
+                result = new JsonObject { ["protocolVersion"] = ProtocolVersionAnswer, ["capabilities"] = new JsonObject(), ["serverInfo"] = new JsonObject { ["name"] = "bambot", ["version"] = "1" } };
                 break;
             case "tools/list":
                 result = new JsonObject
@@ -414,6 +420,11 @@ internal sealed class McpWorld : HttpMessageHandler
         }
 
         string events = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n";
+        for (int junk = 0; junk < UnreadableEvents; junk++)
+        {
+            events += "data: x\r\n\r\n";
+        }
+
         if (ServerRequestsFirst)
         {
             // Requests of the server's own, one with the same number as the call and one with a string id.

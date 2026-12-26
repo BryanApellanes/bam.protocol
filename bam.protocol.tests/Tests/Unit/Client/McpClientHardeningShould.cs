@@ -277,6 +277,22 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                 results["pkce"] = Discover(new McpWorld(new ManualClock(Start)) { OmitPkceMethods = true });
                 results["loopback"] = Discover(new McpWorld(new ManualClock(Start)) { TokenEndpointOverride = "http://127.0.0.1:9/token" });
                 results["escapedEndpoint"] = Discover(new McpWorld(new ManualClock(Start)) { TokenEndpointOverride = "http://x.test/\u001b]0;t\u0007" });
+                McpWorld junk = new McpWorld(new ManualClock(Start)) { AnswerWithEvents = true };
+                McpWorld newline = new McpWorld(new ManualClock(Start)) { ProtocolVersionAnswer = "2025-11-25\nX-Evil: 1" };
+                using (DpopProofSigner other = DpopProofSigner.Create())
+                {
+                    SignedIn junkSignedIn = SignIn(junk, new FakeBrowser(junk), other);
+                    McpHttpClient junkClient = new McpHttpClient(new HttpClient(new DpopHttpHandler(junkSignedIn.Session, junk)), McpWorld.Resource);
+                    junkClient.ListToolsAsync().GetAwaiter().GetResult();
+                    junk.UnreadableEvents = McpHttpClient.MaxUnreadableEvents;
+                    results["someJunk"] = junkClient.ListToolsAsync().GetAwaiter().GetResult().Count.ToString();
+                    junk.UnreadableEvents = McpHttpClient.MaxUnreadableEvents + 1;
+                    results["tooMuchJunk"] = Message(() => junkClient.ListToolsAsync().GetAwaiter().GetResult());
+
+                    SignedIn newlineSignedIn = SignIn(newline, new FakeBrowser(newline), other);
+                    results["newlineVersion"] = Message(() => new McpHttpClient(new HttpClient(new DpopHttpHandler(newlineSignedIn.Session, newline)), McpWorld.Resource).ListToolsAsync().GetAwaiter().GetResult());
+                }
+
                 results["escapedMetadata"] = Discover(new McpWorld(new ManualClock(Start)) { ResourceMetadataHint = "https://mcp.test/m\u001b]0;t\u0007" });
                 results["target"] = Attempt(new McpWorld(new ManualClock(Start)) { MetadataResource = "https://mcp.test/mcp/" }, browser => { });
 
@@ -303,6 +319,9 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                 because.ItsTrue($"a server that doesn't list PKCE methods is refused ({outcome.Results["pkce"]})", outcome.Results["pkce"].Contains("PKCE S256", StringComparison.Ordinal));
                 because.ItsTrue($"a remote server's plain-http loopback endpoint is refused ({outcome.Results["loopback"]})", outcome.Results["loopback"].Contains("isn't https", StringComparison.Ordinal));
                 because.ItsTrue($"an endpoint carrying an escape sequence is refused without it ({outcome.Results["escapedEndpoint"]})", outcome.Results["escapedEndpoint"].Contains("isn't https", StringComparison.Ordinal) && !outcome.Results["escapedEndpoint"].Any(char.IsControl));
+                because.ItsTrue($"an event stream may carry up to the limit of events that aren't JSON ({outcome.Results["someJunk"]})", outcome.Results["someJunk"] == "2");
+                because.ItsTrue($"and one more is given up on ({outcome.Results["tooMuchJunk"]})", outcome.Results["tooMuchJunk"].Contains("weren't JSON", StringComparison.Ordinal));
+                because.ItsTrue($"a protocol version that can't go in a header is refused as an MCP error ({outcome.Results["newlineVersion"]})", outcome.Results["newlineVersion"].StartsWith("McpClientException", StringComparison.Ordinal) && outcome.Results["newlineVersion"].Contains("protocol version", StringComparison.Ordinal) && !outcome.Results["newlineVersion"].Any(char.IsControl));
                 because.ItsTrue($"so is a metadata address that answers 404 ({outcome.Results["escapedMetadata"]})", outcome.Results["escapedMetadata"].Contains("answered 404", StringComparison.Ordinal) && !outcome.Results["escapedMetadata"].Any(char.IsControl));
                 because.ItsTrue($"a resource the server doesn't know is reported ({outcome.Results["target"]})", outcome.Results["target"].Contains("invalid_target", StringComparison.Ordinal));
                 because.ItsTrue($"a Bearer token is refused as a sign-in problem ({outcome.Results["bearer"]})", outcome.Results["bearer"].Contains("invalid_token", StringComparison.Ordinal));
@@ -332,9 +351,22 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                     results["approved"] = approved.Content.Single().Text ?? "(no text)";
                     results["callRefreshes"] = world.Refreshes.ToString();
 
+                    // 2.5 minutes of token left: a longer lifetime is wished for but can't be had.
                     clock.Advance(TimeSpan.FromMinutes(3.5));
-                    McpHttpClient unbounded = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource) { ToolCallTimeout = Timeout.InfiniteTimeSpan };
-                    results["unbounded"] = Message(() => unbounded.CallToolAsync("approval", new JsonObject()).GetAwaiter().GetResult());
+                    DpopTokenSession noRefresh = new DpopTokenSession(signedIn.Tokens, signedIn.Session.Current with { RefreshToken = null }, key, clock);
+                    McpHttpClient withoutRefresh = new McpHttpClient(new HttpClient(new DpopHttpHandler(noRefresh, world)), McpWorld.Resource);
+                    results["noRefreshCall"] = Message(() => withoutRefresh.CallToolAsync("directory_list", new JsonObject()).GetAwaiter().GetResult().Content.Single().Text ?? "(no text)");
+                    results["cutOff"] = Message(() => withoutRefresh.CallToolAsync("approval", new JsonObject()).GetAwaiter().GetResult());
+                    world.TokenRedirectStatus = 302;
+                    int refreshesBefore = world.Refreshes;
+                    results["endpointDown"] = Message(() => mcp.CallToolAsync("directory_list", new JsonObject()).GetAwaiter().GetResult().Content.Single().Text ?? "(no text)");
+
+                    // 30 seconds left: inside the margin, both have to refuse.
+                    clock.Advance(TimeSpan.FromMinutes(2));
+                    results["noRefreshLate"] = Message(() => withoutRefresh.CallToolAsync("directory_list", new JsonObject()).GetAwaiter().GetResult().Content.Single().Text ?? "(no text)");
+                    results["endpointDownLate"] = Message(() => mcp.CallToolAsync("directory_list", new JsonObject()).GetAwaiter().GetResult().Content.Single().Text ?? "(no text)");
+                    world.TokenRedirectStatus = null;
+                    results["refreshesWhileDown"] = (world.Refreshes - refreshesBefore).ToString();
 
                     results["big"] = mcp.CallToolAsync("big", new JsonObject()).GetAwaiter().GetResult().Content.Single().Text?.Length.ToString() ?? "(no text)";
                 }
@@ -374,7 +406,12 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                 because.ItsTrue($"a quick call with 3 minutes of token left doesn't refresh ({outcome.Results["listRefreshes"]})", outcome.Results["listRefreshes"] == "0");
                 because.ItsTrue($"a tool call that may run 5 minutes refreshes first ({outcome.Results["callRefreshes"]})", outcome.Results["callRefreshes"] == "1");
                 because.ItsTrue($"so a 4-minute approval finishes ({outcome.Results["approved"]})", outcome.Results["approved"].StartsWith("approval", StringComparison.Ordinal));
-                because.ItsTrue($"without a time limit to ask for, the gate cuts the call off ({outcome.Results["unbounded"]})", outcome.Results["unbounded"].Contains("cut off", StringComparison.Ordinal));
+                because.ItsTrue($"with no refresh token and 2.5 minutes left, a tool call still goes out ({outcome.Results["noRefreshCall"]})", outcome.Results["noRefreshCall"].StartsWith("directory_list", StringComparison.Ordinal));
+                because.ItsTrue($"and the stand-in's gate cuts a 4-minute call off at the token's expiry ({outcome.Results["cutOff"]})", outcome.Results["cutOff"].Contains("cut off", StringComparison.Ordinal));
+                because.ItsTrue($"with the token endpoint failing, a tool call uses the token held ({outcome.Results["endpointDown"]})", outcome.Results["endpointDown"].StartsWith("directory_list", StringComparison.Ordinal));
+                because.ItsTrue($"inside the last minute, no refresh token is refused ({outcome.Results["noRefreshLate"]})", outcome.Results["noRefreshLate"].Contains("no refresh token", StringComparison.Ordinal));
+                because.ItsTrue($"and so is a failing token endpoint ({outcome.Results["endpointDownLate"]})", outcome.Results["endpointDownLate"].Contains("redirect (302)", StringComparison.Ordinal));
+                because.ItsTrue($"no refresh succeeded while the endpoint was down ({outcome.Results["refreshesWhileDown"]})", outcome.Results["refreshesWhileDown"] == "0");
                 because.ItsTrue($"tokens shorter than the call's limit refresh once, not on every call ({outcome.Results["shortRefreshes"]})", outcome.Results["shortRefreshes"] == "1");
                 because.ItsTrue($"two first calls open one session ({outcome.Results["initializations"]})", outcome.Results["initializations"] == "1");
                 because.ItsTrue($"a tool answer over 256 KiB is taken ({outcome.Results["big"]})", outcome.Results["big"] == (300 * 1024).ToString());

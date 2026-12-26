@@ -62,22 +62,33 @@ public sealed class DpopTokenSession
     /// that may run for minutes asks for that long.  When the server's tokens are shorter than that, it gets as much
     /// as a fresh token has, and doesn't refresh on every call.
     /// </summary>
-    /// <param name="minimumLifetime">How long the token has to stay good; <see cref="RefreshMargin"/> at least.</param>
+    /// <param name="minimumLifetime">
+    /// How long the token should stay good.  Only <see cref="RefreshMargin"/> is required: a token with more than that
+    /// left is still used when it can't be renewed (no refresh token, or the refresh failed).
+    /// </param>
     /// <param name="cancellationToken">Stops this caller waiting; a refresh already started still finishes and is kept.</param>
     /// <returns>The access token.</returns>
-    /// <exception cref="OauthClientException">The token has expired and can't be refreshed.</exception>
+    /// <exception cref="OauthClientException">The token is within <see cref="RefreshMargin"/> of expiring and can't be refreshed.</exception>
     public async Task<string> GetAccessTokenAsync(TimeSpan minimumLifetime, CancellationToken cancellationToken)
     {
         Task<OauthTokens> refresh;
+        OauthTokens held;
         lock (_gate)
         {
-            if (!NeedsRefresh(_current, minimumLifetime))
+            held = _current;
+            if (!NeedsRefresh(held, minimumLifetime))
             {
-                return _current.AccessToken;
+                return held.AccessToken;
             }
 
-            if (_current.RefreshToken is null)
+            if (held.RefreshToken is null)
             {
+                // A longer lifetime is a wish; only the margin is a must.
+                if (!NeedsRefresh(held, TimeSpan.Zero))
+                {
+                    return held.AccessToken;
+                }
+
                 throw new OauthClientException("The sign-in has expired and there's no refresh token. Sign in again.");
             }
 
@@ -89,8 +100,16 @@ public sealed class DpopTokenSession
             refresh = _refresh;
         }
 
-        OauthTokens refreshed = await refresh.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return refreshed.AccessToken;
+        try
+        {
+            OauthTokens refreshed = await refresh.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return refreshed.AccessToken;
+        }
+        catch (OauthClientException) when (!NeedsRefresh(held, TimeSpan.Zero))
+        {
+            // The refresh failed, but the token held is still good beyond the margin: use it rather than refuse the call.
+            return held.AccessToken;
+        }
     }
 
     private async Task<OauthTokens> RefreshAsync(string refreshToken)
