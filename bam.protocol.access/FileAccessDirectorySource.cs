@@ -183,7 +183,11 @@ public sealed class FileAccessDirectorySource : IAccessDirectorySource
     private void Unreadable(long now, Exception ex)
     {
         bool stale = _verifiedTimestamp is null || _clock.GetElapsedTime(_verifiedTimestamp.Value, now) > _options.GracePeriod;
-        _problem = $"The access directory file can't be read ({ex.GetType().Name}){(stale ? "; no verified copy is in date" : "; the last verified copy serves until the grace period ends")}.";
+        if (!_poisoned)
+        {
+            // While a refused file is the latest seen, nothing is served and its refusal stays the reason given.
+            _problem = $"The access directory file can't be read ({ex.GetType().Name}){(stale ? "; no verified copy is in date" : "; the last verified copy serves until the grace period ends")}.";
+        }
         if (stale)
         {
             _verified = null;

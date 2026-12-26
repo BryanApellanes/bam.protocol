@@ -1,8 +1,10 @@
 namespace Bam.Protocol.Access;
 
 /// <summary>
-/// The rules each statement must keep (spec/access-directory.md, "Verifying"), applied to a copy of the directory so a
-/// refused statement changes nothing. Checked in the order written here.
+/// The rules each statement must keep (spec/access-directory.md, "Verifying"). Checked in the order written here. A rule
+/// may change the directory before refusing (removing a member, then finding the owner orphaned), so callers apply them
+/// to a copy (<see cref="AccessStatementLog.Append(byte[], DateTimeOffset)"/>) or to a directory they discard on refusal
+/// (<see cref="AccessStatementLog.Load"/>).
 /// </summary>
 internal static class AccessRules
 {

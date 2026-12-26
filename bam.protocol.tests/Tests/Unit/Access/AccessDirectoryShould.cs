@@ -449,6 +449,127 @@ public class AccessDirectoryShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void VisitEachGroupOnceWhenGroupsShareParents()
+    {
+        When.A<AccessDirectoryShould>("puts 20 groups in each of 20 others, a group c in all 20, then adds a member to c and removes it, counting the groups each statement's checks visit", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner member = new TestSigner("ops");
+            AccessLogBuilder log = SharedParents(owner, 20);
+            int groups = log.Directory.Groups.Count;
+            log.Must(AccessChange.AddMember("c", member.Actor), owner);
+            long addActor = log.Directory.Visits;
+            log.Must(AccessChange.CreateGroup("d", "owner", "d"), owner);
+            log.Must(AccessChange.AddMember("c", MemberRef.Group("d")), owner);
+            long addGroup = log.Directory.Visits;
+            log.Must(AccessChange.RemoveMember("c", MemberRef.Group("d")), owner);
+            long removeGroup = log.Directory.Visits;
+            return new VisitOutcome(groups, addActor, addGroup, removeGroup);
+        })
+        .TheTest
+        .ShouldPass<VisitOutcome>((because, outcome) =>
+        {
+            // Without the indexes and memoized walks, adding to c follows 20 x 20 = 400 paths upward alone.
+            because.ItsTrue($"adding an actor visits at most each group a few times ({outcome.AddActor} visits, {outcome.Groups} groups)", outcome.AddActor <= 3 * outcome.Groups);
+            because.ItsTrue($"adding a group checks cycles and depth with each group visited about once ({outcome.AddGroup} visits)", outcome.AddGroup <= 3 * (outcome.Groups + 1));
+            because.ItsTrue($"removing a group visits few groups ({outcome.RemoveGroup} visits)", outcome.RemoveGroup <= 3 * (outcome.Groups + 1));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LoadLogsThatShareParentsAsFastAsFlatOnes()
+    {
+        When.A<AccessDirectoryShould>("times Load for a 3-group log of add/remove pairs, a flat log, four layers of shared parents, and 40 x 40 shared parents with 1,000 add/remove pairs (set BAM_ACCESS_TIMING=1 to run; bam.protocol#330 round 2)", () => this, _ =>
+        {
+            if (Environment.GetEnvironmentVariable("BAM_ACCESS_TIMING") != "1")
+            {
+                return new TimingOutcome(false, 0, 0, 0, 0, 0, 0, 0, 0);
+            }
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner member = new TestSigner("ops");
+
+            AccessLogBuilder pairs = new AccessLogBuilder(owner).Must(AccessChange.CreateGroup("p", "owner", "p"), owner).Must(AccessChange.CreateGroup("q", "owner", "q"), owner);
+            while (pairs.Directory.Count < 9_904)
+            {
+                pairs.Must(AccessChange.AddMember("p", member.Actor), owner).Must(AccessChange.RemoveMember("p", member.Actor), owner);
+            }
+            AccessLogBuilder flat = new AccessLogBuilder(owner);
+            while (flat.Directory.Count < 9_903)
+            {
+                flat.Must(AccessChange.CreateGroup("f" + flat.Directory.Count, "owner", "f"), owner);
+            }
+            AccessLogBuilder layers = new AccessLogBuilder(owner);
+            for (int layer = 0; layer < 4; layer++)
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    layers.Must(AccessChange.CreateGroup($"l{layer}x{i}", "owner", "l"), owner);
+                    if (layer > 0)
+                    {
+                        for (int above = 0; above < 40; above++)
+                        {
+                            layers.Must(AccessChange.AddMember($"l{layer - 1}x{above}", MemberRef.Group($"l{layer}x{i}")), owner);
+                        }
+                    }
+                }
+            }
+            AccessLogBuilder shared = SharedParents(owner, 40);
+            shared.Must(AccessChange.CreateGroup("d", "owner", "d"), owner);
+            for (int pair = 0; pair < 1_000; pair++)
+            {
+                shared.Must(AccessChange.AddMember("c", MemberRef.Group("d")), owner).Must(AccessChange.RemoveMember("c", MemberRef.Group("d")), owner);
+            }
+            return new TimingOutcome(true, pairs.Directory.Count, Time(pairs, owner), flat.Directory.Count, Time(flat, owner), layers.Directory.Count, Time(layers, owner), shared.Directory.Count, Time(shared, owner));
+        })
+        .TheTest
+        .ShouldPass<TimingOutcome>((because, outcome) =>
+        {
+            if (!outcome.Ran)
+            {
+                because.ItsTrue("timing runs only with BAM_ACCESS_TIMING=1", true);
+                return;
+            }
+            Console.WriteLine($"ACCESS-TIMING pairs {outcome.PairsCount} statements {outcome.PairsMs} ms; flat {outcome.FlatCount} {outcome.FlatMs} ms; four layers of 40 {outcome.LayersCount} {outcome.LayersMs} ms; 40x40 shared with 1,000 pairs {outcome.SharedCount} {outcome.SharedMs} ms");
+            because.ItsTrue($"a flat log loads in about the time of the 3-group log ({outcome.FlatMs} ms vs {outcome.PairsMs} ms)", outcome.FlatMs <= 3 * outcome.PairsMs + 500);
+            because.ItsTrue($"four layers of shared parents load in about the time of the 3-group log ({outcome.LayersMs} ms for {outcome.LayersCount})", outcome.LayersMs <= 3 * outcome.PairsMs + 500);
+            because.ItsTrue($"40 x 40 shared parents with 1,000 pairs load in about the time of the 3-group log ({outcome.SharedMs} ms for {outcome.SharedCount})", outcome.SharedMs <= 3 * outcome.PairsMs + 500);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static AccessLogBuilder SharedParents(TestSigner owner, int width)
+    {
+        AccessLogBuilder log = new AccessLogBuilder(owner);
+        for (int i = 0; i < width; i++)
+        {
+            log.Must(AccessChange.CreateGroup("a" + i, "owner", "a"), owner);
+            log.Must(AccessChange.CreateGroup("b" + i, "owner", "b"), owner);
+        }
+        log.Must(AccessChange.CreateGroup("c", "owner", "c"), owner);
+        for (int b = 0; b < width; b++)
+        {
+            for (int a = 0; a < width; a++)
+            {
+                log.Must(AccessChange.AddMember("a" + a, MemberRef.Group("b" + b)), owner);
+            }
+            log.Must(AccessChange.AddMember("b" + b, MemberRef.Group("c")), owner);
+        }
+        return log;
+    }
+
+    private static long Time(AccessLogBuilder log, TestSigner owner)
+    {
+        IReadOnlyList<byte[]> envelopes = log.Log.Envelopes;
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        AccessLogResult result = AccessStatementLog.Load(envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint);
+        watch.Stop();
+        return result.Verified ? watch.ElapsedMilliseconds : throw new InvalidOperationException($"The timing log didn't verify: {result.Refusal!.Code} at {result.Refusal.Seq}");
+    }
+
     private static byte[] ReplaceKey(byte[] envelope, TestSigner other)
     {
         AccessEnvelope decoded = AccessEnvelopeCodec.Decode(envelope).Value!;
@@ -473,6 +594,10 @@ public class AccessDirectoryShould : UnitTestMenuContainer
     private sealed record AuthorityOutcome(string OperatorAddsSelf, string AdminCreates, string AdminAdds, string AdminGrantsInside, string AdminGrantsOutside, string AdminGrantsEverything, string AdminChangesOperators, string AdminCreatesUnderOwner, string HelperOutsiderRevoke, BamAccess NewcomerLevel);
 
     private sealed record OwnerOutcome(string RemoveOne, string RemoveLast, string RemoveDirectWithNested, string EmptyNested, string Revoke, string Lower, string Same, string Again, string NotMember, string UnknownGrant, BamAccess OwnerLevel);
+
+    private sealed record VisitOutcome(int Groups, long AddActor, long AddGroup, long RemoveGroup);
+
+    private sealed record TimingOutcome(bool Ran, long PairsCount, long PairsMs, long FlatCount, long FlatMs, long LayersCount, long LayersMs, long SharedCount, long SharedMs);
 
     private sealed record GenesisOwnerOutcome(string Empty, string Stranger, string Mine);
 

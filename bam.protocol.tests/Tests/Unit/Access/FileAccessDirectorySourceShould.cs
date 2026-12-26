@@ -159,7 +159,10 @@ public class FileAccessDirectorySourceShould : UnitTestMenuContainer
                 BamAccess badLineAgain = LevelOf(source, operatorKey);
                 clock.Now += TimeSpan.FromHours(24);
                 BamAccess dayLater = LevelOf(source, operatorKey);
-                return new ContentOutcome(first, badUtf8.Directory is null, badUtf8.Problem, badUtf8Again, badLine.Directory is null, badLine.Problem, badLineAgain, dayLater);
+                File.Delete(path);
+                clock.Now += TimeSpan.FromSeconds(30);
+                string? missingAfterRefusal = source.Current.Problem;
+                return new ContentOutcome(first, badUtf8.Directory is null, badUtf8.Problem, badUtf8Again, badLine.Directory is null, badLine.Problem, badLineAgain, dayLater, missingAfterRefusal);
             }
             finally
             {
@@ -175,6 +178,7 @@ public class FileAccessDirectorySourceShould : UnitTestMenuContainer
             because.ItsTrue($"a line that isn't base64url gives no directory at once ({outcome.LineProblem})", outcome.LineClosed && outcome.LineProblem!.Contains("can't be decoded", StringComparison.Ordinal));
             because.ItsTrue($"and the next read in the window serves nothing either ({outcome.LineAgain})", outcome.LineAgain == BamAccess.Denied);
             because.ItsTrue($"a day later there's still nothing ({outcome.DayLater})", outcome.DayLater == BamAccess.Denied);
+            because.ItsTrue($"and when the refused file then goes missing, the refusal stays the reason ({outcome.MissingAfterRefusal})", outcome.MissingAfterRefusal is not null && outcome.MissingAfterRefusal.Contains("can't be decoded", StringComparison.Ordinal));
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -289,7 +293,7 @@ public class FileAccessDirectorySourceShould : UnitTestMenuContainer
 
     private static string TempFile() => Path.Combine(Path.GetTempPath(), "access-" + Guid.NewGuid().ToString("N") + ".log");
 
-    private sealed record ContentOutcome(BamAccess First, bool Utf8Closed, string? Utf8Problem, BamAccess Utf8Again, bool LineClosed, string? LineProblem, BamAccess LineAgain, BamAccess DayLater);
+    private sealed record ContentOutcome(BamAccess First, bool Utf8Closed, string? Utf8Problem, BamAccess Utf8Again, bool LineClosed, string? LineProblem, BamAccess LineAgain, BamAccess DayLater, string? MissingAfterRefusal);
 
     private sealed record AnchorOutcome(BamAccess Removed, bool Stale, bool ReplayClosed, string? Problem, BamAccess After);
 
