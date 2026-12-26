@@ -138,7 +138,7 @@ public class ResourceNamerShould : UnitTestMenuContainer
     [UnitTest]
     public void GiveTheNativeAndTheInvokeFormsOfOneMethodTheSameName()
     {
-        When.A<ResourceNamerShould>("names top-level and nested service methods from the type and method, and from OperationIdentifier.For's identifier", () => this, _ =>
+        When.A<ResourceNamerShould>("names top-level and nested service methods from the type and method, and from identifiers carrying the full, a simple or another namespace's type name", () => this, _ =>
         {
             string topLevelId = OperationIdentifier.For(typeof(AgentService), nameof(AgentService.Pause));
             string nestedId = OperationIdentifier.For(typeof(NestedService), nameof(NestedService.Resume));
@@ -147,7 +147,9 @@ public class ResourceNamerShould : UnitTestMenuContainer
                 Namer.ForOperationIdentifier(topLevelId)?.Value,
                 Namer.ForOperation(typeof(NestedService), nameof(NestedService.Resume))?.Value,
                 Namer.ForOperationIdentifier(nestedId)?.Value,
-                Namer.ForOperationIdentifier(topLevelId + ", Version=1.0.0.0, Culture=neutral, PublicKeyToken=null")?.Value);
+                Namer.ForOperationIdentifier(topLevelId + ", Version=1.0.0.0, Culture=neutral, PublicKeyToken=null")?.Value,
+                Namer.ForOperationIdentifier("AgentService+Pause, bam.protocol.tests")?.Value,
+                Namer.ForOperationIdentifier("Some.Other.Deep.Namespace.AgentService+Pause, other.assembly")?.Value);
         })
         .TheTest
         .ShouldPass<AgreementOutcome>((because, outcome) =>
@@ -155,6 +157,8 @@ public class ResourceNamerShould : UnitTestMenuContainer
             because.ItsTrue($"the top-level type's two forms agree ({outcome.TopLevelNative} / {outcome.TopLevelInvoke})", outcome.TopLevelNative == "bam://bambot/service/AgentService/Pause" && outcome.TopLevelInvoke == outcome.TopLevelNative);
             because.ItsTrue($"the nested type's two forms agree on its simple name ({outcome.NestedNative} / {outcome.NestedInvoke})", outcome.NestedNative == "bam://bambot/service/NestedService/Resume" && outcome.NestedInvoke == outcome.NestedNative);
             because.ItsTrue($"a fully qualified assembly name changes nothing ({outcome.QualifiedInvoke})", outcome.QualifiedInvoke == outcome.TopLevelNative);
+            because.ItsTrue($"an identifier carrying only the simple type name gives the same name ({outcome.SimpleInvoke})", outcome.SimpleInvoke == outcome.TopLevelNative);
+            because.ItsTrue($"so does one with any namespace: the simple name is what's named ({outcome.OtherNamespaceInvoke})", outcome.OtherNamespaceInvoke == outcome.TopLevelNative);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -210,7 +214,7 @@ public class ResourceNamerShould : UnitTestMenuContainer
 
     private sealed record RefusedOutcome(string?[] Refused, string? EightSegments);
 
-    private sealed record AgreementOutcome(string? TopLevelNative, string? TopLevelInvoke, string? NestedNative, string? NestedInvoke, string? QualifiedInvoke);
+    private sealed record AgreementOutcome(string? TopLevelNative, string? TopLevelInvoke, string? NestedNative, string? NestedInvoke, string? QualifiedInvoke, string? SimpleInvoke, string? OtherNamespaceInvoke);
 
     private sealed record ProductOutcome(string?[] Products, bool[] Refused, string Accepted);
 }
