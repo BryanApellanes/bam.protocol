@@ -1,5 +1,6 @@
 using Bam.Data.Objects;
 using Bam.Protocol.Data;
+using Bam.Protocol.Data.Links;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Profile.Registration;
@@ -29,7 +30,11 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
                 bool again = profiles.RemoveOrganization("contoso");
                 bool unknown = profiles.RemoveOrganization("nobody");
                 string blank = Catch(() => profiles.RemoveOrganization(" "));
-                return new EmptyOutcome(removed, again, unknown, profiles.FindOrganizationByHandle("contoso") is null, profiles.FindOrganizationByHandle("fabrikam") is not null, blank);
+                bool contosoGone = profiles.FindOrganizationByHandle("contoso") is null;
+                string reRegistered = Catch(() => profiles.RegisterOrganization(new OrganizationRegistrationData { Handle = "contoso", Name = "Someone else" }) is not null);
+                string otherCase = Catch(() => profiles.RegisterOrganization(new OrganizationRegistrationData { Handle = "CONTOSO", Name = "Someone else" }) is not null);
+                string fresh = Catch(() => profiles.RegisterOrganization(new OrganizationRegistrationData { Handle = "contoso2", Name = "Contoso 2" }) is not null);
+                return new EmptyOutcome(removed, again, unknown, contosoGone, profiles.FindOrganizationByHandle("fabrikam") is not null, blank, reRegistered, otherCase, fresh, profiles.FindOrganizationByHandle("contoso") is null);
             })
         .TheTest
         .ShouldPass<EmptyOutcome>((because, outcome) =>
@@ -40,6 +45,10 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
             because.ItsTrue("contoso is no longer found", outcome.ContosoGone);
             because.ItsTrue("fabrikam is still there", outcome.FabrikamKept);
             because.ItsTrue($"a blank handle is refused ({outcome.Blank})", outcome.Blank.StartsWith(nameof(ArgumentException), StringComparison.Ordinal));
+            because.ItsTrue($"the deleted handle stays reserved ({outcome.ReRegistered})", Refused(outcome.ReRegistered, "belonged to a deleted organization"));
+            because.ItsTrue($"in any case ({outcome.OtherCase})", Refused(outcome.OtherCase, "belonged to a deleted organization"));
+            because.ItsTrue($"a different handle still registers ({outcome.Fresh})", outcome.Fresh == "no exception");
+            because.ItsTrue("and nothing took contoso again", outcome.StillGone);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -94,6 +103,54 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseACertificateExtraPropertiesASharedHandleOrAnUnreadableMembership()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseACertificateExtraPropertiesASharedHandleOrAnUnreadableMembership));
+
+        When.A<EncryptedProfileRepository>("refuses adatum with a certificate, litware with extra properties, tailspin registered twice, Acme with alice in tenant/acme/, then anything once a membership can't be read",
+            () => new EncryptedProfileRepository(store),
+            (profiles) =>
+            {
+                ProfileManager manager = new ProfileManager(profiles);
+                foreach (string handle in new[] { "adatum", "litware", "tailspin", "tailspin", "Acme", "zeta" })
+                {
+                    manager.RegisterOrganization(new OrganizationRegistrationData { Handle = handle, Name = handle });
+                }
+                store.Create(new OrganizationCertificateData { OrganizationHandle = "adatum", CertificateHash = "aa", CertificateHashAlgorithm = "SHA256" });
+                store.Create(new OrganizationAdditionalProperties { OrganizationHandle = "litware", AdditionalPropertyHandle = "colour" });
+                profiles.SavePerson(new PersonData { Handle = "alice", FirstName = "alice" });
+                profiles.AddPersonToGroup("alice", EncryptedProfileRepository.TenantGroupPrefix("acme") + "members");
+
+                string withCertificate = Catch(() => manager.RemoveOrganization("adatum"));
+                string withProperties = Catch(() => manager.RemoveOrganization("litware"));
+                string shared = Catch(() => manager.RemoveOrganization("tailspin"));
+                int tailspins = store.Query<OrganizationData>(o => o.Handle == "tailspin").Count();
+                string otherCase = Catch(() => manager.RemoveOrganization("Acme"));
+
+                store.Create(new GroupMembershipData { PersonHandle = "carol", GroupName = null! });
+                string unreadable = Catch(() => manager.RemoveOrganization("zeta"));
+                bool allKept = new[] { "adatum", "litware", "Acme", "zeta" }.All(h => manager.FindOrganizationByHandle(h) is not null);
+                return new RecordsOutcome(withCertificate, withProperties, shared, tailspins, otherCase, unreadable, allKept);
+            })
+        .TheTest
+        .ShouldPass<RecordsOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a certificate stops it ({outcome.WithCertificate})", Refused(outcome.WithCertificate, "a certificate"));
+            because.ItsTrue($"additional properties stop it ({outcome.WithProperties})", Refused(outcome.WithProperties, "additional properties"));
+            because.ItsTrue($"two organizations under one handle stop it ({outcome.Shared})", Refused(outcome.Shared, "2 organizations have the handle 'tailspin'"));
+            because.ItsTrue($"and both tailspins are left ({outcome.Tailspins})", outcome.Tailspins == 2);
+            because.ItsTrue($"alice in tenant/acme/ holds Acme ({outcome.OtherCase})", Refused(outcome.OtherCase, "1 person in its groups"));
+            because.ItsTrue($"a membership whose group can't be read stops it ({outcome.Unreadable})", Refused(outcome.Unreadable, "a group membership that can't be read"));
+            because.ItsTrue("and every refused organization is left in place", outcome.AllKept);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static bool Refused(string outcome, string named) =>
+        outcome.StartsWith(nameof(InvalidOperationException), StringComparison.Ordinal) && outcome.Contains(named, StringComparison.Ordinal);
+
     private static string Catch(Func<bool> action)
     {
         try
@@ -107,7 +164,9 @@ public class OrganizationDeleteShould : UnitTestMenuContainer
         }
     }
 
-    private sealed record EmptyOutcome(bool Removed, bool Again, bool Unknown, bool ContosoGone, bool FabrikamKept, string Blank);
+    private sealed record EmptyOutcome(bool Removed, bool Again, bool Unknown, bool ContosoGone, bool FabrikamKept, string Blank, string ReRegistered, string OtherCase, string Fresh, bool StillGone);
+
+    private sealed record RecordsOutcome(string WithCertificate, string WithProperties, string Shared, int Tailspins, string OtherCase, string Unreadable, bool AllKept);
 
     private sealed record HeldOutcome(string WithPerson, bool ContosoKept, string WithAddress, bool NorthwindKept, bool NeighbourRemoved, bool RemovedOnceEmpty);
 }

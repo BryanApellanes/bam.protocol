@@ -351,6 +351,3 @@ MigrationBackup/
 
 # bam.test run artifacts (test object stores written under ./.bam/tests)
 .bam/
-
-# local test build output
-.out*/

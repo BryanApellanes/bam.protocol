@@ -16,8 +16,9 @@ public interface IProfileManager
     OrganizationData FindOrganizationByHandle(string handle);
 
     /// <summary>
-    /// Removes an organization that holds nothing (see <see cref="IProfileRepository.DeleteOrganization"/>). It
-    /// refuses one that still has people or records, and leaves it in place.
+    /// Removes an organization that holds nothing in the profile store (see
+    /// <see cref="IProfileRepository.DeleteOrganization"/>). It refuses one that still has people or records there,
+    /// and leaves it in place. Members kept in the signed access directory or in configuration aren't checked.
     /// </summary>
     /// <param name="handle">The organization's handle.</param>
     /// <returns>Whether an organization was removed; false when none had the handle.</returns>

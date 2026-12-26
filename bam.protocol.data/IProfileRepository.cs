@@ -166,14 +166,26 @@ public interface IProfileRepository
     int DeleteGroupMemberships(string personHandle);
 
     /// <summary>
-    /// Deletes an organization that holds nothing: no one in any of its <c>tenant/&lt;handle&gt;/</c> groups, and no
-    /// mailing address, certificate or additional properties recorded for it. Onboarding uses this to undo an
-    /// organization it created (bamtk#518); it must never take an organization holding anyone's data.
+    /// Deletes an organization that holds nothing in this profile store: no one in any of its
+    /// <c>tenant/&lt;handle&gt;/</c> groups recorded here, and no mailing address, certificate or additional properties.
+    /// Onboarding uses this to undo an organization it created (bamtk#518).
+    /// <para>
+    /// It sees only this store. Tenant members kept in the signed access directory (bam.protocol#242) or in
+    /// configuration are not checked: a caller that uses those must check them itself before calling this. Empty
+    /// <c>GroupData</c> rows for the organization's groups are left behind.
+    /// </para>
+    /// <para>
+    /// It refuses when more than one organization has the handle, since the handle can't tell them apart, and when a
+    /// group membership in the store can't be read.
+    /// </para>
+    /// <para>
+    /// The handle stays reserved: saving an organization under it again, in any case, is refused.
+    /// </para>
     /// </summary>
     /// <param name="handle">The organization's handle.</param>
     /// <returns>How many organization rows were deleted: 0 when none is left.</returns>
-    /// <exception cref="InvalidOperationException">The organization still holds something, which the message names;
-    /// nothing is deleted.</exception>
+    /// <exception cref="InvalidOperationException">The organization still holds something, which the message names,
+    /// or more than one organization has the handle; nothing is deleted.</exception>
     int DeleteOrganization(string handle);
 
     /// <summary>
