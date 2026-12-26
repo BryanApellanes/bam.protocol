@@ -486,7 +486,7 @@ public class AccessDirectoryShould : UnitTestMenuContainer
         {
             if (Environment.GetEnvironmentVariable("BAM_ACCESS_TIMING") != "1")
             {
-                return new TimingOutcome(false, 0, 0, 0, 0, 0, 0, 0, 0);
+                return new TimingOutcome(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             }
             using TestSigner owner = new TestSigner("bryan");
             using TestSigner member = new TestSigner("ops");
@@ -522,7 +522,19 @@ public class AccessDirectoryShould : UnitTestMenuContainer
             {
                 shared.Must(AccessChange.AddMember("c", MemberRef.Group("d")), owner).Must(AccessChange.RemoveMember("c", MemberRef.Group("d")), owner);
             }
-            return new TimingOutcome(true, pairs.Directory.Count, Time(pairs, owner), flat.Directory.Count, Time(flat, owner), layers.Directory.Count, Time(layers, owner), shared.Directory.Count, Time(shared, owner));
+            // The round-3 security shape: the signer in 2,500 groups, each granted twice on one resource with 8 long segments.
+            string segment = new string('s', 120);
+            ResourceName longName = ResourceName.Parse("bam://bambot/" + string.Join("/", Enumerable.Repeat(segment, 8)));
+            AccessLogBuilder grants = new AccessLogBuilder(owner);
+            for (int i = 0; i < 2_500; i++)
+            {
+                grants.Must(AccessChange.CreateGroup("g" + i, "owner", "g"), owner).Must(AccessChange.AddMember("g" + i, owner.Actor), owner);
+            }
+            for (int i = 0; grants.Directory.Count < 9_984; i++)
+            {
+                grants.Must(AccessChange.Grant("g" + (i % 2_500), longName, i < 2_500 ? BamAccess.Read : BamAccess.Execute), owner);
+            }
+            return new TimingOutcome(true, pairs.Directory.Count, Time(pairs, owner), flat.Directory.Count, Time(flat, owner), layers.Directory.Count, Time(layers, owner), shared.Directory.Count, Time(shared, owner), grants.Directory.Count, Time(grants, owner));
         })
         .TheTest
         .ShouldPass<TimingOutcome>((because, outcome) =>
@@ -532,10 +544,11 @@ public class AccessDirectoryShould : UnitTestMenuContainer
                 because.ItsTrue("timing runs only with BAM_ACCESS_TIMING=1", true);
                 return;
             }
-            System.Console.WriteLine($"ACCESS-TIMING pairs {outcome.PairsCount} statements {outcome.PairsMs} ms; flat {outcome.FlatCount} {outcome.FlatMs} ms; four layers of 40 {outcome.LayersCount} {outcome.LayersMs} ms; 40x40 shared with 1,000 pairs {outcome.SharedCount} {outcome.SharedMs} ms");
+            System.Console.WriteLine($"ACCESS-TIMING pairs {outcome.PairsCount} statements {outcome.PairsMs} ms; flat {outcome.FlatCount} {outcome.FlatMs} ms; four layers of 40 {outcome.LayersCount} {outcome.LayersMs} ms; 40x40 shared with 1,000 pairs {outcome.SharedCount} {outcome.SharedMs} ms; 2,500 groups with long-name grants {outcome.GrantsCount} {outcome.GrantsMs} ms");
             because.ItsTrue($"a flat log loads in about the time of the 3-group log ({outcome.FlatMs} ms vs {outcome.PairsMs} ms)", outcome.FlatMs <= 3 * outcome.PairsMs + 500);
             because.ItsTrue($"four layers of shared parents load in about the time of the 3-group log ({outcome.LayersMs} ms for {outcome.LayersCount})", outcome.LayersMs <= 3 * outcome.PairsMs + 500);
             because.ItsTrue($"40 x 40 shared parents with 1,000 pairs load in about the time of the 3-group log ({outcome.SharedMs} ms for {outcome.SharedCount})", outcome.SharedMs <= 3 * outcome.PairsMs + 500);
+            because.ItsTrue($"2,500 groups with grants on a long name load within 2.5x of the 3-group log ({outcome.GrantsMs} ms vs {outcome.PairsMs} ms)", outcome.GrantsMs * 2 <= 5 * outcome.PairsMs + 500);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -554,8 +567,8 @@ public class AccessDirectoryShould : UnitTestMenuContainer
             ResourceName pause = ResourceName.Parse("bam://bambot/service/AgentService/Pause");
             AccessLogBuilder log = new AccessLogBuilder(owner)
                 .Must(AccessChange.CreateGroup("admins", "owner", "admins"), owner)
-                .Must(AccessChange.CreateGroup("team", "admins", "team"), owner)
                 .Must(AccessChange.AddMember("admins", manager.Actor), owner);
+            log.Must(AccessChange.CreateGroup("team", "admins", "team"), manager);
             string managerBefore = log.Try(AccessChange.AddMember("team", someone.Actor), manager);
             log.Must(AccessChange.RemoveMember("admins", manager.Actor), owner);
             string managerAfter = log.Try(AccessChange.AddMember("team", MemberRef.Account("acct1")), manager);
@@ -564,8 +577,8 @@ public class AccessDirectoryShould : UnitTestMenuContainer
                 .Must(AccessChange.Grant("parent", ResourceName.Parse("bam://bambot"), BamAccess.Execute), owner)
                 .Must(AccessChange.CreateGroup("child", "owner", "child"), owner)
                 .Must(AccessChange.AddMember("child", nested.Actor), owner)
-                .Must(AccessChange.AddMember("parent", MemberRef.Group("child")), owner)
-                .Must(AccessChange.CreateGroup("ward", "parent", "ward"), owner);
+                .Must(AccessChange.AddMember("parent", MemberRef.Group("child")), owner);
+            log.Must(AccessChange.CreateGroup("ward", "parent", "ward"), nested);
             BamAccess linkedLevel = log.Directory.LevelFor(new[] { nested.Actor }, pause);
             string linkedAuthority = log.Try(AccessChange.AddMember("ward", someone.Actor), nested);
             log.Must(AccessChange.RemoveMember("parent", MemberRef.Group("child")), owner);
@@ -611,8 +624,8 @@ public class AccessDirectoryShould : UnitTestMenuContainer
             using TestSigner someone = new TestSigner("sam");
             AccessLogBuilder log = new AccessLogBuilder(owner)
                 .Must(AccessChange.CreateGroup("admins", "owner", "admins"), owner)
-                .Must(AccessChange.CreateGroup("team", "admins", "team"), owner)
                 .Must(AccessChange.AddMember("admins", owner.Actor), owner)
+                .Must(AccessChange.CreateGroup("team", "admins", "team"), owner)
                 .Must(AccessChange.AddMember("team", someone.Actor), owner)
                 .Must(AccessChange.RemoveMember("admins", owner.Actor), owner);
             byte[] afterLeaving = log.Sign(AccessChange.RemoveMember("team", someone.Actor), owner);
@@ -715,7 +728,7 @@ public class AccessDirectoryShould : UnitTestMenuContainer
 
     private sealed record VisitOutcome(int Groups, long AddActor, long AddGroup, long RemoveGroup);
 
-    private sealed record TimingOutcome(bool Ran, long PairsCount, long PairsMs, long FlatCount, long FlatMs, long LayersCount, long LayersMs, long SharedCount, long SharedMs);
+    private sealed record TimingOutcome(bool Ran, long PairsCount, long PairsMs, long FlatCount, long FlatMs, long LayersCount, long LayersMs, long SharedCount, long SharedMs, long GrantsCount, long GrantsMs);
 
     private sealed record GenesisOwnerOutcome(string Empty, string Stranger, string Mine);
 
