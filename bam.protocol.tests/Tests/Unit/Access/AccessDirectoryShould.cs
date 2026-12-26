@@ -1,0 +1,372 @@
+using System.Text;
+using Bam.Protocol.Access;
+using Bam.Protocol.Profile;
+using Bam.Test;
+
+namespace Bam.Protocol.Tests.Unit.Access;
+
+[UnitTestMenu("AccessDirectory Should", Selector = "access")]
+public class AccessDirectoryShould : UnitTestMenuContainer
+{
+    private static readonly ResourceName Bambot = ResourceName.Parse("bam://bambot");
+    private static readonly ResourceName Service = ResourceName.Parse("bam://bambot/service");
+    private static readonly ResourceName Pause = ResourceName.Parse("bam://bambot/service/AgentService/Pause");
+    private static readonly ResourceName Admin = ResourceName.Parse("bam://bambot/admin/agents");
+    private static readonly ResourceName Other = ResourceName.Parse("bam://airroamer/admin");
+
+    [UnitTest]
+    public void ResolveNestedGroupsToTheHighestLevelGrantedOnTheResourceOrAbove()
+    {
+        When.A<AccessDirectoryShould>("nests three groups with grants at different heights and asks what an agent, the owner and an outsider hold (bam.protocol#242)", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner agent = new TestSigner("bambot");
+            using TestSigner outsider = new TestSigner("mallory");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("g1", "owner", "outer"), owner)
+                .Must(AccessChange.CreateGroup("g2", "owner", "middle"), owner)
+                .Must(AccessChange.CreateGroup("g3", "owner", "inner"), owner)
+                .Must(AccessChange.AddMember("g3", agent.Actor), owner)
+                .Must(AccessChange.AddMember("g2", MemberRef.Group("g3")), owner)
+                .Must(AccessChange.AddMember("g1", MemberRef.Group("g2")), owner)
+                .Must(AccessChange.Grant("g1", Bambot, BamAccess.Read), owner)
+                .Must(AccessChange.Grant("g2", Service, BamAccess.Execute), owner)
+                .Must(AccessChange.Grant("g3", Service, BamAccess.Read), owner);
+            AccessDirectory directory = log.Directory;
+            MemberRef[] asAgent = { agent.Actor };
+            MemberRef otherKey = MemberRef.Actor("bambot", outsider.Fingerprint);
+            return new NestingOutcome(
+                directory.GroupsOf(asAgent).OrderBy(name => name, StringComparer.Ordinal).ToList(),
+                directory.LevelFor(asAgent, Pause),
+                directory.LevelFor(asAgent, Admin),
+                directory.LevelFor(asAgent, Other),
+                directory.LevelFor(new[] { owner.Actor }, Other),
+                directory.LevelFor(new[] { outsider.Actor }, Pause),
+                directory.LevelFor(new[] { otherKey }, Pause),
+                directory.LevelFor(new[] { MemberRef.Group("g3") }, Pause),
+                directory.LevelFor(Array.Empty<MemberRef>(), Pause));
+        })
+        .TheTest
+        .ShouldPass<NestingOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the agent is in its group and every group above it ({string.Join(",", outcome.AgentGroups)})", outcome.AgentGroups.SequenceEqual(new[] { "g1", "g2", "g3" }));
+            because.ItsTrue($"under bam://bambot/service the highest grant wins: Execute from g2 over Read from g3 and g1 ({outcome.Pause})", outcome.Pause == BamAccess.Execute);
+            because.ItsTrue($"elsewhere under bam://bambot only g1's Read applies ({outcome.Admin})", outcome.Admin == BamAccess.Read);
+            because.ItsTrue($"another product gets nothing ({outcome.Other})", outcome.Other == BamAccess.Denied);
+            because.ItsTrue($"the owner holds Write on everything ({outcome.OwnerOther})", outcome.OwnerOther == BamAccess.Write);
+            because.ItsTrue($"an outsider holds nothing ({outcome.Outsider})", outcome.Outsider == BamAccess.Denied);
+            because.ItsTrue($"the agent's handle with another key holds nothing ({outcome.OtherKey})", outcome.OtherKey == BamAccess.Denied);
+            because.ItsTrue($"a group isn't a principal ({outcome.GroupAsPrincipal})", outcome.GroupAsPrincipal == BamAccess.Denied);
+            because.ItsTrue($"no principals hold nothing ({outcome.Nobody})", outcome.Nobody == BamAccess.Denied);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseLoopsAndChainsOfMoreThanFourGroups()
+    {
+        When.A<AccessDirectoryShould>("builds a chain of four groups, then tries a loop, a self-member, a fifth level, and a two-level group under the third", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            AccessLogBuilder log = new AccessLogBuilder(owner);
+            foreach (string name in new[] { "g1", "g2", "g3", "g4", "g5", "h1", "h2" })
+            {
+                log.Must(AccessChange.CreateGroup(name, "owner", name), owner);
+            }
+            log.Must(AccessChange.AddMember("g1", MemberRef.Group("g2")), owner)
+               .Must(AccessChange.AddMember("g2", MemberRef.Group("g3")), owner)
+               .Must(AccessChange.AddMember("h1", MemberRef.Group("h2")), owner);
+            string fourth = log.Try(AccessChange.AddMember("g3", MemberRef.Group("g4")), owner);
+            return new DepthOutcome(
+                fourth,
+                log.Try(AccessChange.AddMember("g4", MemberRef.Group("g1")), owner),
+                log.Try(AccessChange.AddMember("g2", MemberRef.Group("g2")), owner),
+                log.Try(AccessChange.AddMember("g4", MemberRef.Group("g5")), owner),
+                log.Try(AccessChange.AddMember("g3", MemberRef.Group("h1")), owner),
+                log.Try(AccessChange.AddMember("g2", MemberRef.Group("h1")), owner),
+                log.Try(AccessChange.AddMember("g1", MemberRef.Group("nope")), owner));
+        })
+        .TheTest
+        .ShouldPass<DepthOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a chain of four groups is allowed ({outcome.Fourth})", outcome.Fourth == "ok");
+            because.ItsTrue($"closing a loop is refused ({outcome.Loop})", outcome.Loop == "WouldCycle");
+            because.ItsTrue($"a group can't contain itself ({outcome.Self})", outcome.Self == "WouldCycle");
+            because.ItsTrue($"a fifth level is refused ({outcome.Fifth})", outcome.Fifth == "TooDeep");
+            because.ItsTrue($"so is a two-level group under the third ({outcome.TallUnderThird})", outcome.TallUnderThird == "TooDeep");
+            because.ItsTrue($"the same two-level group under the second fits ({outcome.TallUnderSecond})", outcome.TallUnderSecond == "ok");
+            because.ItsTrue($"an unknown member group is refused ({outcome.Unknown})", outcome.Unknown == "UnknownGroup");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseChangesFromKeysThatDontManageTheGroupOrHoldWriteOnTheResource()
+    {
+        When.A<AccessDirectoryShould>("has an operator, a product admin and an agent owner each try changes beyond what they manage or hold", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner operatorKey = new TestSigner("ops");
+            using TestSigner admin = new TestSigner("alice");
+            using TestSigner person = new TestSigner("carol");
+            using TestSigner newcomer = new TestSigner("dave");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("bambot/operators", "owner", "operators"), owner)
+                .Must(AccessChange.CreateGroup("bambot/admins", "owner", "admins"), owner)
+                .Must(AccessChange.CreateGroup("agents/carol", "owner", "carol's agents"), owner)
+                .Must(AccessChange.AddMember("bambot/operators", operatorKey.Actor), owner)
+                .Must(AccessChange.AddMember("bambot/admins", admin.Actor), owner)
+                .Must(AccessChange.Grant("bambot/admins", Bambot, BamAccess.Write), owner)
+                .Must(AccessChange.Grant("bambot/operators", Bambot, BamAccess.Execute), owner);
+            string operatorAddsSelf = log.Try(AccessChange.AddMember("bambot/operators", newcomer.Actor), operatorKey);
+            string adminCreates = log.Try(AccessChange.CreateGroup("bambot/helpers", "bambot/admins", "helpers"), admin);
+            string adminAdds = log.Try(AccessChange.AddMember("bambot/helpers", newcomer.Actor), admin);
+            string adminGrantsInside = log.Try(AccessChange.Grant("bambot/helpers", Service, BamAccess.Execute), admin);
+            string adminGrantsOutside = log.Try(AccessChange.Grant("bambot/helpers", Other, BamAccess.Read), admin);
+            string adminGrantsEverything = log.Try(AccessChange.Grant("bambot/helpers", ResourceName.All, BamAccess.Read), admin);
+            string adminChangesOperators = log.Try(AccessChange.Grant("bambot/operators", Service, BamAccess.Write), admin);
+            string adminCreatesUnderOwner = log.Try(AccessChange.CreateGroup("bambot/x", "owner", "x"), admin);
+            log.Must(AccessChange.CreateGroup("agents/carol2", "bambot/admins", "delegated"), admin);
+            string helperOutsiderRevoke = log.Try(AccessChange.Revoke("bambot/helpers", Service), operatorKey);
+            return new AuthorityOutcome(operatorAddsSelf, adminCreates, adminAdds, adminGrantsInside, adminGrantsOutside, adminGrantsEverything, adminChangesOperators, adminCreatesUnderOwner, helperOutsiderRevoke,
+                log.Directory.LevelFor(new[] { newcomer.Actor }, Pause));
+        })
+        .TheTest
+        .ShouldPass<AuthorityOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"an operator can't add to the group the owner manages ({outcome.OperatorAddsSelf})", outcome.OperatorAddsSelf == "NotAManager");
+            because.ItsTrue($"an admin creates a group their own group manages ({outcome.AdminCreates})", outcome.AdminCreates == "ok");
+            because.ItsTrue($"and adds to it ({outcome.AdminAdds})", outcome.AdminAdds == "ok");
+            because.ItsTrue($"and grants it what the admin holds Write on ({outcome.AdminGrantsInside})", outcome.AdminGrantsInside == "ok");
+            because.ItsTrue($"but not another product ({outcome.AdminGrantsOutside})", outcome.AdminGrantsOutside == "NoWriteOnResource");
+            because.ItsTrue($"nor everything ({outcome.AdminGrantsEverything})", outcome.AdminGrantsEverything == "NoWriteOnResource");
+            because.ItsTrue($"nor a group the owner manages, even inside the product ({outcome.AdminChangesOperators})", outcome.AdminChangesOperators == "NotAManager");
+            because.ItsTrue($"nor create a group the owner would manage ({outcome.AdminCreatesUnderOwner})", outcome.AdminCreatesUnderOwner == "NotAManager");
+            because.ItsTrue($"an operator can't revoke a grant on a group it doesn't manage ({outcome.HelperOutsiderRevoke})", outcome.HelperOutsiderRevoke == "NotAManager");
+            because.ItsTrue($"the delegated grant took effect ({outcome.NewcomerLevel})", outcome.NewcomerLevel == BamAccess.Execute);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NeverLeaveTheOwnerGroupWithoutAKeyOrChangeItsGrant()
+    {
+        When.A<AccessDirectoryShould>("removes owner members down to the last, nests the owner's keys in a group, and tries to change the owner's grant", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner second = new TestSigner("bryan2");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.AddMember("owner", second.Actor), owner);
+            string removeOne = log.Try(AccessChange.RemoveMember("owner", owner.Actor), second);
+            string removeLast = log.Try(AccessChange.RemoveMember("owner", second.Actor), second);
+            log.Must(AccessChange.CreateGroup("keys", "owner", "owner keys"), second)
+               .Must(AccessChange.AddMember("keys", owner.Actor), second)
+               .Must(AccessChange.AddMember("owner", MemberRef.Group("keys")), second);
+            string removeDirectWithNested = log.Try(AccessChange.RemoveMember("owner", second.Actor), second);
+            string emptyNested = log.Try(AccessChange.RemoveMember("keys", owner.Actor), owner);
+            string revoke = log.Try(AccessChange.Revoke("owner", ResourceName.All), owner);
+            string lower = log.Try(AccessChange.Grant("owner", ResourceName.All, BamAccess.Read), owner);
+            string same = log.Try(AccessChange.Grant("owner", Bambot, BamAccess.Write), owner);
+            string again = log.Try(AccessChange.Grant("owner", Bambot, BamAccess.Write), owner);
+            string notMember = log.Try(AccessChange.RemoveMember("keys", second.Actor), owner);
+            string unknownGrant = log.Try(AccessChange.Revoke("keys", Bambot), owner);
+            return new OwnerOutcome(removeOne, removeLast, removeDirectWithNested, emptyNested, revoke, lower, same, again, notMember, unknownGrant, log.Directory.LevelFor(new[] { owner.Actor }, Other));
+        })
+        .TheTest
+        .ShouldPass<OwnerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"one of two owner keys can be removed ({outcome.RemoveOne})", outcome.RemoveOne == "ok");
+            because.ItsTrue($"the last can't ({outcome.RemoveLast})", outcome.RemoveLast == "WouldOrphanOwner");
+            because.ItsTrue($"a direct key can go while a nested group still holds one ({outcome.RemoveDirectWithNested})", outcome.RemoveDirectWithNested == "ok");
+            because.ItsTrue($"but emptying that nested group would orphan the owner ({outcome.EmptyNested})", outcome.EmptyNested == "WouldOrphanOwner");
+            because.ItsTrue($"the owner's Write on bam://* can't be revoked ({outcome.Revoke})", outcome.Revoke == "OwnerGrantFixed");
+            because.ItsTrue($"or lowered ({outcome.Lower})", outcome.Lower == "OwnerGrantFixed");
+            because.ItsTrue($"other owner grants are ordinary ({outcome.Same})", outcome.Same == "ok");
+            because.ItsTrue($"a grant already in place is refused ({outcome.Again})", outcome.Again == "SameGrant");
+            because.ItsTrue($"removing a non-member is refused ({outcome.NotMember})", outcome.NotMember == "NotAMember");
+            because.ItsTrue($"revoking a grant that isn't there is refused ({outcome.UnknownGrant})", outcome.UnknownGrant == "UnknownGrant");
+            because.ItsTrue($"the remaining owner key still holds Write everywhere ({outcome.OwnerLevel})", outcome.OwnerLevel == BamAccess.Write);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseATamperedReorderedOrMisplacedLog()
+    {
+        When.A<AccessDirectoryShould>("verifies a good log, then copies with a changed byte, two statements swapped, one dropped, another level, a forged signer, a high-S signature and time going back", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner forger = new TestSigner("mallory");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("g1", "owner", "one"), owner)
+                .Must(AccessChange.AddMember("g1", forger.Actor), owner)
+                .Must(AccessChange.Grant("g1", Bambot, BamAccess.Read), owner);
+            List<byte[]> good = log.Log.Envelopes.ToList();
+
+            List<byte[]> changed = good.Select(envelope => (byte[])envelope.Clone()).ToList();
+            int at = Array.IndexOf(changed[2], (byte)'m', 20);
+            changed[2][at] = (byte)'n';
+            List<byte[]> swapped = new List<byte[]> { good[0], good[2], good[1], good[3] };
+            List<byte[]> dropped = new List<byte[]> { good[0], good[2], good[3] };
+
+            AccessLogBuilder forged = new AccessLogBuilder(owner);
+            byte[] fromForger = forged.Sign(AccessChange.CreateGroup("evil", "owner", "x"), forger);
+            byte[] wrongKey = ReplaceKey(AccessStatementSigner.Sign(AccessStatementLog.Empty(AccessDirectoryLevel.Dev).Next(AccessChange.Genesis(owner.Actor), owner.Fingerprint, 1), owner.Key), forger);
+
+            AccessEnvelope decoded = AccessEnvelopeCodec.Decode(log.Sign(AccessChange.CreateGroup("g8", "owner", "x"), owner)).Value!;
+            byte[] highS = AccessEnvelopeCodec.Encode(decoded with { Signature = HighS(decoded.Signature) });
+
+            AccessLogBuilder clock = new AccessLogBuilder(owner);
+            clock.Time -= 10;
+            byte[] back = clock.Sign(AccessChange.CreateGroup("late", "owner", "x"), owner);
+
+            return new TamperOutcome(
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Dev)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(changed, AccessDirectoryLevel.Dev)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(swapped, AccessDirectoryLevel.Dev)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(dropped, AccessDirectoryLevel.Dev)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Test)),
+                AccessLogBuilder.Describe(forged.Log.Append(fromForger)),
+                AccessLogBuilder.Describe(AccessStatementLog.Empty(AccessDirectoryLevel.Dev).Append(wrongKey)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good.Take(4).Append(highS).ToList(), AccessDirectoryLevel.Dev)),
+                AccessLogBuilder.Describe(clock.Log.Append(back)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Dev, 3)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(new List<byte[]> { new byte[] { 1, 2, 3 } }, AccessDirectoryLevel.Dev)));
+        })
+        .TheTest
+        .ShouldPass<TamperOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the good log verifies ({outcome.Good})", outcome.Good == "ok");
+            because.ItsTrue($"a changed byte is caught at that statement ({outcome.Changed})", outcome.Changed is "BadSignature@2" or "Malformed@2");
+            because.ItsTrue($"swapped statements are caught ({outcome.Swapped})", outcome.Swapped == "WrongSeq@1");
+            because.ItsTrue($"a dropped statement is caught ({outcome.Dropped})", outcome.Dropped == "WrongSeq@1");
+            because.ItsTrue($"a dev log isn't a test log ({outcome.OtherLevel})", outcome.OtherLevel == "WrongDirectory@0");
+            because.ItsTrue($"a key that isn't the owner's can't create groups the owner manages ({outcome.Forger})", outcome.Forger == "NotAManager");
+            because.ItsTrue($"an envelope whose key isn't the signer is refused ({outcome.WrongKey})", outcome.WrongKey == "WrongSignerKey");
+            because.ItsTrue($"a high-S signature is refused ({outcome.HighS})", outcome.HighS == "NonCanonicalSignature@4");
+            because.ItsTrue($"time going back is refused ({outcome.Back})", outcome.Back == "TimeWentBack");
+            because.ItsTrue($"a log over the host's limit is refused ({outcome.TooLong})", outcome.TooLong == "TooManyStatements@3");
+            because.ItsTrue($"junk is malformed ({outcome.Junk})", outcome.Junk == "Malformed@0");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void PlaceGenesisFirstAndOnlyFirstSignedByTheOwnersKey()
+    {
+        When.A<AccessDirectoryShould>("tries genesis signed by another key, a second genesis, and an ordinary statement first", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner other = new TestSigner("mallory");
+            AccessStatementLog empty = AccessStatementLog.Empty(AccessDirectoryLevel.Dev);
+            byte[] wrongSigner = AccessStatementSigner.Sign(empty.Next(AccessChange.Genesis(owner.Actor), other.Fingerprint, 1), other.Key);
+            byte[] notGenesis = AccessStatementSigner.Sign(empty.Next(AccessChange.CreateGroup("g", "owner", "g"), owner.Fingerprint, 1), owner.Key);
+            AccessLogBuilder log = new AccessLogBuilder(owner);
+            return new GenesisOutcome(
+                AccessLogBuilder.Describe(empty.Append(wrongSigner)),
+                AccessLogBuilder.Describe(AccessStatementLog.Empty(AccessDirectoryLevel.Dev).Append(notGenesis)),
+                log.Try(AccessChange.Genesis(owner.Actor), owner),
+                log.Directory.Group("owner")?.ManagedBy,
+                log.Directory.Grants.Count);
+        })
+        .TheTest
+        .ShouldPass<GenesisOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"genesis signed by a key that isn't the named owner's is refused ({outcome.WrongSigner})", outcome.WrongSigner == "GenesisSigner");
+            because.ItsTrue($"a log can't start without genesis ({outcome.NotGenesis})", outcome.NotGenesis == "GenesisOutOfPlace");
+            because.ItsTrue($"a second genesis is refused ({outcome.Second})", outcome.Second == "GenesisOutOfPlace");
+            because.ItsTrue($"genesis makes the owner group manage itself ({outcome.OwnerManagedBy})", outcome.OwnerManagedBy == "owner");
+            because.ItsTrue($"with one grant, Write on bam://* ({outcome.Grants})", outcome.Grants == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SpellEachNameAndStatementOneWay()
+    {
+        When.A<AccessDirectoryShould>("parses resource names and member refs in good and bad spellings, and decodes payloads changed in ways a reader must refuse", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            string[] goodResources = { "bam://*", "bam://bambot", "bam://bambot/service/AgentService/Pause", "bam://bam-toolkit.sh/admin" };
+            string[] badResources = { "bam://", "bam://Bambot", "bam://bambot/", "bam://bambot//x", "bam://bambot/./x", "bam://bambot/../x", "bam://bambot/a%20b", "bam://bambot?x", "http://bambot", "bam://*/x", "bam://bambot/a/b/c/d/e/f/g/h/i" };
+            string[] goodMembers = { "account:bryan", "actor:bambot@" + owner.Fingerprint, "group:bambot/operators" };
+            string[] badMembers = { "account:Bryan", "actor:bambot@" + owner.Fingerprint.ToUpperInvariant(), "actor:bambot", "actor:a@b@" + owner.Fingerprint, "group:a/b/c/d/e", "group:", "user:bryan", "group:A" };
+            AccessStatement statement = new AccessStatement(AccessDirectoryLevel.Dev, 1, new string('a', 64), AccessChange.Grant("g", Pause, BamAccess.Execute), 5, owner.Fingerprint);
+            string text = Encoding.UTF8.GetString(AccessStatementCodec.Encode(statement).Value!);
+            string[] badPayloads =
+            {
+                text.Replace("seq:1", "seq:01"),
+                text.Replace("level:execute", "level:Execute"),
+                text.Replace("op:grant\ngroup:g\n", "group:g\nop:grant\n"),
+                text + "\nextra:x",
+                text + "\n",
+                text.Replace("BAM-ACCESS-1", "BAM-ACCESS-2"),
+            };
+            AccessStatement lineBreak = new AccessStatement(AccessDirectoryLevel.Dev, 1, new string('a', 64), AccessChange.CreateGroup("g", "owner", "two lines"), 5, owner.Fingerprint);
+            return new SpellingOutcome(
+                goodResources.Count(value => ResourceName.TryParse(value, out ResourceName? parsed) && parsed!.Value == value),
+                badResources.Where(value => ResourceName.TryParse(value, out ResourceName? _)).ToList(),
+                ResourceName.Parse("bam://bambot/service/AgentService/Pause").SelfAndAncestors().Select(name => name.Value).ToList(),
+                Pause.IsUnder(Bambot) && Pause.IsUnder(ResourceName.All) && !Bambot.IsUnder(Pause) && !ResourceName.Parse("bam://bambotx").IsUnder(Bambot),
+                goodMembers.Count(value => MemberRef.TryParse(value, out MemberRef? parsed) && parsed!.ToString() == value),
+                badMembers.Where(value => MemberRef.TryParse(value, out MemberRef? _)).ToList(),
+                AccessStatementCodec.Decode(Encoding.UTF8.GetBytes(text)).Value == statement,
+                badPayloads.Count(payload => !AccessStatementCodec.Decode(Encoding.UTF8.GetBytes(payload)).Succeeded),
+                AccessStatementCodec.Encode(lineBreak).Succeeded,
+                AccessStatementSigner.FingerprintOf(owner.Key) == PublicKeyFingerprint.Of(owner.Key.ExportSubjectPublicKeyInfoPem()));
+        })
+        .TheTest
+        .ShouldPass<SpellingOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"good resource names parse to themselves ({outcome.GoodResources}/4)", outcome.GoodResources == 4);
+            because.ItsTrue($"bad ones are refused ({string.Join(" ", outcome.AcceptedBadResources)} accepted)", outcome.AcceptedBadResources.Count == 0);
+            because.ItsTrue($"a resource walks up to bam://* ({string.Join(" > ", outcome.Ancestors)})", outcome.Ancestors.SequenceEqual(new[] { "bam://bambot/service/AgentService/Pause", "bam://bambot/service/AgentService", "bam://bambot/service", "bam://bambot", "bam://*" }));
+            because.ItsTrue("IsUnder follows segments, not text prefixes", outcome.IsUnderRight);
+            because.ItsTrue($"good member refs parse to themselves ({outcome.GoodMembers}/3)", outcome.GoodMembers == 3);
+            because.ItsTrue($"bad ones are refused ({string.Join(" ", outcome.AcceptedBadMembers)} accepted)", outcome.AcceptedBadMembers.Count == 0);
+            because.ItsTrue("a statement decodes back to itself", outcome.RoundTrips);
+            because.ItsTrue($"each payload in another spelling is refused ({outcome.RefusedPayloads}/6)", outcome.RefusedPayloads == 6);
+            because.ItsTrue("a description with a line separator can't be encoded", !outcome.LineBreakEncodes);
+            because.ItsTrue("a signer's fingerprint is the one actor admission uses (PublicKeyFingerprint)", outcome.FingerprintsAgree);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static byte[] ReplaceKey(byte[] envelope, TestSigner other)
+    {
+        AccessEnvelope decoded = AccessEnvelopeCodec.Decode(envelope).Value!;
+        return AccessEnvelopeCodec.Encode(decoded with { SignerSpki = other.Key.ExportSubjectPublicKeyInfo() });
+    }
+
+    // The same signature with S replaced by n - S: it still verifies, but isn't the one canonical form.
+    private static byte[] HighS(byte[] der)
+    {
+        System.Numerics.BigInteger order = System.Numerics.BigInteger.Parse("0FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", System.Globalization.NumberStyles.HexNumber);
+        Org.BouncyCastle.Asn1.Asn1Sequence sequence = Org.BouncyCastle.Asn1.Asn1Sequence.GetInstance(der);
+        Org.BouncyCastle.Math.BigInteger r = Org.BouncyCastle.Asn1.DerInteger.GetInstance(sequence[0]).Value;
+        Org.BouncyCastle.Math.BigInteger s = Org.BouncyCastle.Asn1.DerInteger.GetInstance(sequence[1]).Value;
+        Org.BouncyCastle.Math.BigInteger n = new Org.BouncyCastle.Math.BigInteger(order.ToString());
+        return new Org.BouncyCastle.Asn1.DerSequence(new Org.BouncyCastle.Asn1.DerInteger(r), new Org.BouncyCastle.Asn1.DerInteger(n.Subtract(s))).GetEncoded();
+    }
+
+    private sealed record NestingOutcome(List<string> AgentGroups, BamAccess Pause, BamAccess Admin, BamAccess Other, BamAccess OwnerOther, BamAccess Outsider, BamAccess OtherKey, BamAccess GroupAsPrincipal, BamAccess Nobody);
+
+    private sealed record DepthOutcome(string Fourth, string Loop, string Self, string Fifth, string TallUnderThird, string TallUnderSecond, string Unknown);
+
+    private sealed record AuthorityOutcome(string OperatorAddsSelf, string AdminCreates, string AdminAdds, string AdminGrantsInside, string AdminGrantsOutside, string AdminGrantsEverything, string AdminChangesOperators, string AdminCreatesUnderOwner, string HelperOutsiderRevoke, BamAccess NewcomerLevel);
+
+    private sealed record OwnerOutcome(string RemoveOne, string RemoveLast, string RemoveDirectWithNested, string EmptyNested, string Revoke, string Lower, string Same, string Again, string NotMember, string UnknownGrant, BamAccess OwnerLevel);
+
+    private sealed record TamperOutcome(string Good, string Changed, string Swapped, string Dropped, string OtherLevel, string Forger, string WrongKey, string HighS, string Back, string TooLong, string Junk);
+
+    private sealed record GenesisOutcome(string WrongSigner, string NotGenesis, string Second, string? OwnerManagedBy, int Grants);
+
+    private sealed record SpellingOutcome(int GoodResources, List<string> AcceptedBadResources, List<string> Ancestors, bool IsUnderRight, int GoodMembers, List<string> AcceptedBadMembers, bool RoundTrips, int RefusedPayloads, bool LineBreakEncodes, bool FingerprintsAgree);
+}
