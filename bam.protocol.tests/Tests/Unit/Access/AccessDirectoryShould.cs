@@ -541,6 +541,120 @@ public class AccessDirectoryShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void EndAuthorityAndAccessWhenAManagerOrAGroupLinkIsRemoved()
+    {
+        When.A<AccessDirectoryShould>("removes a manager's key, unlinks a nested group, revokes a grant, and removes one of a key's two handles, checking authority and levels after each", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner manager = new TestSigner("mia");
+            using TestSigner nested = new TestSigner("nia");
+            using TestSigner twice = new TestSigner("zoe");
+            using TestSigner someone = new TestSigner("sam");
+            ResourceName pause = ResourceName.Parse("bam://bambot/service/AgentService/Pause");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("admins", "owner", "admins"), owner)
+                .Must(AccessChange.CreateGroup("team", "admins", "team"), owner)
+                .Must(AccessChange.AddMember("admins", manager.Actor), owner);
+            string managerBefore = log.Try(AccessChange.AddMember("team", someone.Actor), manager);
+            log.Must(AccessChange.RemoveMember("admins", manager.Actor), owner);
+            string managerAfter = log.Try(AccessChange.AddMember("team", MemberRef.Account("acct1")), manager);
+
+            log.Must(AccessChange.CreateGroup("parent", "owner", "parent"), owner)
+                .Must(AccessChange.Grant("parent", ResourceName.Parse("bam://bambot"), BamAccess.Execute), owner)
+                .Must(AccessChange.CreateGroup("child", "owner", "child"), owner)
+                .Must(AccessChange.AddMember("child", nested.Actor), owner)
+                .Must(AccessChange.AddMember("parent", MemberRef.Group("child")), owner)
+                .Must(AccessChange.CreateGroup("ward", "parent", "ward"), owner);
+            BamAccess linkedLevel = log.Directory.LevelFor(new[] { nested.Actor }, pause);
+            string linkedAuthority = log.Try(AccessChange.AddMember("ward", someone.Actor), nested);
+            log.Must(AccessChange.RemoveMember("parent", MemberRef.Group("child")), owner);
+            BamAccess unlinkedLevel = log.Directory.LevelFor(new[] { nested.Actor }, pause);
+            string unlinkedAuthority = log.Try(AccessChange.RemoveMember("ward", someone.Actor), nested);
+
+            log.Must(AccessChange.AddMember("parent", MemberRef.Group("child")), owner);
+            BamAccess relinked = log.Directory.LevelFor(new[] { nested.Actor }, pause);
+            log.Must(AccessChange.Revoke("parent", ResourceName.Parse("bam://bambot")), owner);
+            BamAccess revoked = log.Directory.LevelFor(new[] { nested.Actor }, pause);
+
+            MemberRef first = MemberRef.Actor("zoe-laptop", twice.Fingerprint);
+            MemberRef second = MemberRef.Actor("zoe-phone", twice.Fingerprint);
+            log.Must(AccessChange.AddMember("admins", first), owner).Must(AccessChange.AddMember("admins", second), owner);
+            log.Must(AccessChange.RemoveMember("admins", first), owner);
+            string oneHandleLeft = log.Try(AccessChange.AddMember("team", MemberRef.Account("acct2")), twice);
+            log.Must(AccessChange.RemoveMember("admins", second), owner);
+            string noHandleLeft = log.Try(AccessChange.AddMember("team", MemberRef.Account("acct3")), twice);
+            return new RemovalOutcome(managerBefore, managerAfter, linkedLevel, linkedAuthority, unlinkedLevel, unlinkedAuthority, relinked, revoked, oneHandleLeft, noHandleLeft);
+        })
+        .TheTest
+        .ShouldPass<RemovalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a manager can sign while in the managing group ({outcome.ManagerBefore})", outcome.ManagerBefore == "ok");
+            because.ItsTrue($"and can't once removed ({outcome.ManagerAfter})", outcome.ManagerAfter == "NotAManager");
+            because.ItsTrue($"a nested group's member holds the parent's grant ({outcome.LinkedLevel}) and its authority ({outcome.LinkedAuthority})", outcome.LinkedLevel == BamAccess.Execute && outcome.LinkedAuthority == "ok");
+            because.ItsTrue($"unlinking ends the level ({outcome.UnlinkedLevel})", outcome.UnlinkedLevel == BamAccess.Denied);
+            because.ItsTrue($"and the authority ({outcome.UnlinkedAuthority})", outcome.UnlinkedAuthority == "NotAManager");
+            because.ItsTrue($"relinked, the level returns ({outcome.Relinked}); revoked, it ends ({outcome.Revoked})", outcome.Relinked == BamAccess.Execute && outcome.Revoked == BamAccess.Denied);
+            because.ItsTrue($"a key listed under two handles still manages after one is removed ({outcome.OneHandleLeft})", outcome.OneHandleLeft == "ok");
+            because.ItsTrue($"and doesn't after both are ({outcome.NoHandleLeft})", outcome.NoHandleLeft == "NotAManager");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ForgetASignersGroupsWhenItsOwnStatementChangesThem()
+    {
+        When.A<AccessDirectoryShould>("loads a log where the owner leaves the group that manages 'team', then signs a change to 'team'", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner someone = new TestSigner("sam");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("admins", "owner", "admins"), owner)
+                .Must(AccessChange.CreateGroup("team", "admins", "team"), owner)
+                .Must(AccessChange.AddMember("admins", owner.Actor), owner)
+                .Must(AccessChange.AddMember("team", someone.Actor), owner)
+                .Must(AccessChange.RemoveMember("admins", owner.Actor), owner);
+            byte[] afterLeaving = log.Sign(AccessChange.RemoveMember("team", someone.Actor), owner);
+            List<byte[]> envelopes = log.Log.Envelopes.Append(afterLeaving).ToList();
+            return AccessLogBuilder.Describe(AccessStatementLog.Load(envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint));
+        })
+        .TheTest
+        .ShouldPass<string>((because, outcome) =>
+        {
+            because.ItsTrue($"once out of 'admins', the owner's key can't change 'team', even in a log loaded in one pass ({outcome})", outcome == "NotAManager@6");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void CheckAGrantAgainstEachAncestorOnce()
+    {
+        When.A<AccessDirectoryShould>("puts the owner's key in 100 groups, grants each on a long resource, then times one more grant by counting lookups", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            ResourceName deep = ResourceName.Parse("bam://bambot/service/a/b/c/d/e/f");
+            AccessLogBuilder log = new AccessLogBuilder(owner);
+            for (int i = 0; i < 100; i++)
+            {
+                log.Must(AccessChange.CreateGroup("g" + i, "owner", "g"), owner)
+                    .Must(AccessChange.AddMember("g" + i, owner.Actor), owner)
+                    .Must(AccessChange.Grant("g" + i, deep, BamAccess.Read), owner);
+            }
+            log.Must(AccessChange.Grant("g0", deep, BamAccess.Execute), owner);
+            return new LookupOutcome(log.Directory.GroupsOfKey(owner.Fingerprint).Count, deep.SelfAndAncestors().Count(), log.Directory.GrantLookups);
+        })
+        .TheTest
+        .ShouldPass<LookupOutcome>((because, outcome) =>
+        {
+            // Checking every group at every ancestor would take groups x ancestors = about 1,000 lookups here.
+            because.ItsTrue($"one grant costs about one lookup per group, not one per group per ancestor ({outcome.Lookups} lookups, {outcome.Groups} groups, {outcome.Ancestors} ancestors)", outcome.Lookups <= outcome.Groups + 2 * outcome.Ancestors);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static AccessLogBuilder SharedParents(TestSigner owner, int width)
     {
         AccessLogBuilder log = new AccessLogBuilder(owner);
@@ -594,6 +708,10 @@ public class AccessDirectoryShould : UnitTestMenuContainer
     private sealed record AuthorityOutcome(string OperatorAddsSelf, string AdminCreates, string AdminAdds, string AdminGrantsInside, string AdminGrantsOutside, string AdminGrantsEverything, string AdminChangesOperators, string AdminCreatesUnderOwner, string HelperOutsiderRevoke, BamAccess NewcomerLevel);
 
     private sealed record OwnerOutcome(string RemoveOne, string RemoveLast, string RemoveDirectWithNested, string EmptyNested, string Revoke, string Lower, string Same, string Again, string NotMember, string UnknownGrant, BamAccess OwnerLevel);
+
+    private sealed record RemovalOutcome(string ManagerBefore, string ManagerAfter, BamAccess LinkedLevel, string LinkedAuthority, BamAccess UnlinkedLevel, string UnlinkedAuthority, BamAccess Relinked, BamAccess Revoked, string OneHandleLeft, string NoHandleLeft);
+
+    private sealed record LookupOutcome(int Groups, int Ancestors, long Lookups);
 
     private sealed record VisitOutcome(int Groups, long AddActor, long AddGroup, long RemoveGroup);
 

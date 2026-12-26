@@ -21,6 +21,14 @@ public sealed class AccessDirectory
     private readonly Dictionary<MemberRef, HashSet<string>> _listedIn;
     private readonly Dictionary<string, HashSet<string>> _byFingerprint;
 
+    // Grants by resource, then group, kept current by SetGrant and RemoveGrant, so a level check walks the resource's
+    // ancestors once rather than once per group.
+    private readonly Dictionary<string, Dictionary<string, Grant>> _grantsByResource;
+
+    // The last signing key's groups, reused while no membership changes (statements from one signer often run together).
+    private string? _cachedKey;
+    private IReadOnlySet<string>? _cachedKeyGroups;
+
     internal AccessDirectory(string level)
     {
         Level = level;
@@ -31,6 +39,7 @@ public sealed class AccessDirectory
         _parents = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         _listedIn = new Dictionary<MemberRef, HashSet<string>>();
         _byFingerprint = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        _grantsByResource = new Dictionary<string, Dictionary<string, Grant>>(StringComparer.Ordinal);
     }
 
     private AccessDirectory(AccessDirectory other)
@@ -45,6 +54,7 @@ public sealed class AccessDirectory
         _parents = other._parents.ToDictionary(pair => pair.Key, pair => new HashSet<string>(pair.Value, StringComparer.Ordinal), StringComparer.Ordinal);
         _listedIn = other._listedIn.ToDictionary(pair => pair.Key, pair => new HashSet<string>(pair.Value, StringComparer.Ordinal));
         _byFingerprint = other._byFingerprint.ToDictionary(pair => pair.Key, pair => new HashSet<string>(pair.Value, StringComparer.Ordinal), StringComparer.Ordinal);
+        _grantsByResource = other._grantsByResource.ToDictionary(pair => pair.Key, pair => new Dictionary<string, Grant>(pair.Value, StringComparer.Ordinal), StringComparer.Ordinal);
     }
 
     /// <summary>The level the log belongs to.</summary>
@@ -85,7 +95,7 @@ public sealed class AccessDirectory
     {
         ArgumentNullException.ThrowIfNull(principals);
         HashSet<MemberRef> asked = new HashSet<MemberRef>(principals.Where(principal => principal.Kind != MemberKind.Group));
-        return Upward(asked.SelectMany(principal => _listedIn.TryGetValue(principal, out HashSet<string>? groups) ? groups : Enumerable.Empty<string>()));
+        return Upward(asked.SelectMany(principal => _listedIn.TryGetValue(principal, out HashSet<string>? groups) ? groups : Enumerable.Empty<string>()), count: false);
     }
 
     /// <summary>
@@ -95,10 +105,15 @@ public sealed class AccessDirectory
     /// <param name="principals">Who is asking.</param>
     /// <param name="resource">The resource.</param>
     /// <returns>The level.</returns>
-    public BamAccess LevelFor(IEnumerable<MemberRef> principals, ResourceName resource) => LevelOf(GroupsOf(principals), resource);
+    public BamAccess LevelFor(IEnumerable<MemberRef> principals, ResourceName resource) => LevelOf(GroupsOf(principals), resource, count: false);
 
-    /// <summary>How many groups the internal walks have visited: a measure of their cost that tests can check without timing.</summary>
+    /// <summary>How many groups the internal walks have visited: a measure of their cost that tests can check without
+    /// timing. Only the walks the rules run count; public reads (<see cref="GroupsOf"/>, <see cref="LevelFor"/>) never
+    /// write, so a served directory stays read-only.</summary>
     internal long Visits { get; private set; }
+
+    /// <summary>How many grant lookups the rules' level checks made, counted the same way as <see cref="Visits"/>.</summary>
+    internal long GrantLookups { get; private set; }
 
     internal AccessDirectory Copy() => new AccessDirectory(this);
 
@@ -110,10 +125,17 @@ public sealed class AccessDirectory
     }
 
     // The groups a signing key belongs to: those with an actor member whose fingerprint is the key's, and those above them.
-    internal IReadOnlySet<string> GroupsOfKey(string fingerprint) =>
-        Upward(_byFingerprint.TryGetValue(fingerprint, out HashSet<string>? groups) ? groups : Enumerable.Empty<string>());
+    internal IReadOnlySet<string> GroupsOfKey(string fingerprint)
+    {
+        if (_cachedKey != fingerprint || _cachedKeyGroups is null)
+        {
+            _cachedKeyGroups = Upward(_byFingerprint.TryGetValue(fingerprint, out HashSet<string>? groups) ? groups : Enumerable.Empty<string>(), count: true);
+            _cachedKey = fingerprint;
+        }
+        return _cachedKeyGroups;
+    }
 
-    internal BamAccess LevelOfKey(string fingerprint, ResourceName resource) => LevelOf(GroupsOfKey(fingerprint), resource);
+    internal BamAccess LevelOfKey(string fingerprint, ResourceName resource) => LevelOf(GroupsOfKey(fingerprint), resource, count: true);
 
     internal bool HasGroup(string name) => _groups.ContainsKey(name);
 
@@ -134,6 +156,7 @@ public sealed class AccessDirectory
         {
             return;
         }
+        ForgetKeyGroups();
         Index(_listedIn, member, group);
         if (member.Kind == MemberKind.Group)
         {
@@ -151,6 +174,7 @@ public sealed class AccessDirectory
         {
             return;
         }
+        ForgetKeyGroups();
         Unindex(_listedIn, member, group);
         if (member.Kind == MemberKind.Group)
         {
@@ -163,12 +187,28 @@ public sealed class AccessDirectory
         }
     }
 
-    internal void SetGrant(Grant grant) => _grants[grant.Group][grant.Resource.Value] = grant;
+    internal void SetGrant(Grant grant)
+    {
+        _grants[grant.Group][grant.Resource.Value] = grant;
+        if (!_grantsByResource.TryGetValue(grant.Resource.Value, out Dictionary<string, Grant>? byGroup))
+        {
+            byGroup = new Dictionary<string, Grant>(StringComparer.Ordinal);
+            _grantsByResource[grant.Resource.Value] = byGroup;
+        }
+        byGroup[grant.Group] = grant;
+    }
 
-    internal void RemoveGrant(string group, ResourceName resource) => _grants[group].Remove(resource.Value);
+    internal void RemoveGrant(string group, ResourceName resource)
+    {
+        _grants[group].Remove(resource.Value);
+        if (_grantsByResource.TryGetValue(resource.Value, out Dictionary<string, Grant>? byGroup) && byGroup.Remove(group) && byGroup.Count == 0)
+        {
+            _grantsByResource.Remove(resource.Value);
+        }
+    }
 
-    // Every walk below visits each group at most once per call, so its cost is bounded by the number of groups, not the
-    // number of paths between them (which shared parents make far larger).
+    // Every walk below visits each group at most once per call and follows each link from a visited group once, so its
+    // cost is bounded by groups plus links, not by the number of paths between them (which shared parents make far larger).
 
     // Whether 'to' is 'from' or inside it through group members.
     internal bool Reaches(string from, string to)
@@ -266,25 +306,61 @@ public sealed class AccessDirectory
         }
     }
 
-    private BamAccess LevelOf(IReadOnlySet<string> groups, ResourceName resource)
+    // The highest grant to any of the groups on the resource or an ancestor. The ancestors are walked once; at each, the
+    // smaller of the groups asked about and the groups granted there is the one iterated.
+    private BamAccess LevelOf(IReadOnlySet<string> groups, ResourceName resource, bool count)
     {
         ArgumentNullException.ThrowIfNull(resource);
         BamAccess level = BamAccess.Denied;
-        foreach (string group in groups)
+        if (groups.Count == 0)
         {
-            foreach (ResourceName at in resource.SelfAndAncestors())
+            return level;
+        }
+        foreach (ResourceName at in resource.SelfAndAncestors())
+        {
+            if (!_grantsByResource.TryGetValue(at.Value, out Dictionary<string, Grant>? byGroup))
             {
-                Grant? grant = GrantOf(group, at);
-                if (grant is not null && grant.Level > level)
+                continue;
+            }
+            if (groups.Count <= byGroup.Count)
+            {
+                foreach (string group in groups)
                 {
-                    level = grant.Level;
+                    if (count)
+                    {
+                        GrantLookups++;
+                    }
+                    if (byGroup.TryGetValue(group, out Grant? grant) && grant.Level > level)
+                    {
+                        level = grant.Level;
+                    }
+                }
+            }
+            else
+            {
+                foreach (KeyValuePair<string, Grant> granted in byGroup)
+                {
+                    if (count)
+                    {
+                        GrantLookups++;
+                    }
+                    if (granted.Value.Level > level && groups.Contains(granted.Key))
+                    {
+                        level = granted.Value.Level;
+                    }
                 }
             }
         }
         return level;
     }
 
-    private IReadOnlySet<string> Upward(IEnumerable<string> start)
+    private void ForgetKeyGroups()
+    {
+        _cachedKey = null;
+        _cachedKeyGroups = null;
+    }
+
+    private IReadOnlySet<string> Upward(IEnumerable<string> start, bool count)
     {
         HashSet<string> found = new HashSet<string>(StringComparer.Ordinal);
         Queue<string> next = new Queue<string>(start);
@@ -293,7 +369,10 @@ public sealed class AccessDirectory
             string group = next.Dequeue();
             if (found.Add(group))
             {
-                Visits++;
+                if (count)
+                {
+                    Visits++;
+                }
                 foreach (string parent in ParentGroups(group))
                 {
                     next.Enqueue(parent);
