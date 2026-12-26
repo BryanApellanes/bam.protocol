@@ -28,7 +28,7 @@ internal sealed class AccessLogBuilder
     public AccessLogBuilder(TestSigner owner, string level = AccessDirectoryLevel.Dev)
     {
         Log = AccessStatementLog.Empty(level);
-        Time = 1_800_000_000;
+        Time = 1_760_000_000;
         Require(Add(AccessChange.Genesis(owner.Actor), owner));
     }
 
@@ -73,4 +73,8 @@ internal sealed class TestClock : TimeProvider
     public DateTimeOffset Now { get; set; } = new DateTimeOffset(2026, 12, 25, 12, 0, 0, TimeSpan.Zero);
 
     public override DateTimeOffset GetUtcNow() => Now;
+
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+    public override long GetTimestamp() => Now.UtcTicks;
 }

@@ -1,5 +1,6 @@
 using System.Text;
 using Bam.Protocol.Access;
+using Bam.Protocol.Accounts;
 using Bam.Protocol.Profile;
 using Bam.Test;
 
@@ -225,17 +226,17 @@ public class AccessDirectoryShould : UnitTestMenuContainer
             byte[] back = clock.Sign(AccessChange.CreateGroup("late", "owner", "x"), owner);
 
             return new TamperOutcome(
-                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Dev)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(changed, AccessDirectoryLevel.Dev)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(swapped, AccessDirectoryLevel.Dev)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(dropped, AccessDirectoryLevel.Dev)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Test)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Dev, owner.Fingerprint)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(changed, AccessDirectoryLevel.Dev, owner.Fingerprint)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(swapped, AccessDirectoryLevel.Dev, owner.Fingerprint)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(dropped, AccessDirectoryLevel.Dev, owner.Fingerprint)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Test, owner.Fingerprint)),
                 AccessLogBuilder.Describe(forged.Log.Append(fromForger)),
                 AccessLogBuilder.Describe(AccessStatementLog.Empty(AccessDirectoryLevel.Dev).Append(wrongKey)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(good.Take(4).Append(highS).ToList(), AccessDirectoryLevel.Dev)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good.Take(4).Append(highS).ToList(), AccessDirectoryLevel.Dev, owner.Fingerprint)),
                 AccessLogBuilder.Describe(clock.Log.Append(back)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Dev, 3)),
-                AccessLogBuilder.Describe(AccessStatementLog.Load(new List<byte[]> { new byte[] { 1, 2, 3 } }, AccessDirectoryLevel.Dev)));
+                AccessLogBuilder.Describe(AccessStatementLog.Load(good, AccessDirectoryLevel.Dev, owner.Fingerprint, 3)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(new List<byte[]> { new byte[] { 1, 2, 3 } }, AccessDirectoryLevel.Dev, owner.Fingerprint)));
         })
         .TheTest
         .ShouldPass<TamperOutcome>((because, outcome) =>
@@ -369,6 +370,85 @@ public class AccessDirectoryShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseALogWithNoGenesisOrAnotherOwner()
+    {
+        When.A<AccessDirectoryShould>("loads an empty log, and a log a different key started, against the expected owner", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            using TestSigner stranger = new TestSigner("mallory");
+            AccessLogBuilder theirs = new AccessLogBuilder(stranger).Must(AccessChange.CreateGroup("g1", "owner", "one"), stranger);
+            AccessLogBuilder mine = new AccessLogBuilder(owner).Must(AccessChange.CreateGroup("g1", "owner", "one"), owner);
+            return new OwnerOutcome(
+                AccessLogBuilder.Describe(AccessStatementLog.Load(new List<byte[]>(), AccessDirectoryLevel.Dev, owner.Fingerprint)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(theirs.Log.Envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint)),
+                AccessLogBuilder.Describe(AccessStatementLog.Load(mine.Log.Envelopes, AccessDirectoryLevel.Dev, owner.Fingerprint)));
+        })
+        .TheTest
+        .ShouldPass<OwnerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"an empty log is refused ({outcome.Empty})", outcome.Empty == "NoGenesis@0");
+            because.ItsTrue($"a log another key started is refused at genesis ({outcome.Stranger})", outcome.Stranger == "WrongOwner@0");
+            because.ItsTrue($"the owner's own log verifies ({outcome.Mine})", outcome.Mine == "ok");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAStatementTooFarAheadOfTheClockSoTheRealTimeStillWorks()
+    {
+        When.A<AccessDirectoryShould>("appends a statement 10 minutes ahead of the host's clock, one 4 minutes ahead, then one at the real time", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(1_760_000_100);
+            AccessLogBuilder log = new AccessLogBuilder(owner);
+            AccessStatementLog target = log.Log;
+            byte[] ahead = AccessStatementSigner.Sign(target.Next(AccessChange.CreateGroup("g1", "owner", "one"), owner.Fingerprint, now.ToUnixTimeSeconds() + 600), owner.Key);
+            string tooFar = AccessLogBuilder.Describe(target.Append(ahead, now));
+            byte[] near = AccessStatementSigner.Sign(target.Next(AccessChange.CreateGroup("g2", "owner", "two"), owner.Fingerprint, now.ToUnixTimeSeconds() + 240), owner.Key);
+            string withinSkew = AccessLogBuilder.Describe(target.Append(near, now));
+            byte[] real = AccessStatementSigner.Sign(target.Next(AccessChange.CreateGroup("g3", "owner", "three"), owner.Fingerprint, now.ToUnixTimeSeconds() + 250), owner.Key);
+            string realTime = AccessLogBuilder.Describe(target.Append(real, now.AddSeconds(250)));
+            return new ClockOutcome(tooFar, withinSkew, realTime);
+        })
+        .TheTest
+        .ShouldPass<ClockOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a statement 10 minutes ahead is refused ({outcome.TooFar})", outcome.TooFar == "TimeInFuture");
+            because.ItsTrue($"one within the 5-minute skew is accepted ({outcome.WithinSkew})", outcome.WithinSkew == "ok");
+            because.ItsTrue($"and a later statement at the real time still appends ({outcome.RealTime})", outcome.RealTime == "ok");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseARequestProofSignatureReplayedAsAStatement()
+    {
+        When.A<AccessDirectoryShould>("signs a real BAM-REQUEST-PROOF-2 payload with the owner's key, then presents it as an envelope and puts its signature on a valid statement (bam.encryption#81 hand-off)", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            AccessLogBuilder log = new AccessLogBuilder(owner);
+            byte[] proof = System.Text.Encoding.UTF8.GetBytes(CanonicalRequest.Compose(2, "https://www.bamapps.net", "POST", "/actor-api/hello", "?lang=en", 1_760_000_050, "3f1c9d0a6b2e4f7a8c1d5e9b0a2f4c6d", CanonicalRequest.BodyDigest(System.Text.Encoding.UTF8.GetBytes("{}"))));
+            byte[] signature = AccountKeyDerSignature.Canonicalize(owner.Key.SignData(proof, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.DSASignatureFormat.Rfc3279DerSequence));
+            byte[] spki = AccessEnvelopeCodec.Decode(log.Log.Envelopes[0]).Value!.SignerSpki;
+            byte[] asEnvelope = AccessEnvelopeCodec.Encode(new AccessEnvelope(proof, signature, spki));
+            AccessEnvelope statement = AccessEnvelopeCodec.Decode(log.Sign(AccessChange.CreateGroup("g1", "owner", "one"), owner)).Value!;
+            byte[] onStatement = AccessEnvelopeCodec.Encode(statement with { Signature = signature });
+            return new ReplayOutcome(AccessLogBuilder.Describe(log.Log.Append(asEnvelope)), AccessLogBuilder.Describe(log.Log.Append(onStatement)), log.Directory.Count);
+        })
+        .TheTest
+        .ShouldPass<ReplayOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a request-proof payload isn't a statement ({outcome.AsEnvelope})", outcome.AsEnvelope == "Malformed");
+            because.ItsTrue($"its signature doesn't verify over a statement ({outcome.OnStatement})", outcome.OnStatement == "BadSignature");
+            because.ItsTrue("nothing was appended", outcome.Count == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static byte[] ReplaceKey(byte[] envelope, TestSigner other)
     {
         AccessEnvelope decoded = AccessEnvelopeCodec.Decode(envelope).Value!;
@@ -393,6 +473,12 @@ public class AccessDirectoryShould : UnitTestMenuContainer
     private sealed record AuthorityOutcome(string OperatorAddsSelf, string AdminCreates, string AdminAdds, string AdminGrantsInside, string AdminGrantsOutside, string AdminGrantsEverything, string AdminChangesOperators, string AdminCreatesUnderOwner, string HelperOutsiderRevoke, BamAccess NewcomerLevel);
 
     private sealed record OwnerOutcome(string RemoveOne, string RemoveLast, string RemoveDirectWithNested, string EmptyNested, string Revoke, string Lower, string Same, string Again, string NotMember, string UnknownGrant, BamAccess OwnerLevel);
+
+    private sealed record OwnerOutcome(string Empty, string Stranger, string Mine);
+
+    private sealed record ClockOutcome(string TooFar, string WithinSkew, string RealTime);
+
+    private sealed record ReplayOutcome(string AsEnvelope, string OnStatement, long Count);
 
     private sealed record ChainOutcome(string StalePrev, string BorrowedSignature, bool DirectoryUnchanged);
 

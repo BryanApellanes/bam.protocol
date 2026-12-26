@@ -66,8 +66,10 @@ A log file holds one envelope per line as base64url without padding, each line e
 
 ## Verifying
 
-A verifier runs at one level, with no default, and takes the envelopes from genesis in order. It stops at the first
-statement that fails and returns `Refused(code, seq)`; otherwise `Verified(directory)`. It never throws for bad input.
+A verifier runs at one level and for one owner, the fingerprint of the key that must have signed genesis (the host's
+owner pin), with no default for either. It takes the envelopes from genesis in order. It stops at the first statement
+that fails and returns `Refused(code, seq)`; otherwise `Verified(directory)`. A log with no statements is refused
+(`NoGenesis`). It never throws for bad input.
 
 For each statement, in order:
 1. **Structure:** within the host's statement limit (default 10 000); the envelope and payload decode.
@@ -76,8 +78,9 @@ For each statement, in order:
 3. **Signer:** the envelope's key is canonical and its fingerprint is `signer`; the signature is strict DER with a low
    S and verifies.
 4. **Rules:**
-   - Genesis is the first statement and only the first. It's signed by the key of the actor it names. It creates
-     `owner` (managed by itself), adds that actor, and grants `owner` `write` on `bam://*`.
+   - Genesis is the first statement and only the first. It's signed by the key of the actor it names, and that key is
+     the owner the verifier expects (`WrongOwner` otherwise). It creates `owner` (managed by itself), adds that actor,
+     and grants `owner` `write` on `bam://*`.
    - A key **manages** group G when an `actor:` member with the key's fingerprint is in G's managing group, directly
      or through groups in it.
    - `create-group`: the name is new and isn't its own manager; the managing group exists; the signer manages it.
@@ -89,6 +92,10 @@ For each statement, in order:
      group never lets anyone give it more than they hold; `owner`'s `write` on `bam://*` can't be changed or revoked.
      A grant already in place at that level is refused, and so is revoking one that isn't there.
 
+A host **accepting** a new statement (appending, not re-verifying a stored log) also refuses one whose `time` is more
+than 5 minutes ahead of its own clock (`TimeInFuture`). Without that bound, one statement signed with a far-future
+time would make every later statement signed with the real time fail as `TimeWentBack`, and the log is append-only.
+
 ## Evaluating
 
 A principal is an `actor:` ref (handle and fingerprint both match) or an `account:` ref. Its groups are those that
@@ -97,12 +104,15 @@ its groups, on the resource or any ancestor up to `bam://*`; with none it's `den
 
 ## Sources
 
-`FileAccessDirectorySource` (dev and test) reads the log file every 30 seconds and re-verifies it from genesis. It
-fails closed:
-- a log that doesn't verify gives no directory at once;
-- a log that doesn't extend the copy in use (fewer statements, or a different history) gives no directory, so an older
-  file can't bring back a removed member;
+`FileAccessDirectorySource` (dev and test only; prod doesn't load from a file) reads the log file every 30 seconds and,
+when its bytes have changed, re-verifies it from genesis against the configured owner. It fails closed:
+- a log that doesn't verify, or content that isn't UTF-8 or base64url, gives no directory at once;
+- a log that doesn't extend the last one verified (fewer statements, or a different history) gives no directory, so an
+  older file can't bring back a removed member. This holds after the grace period too. It's remembered in memory only:
+  a restarted host accepts any log that verifies against the owner, as `HttpAccountChainSource` does for account chains;
 - an unreadable file keeps the last verified copy for the grace period (10 minutes), then gives no directory.
+
+`AccessLogFile.Write` writes a temporary file and moves it into place, so a reader never sees part of a log.
 
 With no directory, a host denies every non-anonymous call except its configured owner pin (design Q10).
 
@@ -111,4 +121,4 @@ With no directory, a host denies every non-anonymous call except its configured 
 `TooManyStatements`, `Malformed`, `WrongDirectory`, `WrongSeq`, `WrongPrev`, `TimeWentBack`, `WrongSignerKey`,
 `NonCanonicalSignature`, `BadSignature`, `GenesisOutOfPlace`, `GenesisSigner`, `NotAManager`, `NoWriteOnResource`,
 `UnknownGroup`, `GroupExists`, `AlreadyMember`, `NotAMember`, `WouldCycle`, `TooDeep`, `WouldOrphanOwner`, `SameGrant`,
-`UnknownGrant`, `OwnerGrantFixed`.
+`UnknownGrant`, `OwnerGrantFixed`, `NoGenesis`, `WrongOwner`, `TimeInFuture`.
