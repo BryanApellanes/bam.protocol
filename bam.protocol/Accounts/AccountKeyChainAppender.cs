@@ -248,5 +248,5 @@ public sealed class AccountKeyChainAppender
     private static byte[]? Canonical(byte[] spki) => CanonicalSpki.Canonicalize(spki).Value;
 
     private static AccountKeyAppendResult Failed(DeviceKeyError? error)
-        => new AccountKeyAppendResult.DeviceKeyFailed(error ?? new DeviceKeyError(DeviceKeyErrorCategory.InvalidRequest, "The device key store failed without saying why."));
+        => new AccountKeyAppendResult.DeviceKeyFailed(error ?? new DeviceKeyError(DeviceKeyErrorCategory.PlatformFailure, "The device key store failed without saying why."));
 }
