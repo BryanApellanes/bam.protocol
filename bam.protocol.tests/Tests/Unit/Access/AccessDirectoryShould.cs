@@ -339,6 +339,36 @@ public class AccessDirectoryShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseAStatementChainedToAnOldHeadOrCarryingAnotherStatementsSignature()
+    {
+        When.A<AccessDirectoryShould>("appends a statement whose prev isn't the head, and one carrying the owner's valid signature over a different statement", () => this, _ =>
+        {
+            using TestSigner owner = new TestSigner("bryan");
+            AccessLogBuilder log = new AccessLogBuilder(owner)
+                .Must(AccessChange.CreateGroup("g1", "owner", "one"), owner);
+            AccessStatement next = log.Log.Next(AccessChange.CreateGroup("g2", "owner", "two"), owner.Fingerprint, log.Time++);
+            byte[] stale = AccessStatementSigner.Sign(next with { Prev = new string('a', 64) }, owner.Key);
+
+            AccessEnvelope mine = AccessEnvelopeCodec.Decode(log.Sign(AccessChange.CreateGroup("g3", "owner", "three"), owner)).Value!;
+            AccessEnvelope other = AccessEnvelopeCodec.Decode(log.Sign(AccessChange.CreateGroup("g4", "owner", "four"), owner)).Value!;
+            byte[] borrowed = AccessEnvelopeCodec.Encode(mine with { Signature = other.Signature });
+
+            string stalePrev = AccessLogBuilder.Describe(log.Log.Append(stale));
+            string borrowedSignature = AccessLogBuilder.Describe(log.Log.Append(borrowed));
+            return new ChainOutcome(stalePrev, borrowedSignature, log.Directory.Group("g2") is null && log.Directory.Group("g3") is null);
+        })
+        .TheTest
+        .ShouldPass<ChainOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a statement whose prev isn't the head is refused ({outcome.StalePrev})", outcome.StalePrev == "WrongPrev");
+            because.ItsTrue($"a valid signature over another statement is refused ({outcome.BorrowedSignature})", outcome.BorrowedSignature == "BadSignature");
+            because.ItsTrue("neither refused statement changed the directory", outcome.DirectoryUnchanged);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static byte[] ReplaceKey(byte[] envelope, TestSigner other)
     {
         AccessEnvelope decoded = AccessEnvelopeCodec.Decode(envelope).Value!;
@@ -363,6 +393,8 @@ public class AccessDirectoryShould : UnitTestMenuContainer
     private sealed record AuthorityOutcome(string OperatorAddsSelf, string AdminCreates, string AdminAdds, string AdminGrantsInside, string AdminGrantsOutside, string AdminGrantsEverything, string AdminChangesOperators, string AdminCreatesUnderOwner, string HelperOutsiderRevoke, BamAccess NewcomerLevel);
 
     private sealed record OwnerOutcome(string RemoveOne, string RemoveLast, string RemoveDirectWithNested, string EmptyNested, string Revoke, string Lower, string Same, string Again, string NotMember, string UnknownGrant, BamAccess OwnerLevel);
+
+    private sealed record ChainOutcome(string StalePrev, string BorrowedSignature, bool DirectoryUnchanged);
 
     private sealed record TamperOutcome(string Good, string Changed, string Swapped, string Dropped, string OtherLevel, string Forger, string WrongKey, string HighS, string Back, string TooLong, string Junk);
 
