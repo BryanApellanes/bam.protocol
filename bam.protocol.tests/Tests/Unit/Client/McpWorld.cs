@@ -1,0 +1,403 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Bam.Protocol.Client.Oauth;
+using Bam.Protocol.Tests.Unit.Accounts;
+using Bam.Protocol.Tests.Unit.Jose;
+
+namespace Bam.Protocol.Tests;
+
+/// <summary>
+/// An in-process authorization server and MCP resource for the client tests.  It checks DPoP proofs with the real
+/// <see cref="DpopProofVerifier"/>, binds codes and tokens to the proof key the way whoiam.is does (PKCE S256,
+/// <c>resource</c>, <c>dpop_jkt</c>), and refuses a resource call whose token, key or proof doesn't match, the way
+/// bambot's MCP gate does.
+/// </summary>
+internal sealed class McpWorld : HttpMessageHandler
+{
+    internal static readonly Uri Resource = new Uri("https://mcp.test/mcp");
+    internal const string Issuer = "https://as.test";
+    internal static readonly Uri TokenEndpoint = new Uri("https://as.test/token");
+    internal static readonly Uri AuthorizeEndpoint = new Uri("https://as.test/authorize");
+    internal static readonly Uri RegisterEndpoint = new Uri("https://as.test/register");
+
+    private readonly DpopProofVerifier _verifier;
+    private readonly Dictionary<string, IssuedCode> _codes = new Dictionary<string, IssuedCode>(StringComparer.Ordinal);
+    private readonly Dictionary<string, IssuedToken> _tokens = new Dictionary<string, IssuedToken>(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _refreshTokens = new Dictionary<string, string>(StringComparer.Ordinal);
+    private int _serial;
+
+    internal McpWorld(ManualClock clock)
+    {
+        Clock = clock;
+        _verifier = new DpopProofVerifier(new TestNonceStore(), clock);
+    }
+
+    internal ManualClock Clock { get; }
+
+    internal string ResourceNonce { get; } = "resource-nonce-1";
+
+    internal string TokenNonce { get; } = "token-nonce-1";
+
+    internal bool RequireTokenNonce { get; set; }
+
+    internal bool RequireResourceNonce { get; set; }
+
+    internal bool AlwaysAskForNonce { get; set; }
+
+    internal bool AnswerWithEvents { get; set; }
+
+    internal bool AllowRegistration { get; set; } = true;
+
+    internal string? MetadataResource { get; set; }
+
+    internal string? MetadataIssuer { get; set; }
+
+    internal string? ResourceMetadataHint { get; set; }
+
+    internal string? TokenEndpointOverride { get; set; }
+
+    internal int TokenLifetimeSeconds { get; set; } = 600;
+
+    internal List<string> Calls { get; } = new List<string>();
+
+    internal List<JsonObject> Registrations { get; } = new List<JsonObject>();
+
+    internal List<IReadOnlyDictionary<string, string>> Authorizations { get; } = new List<IReadOnlyDictionary<string, string>>();
+
+    internal List<ResourceCall> ResourceCalls { get; } = new List<ResourceCall>();
+
+    internal int TokenRequests { get; private set; }
+
+    internal int Refreshes { get; private set; }
+
+    internal string? LastJkt { get; private set; }
+
+    internal string? LastTokenResource { get; private set; }
+
+    /// <summary>Plays the authorization endpoint: checks the request and issues a code bound to it.</summary>
+    internal string Authorize(IReadOnlyDictionary<string, string> query)
+    {
+        Authorizations.Add(query);
+        string code = "code-" + Interlocked.Increment(ref _serial);
+        _codes[code] = new IssuedCode(query["client_id"], query["redirect_uri"], query["code_challenge"], query["resource"], query["dpop_jkt"], query["scope"]);
+        return code;
+    }
+
+    /// <summary>Signs a token in directly, for tests that start from stored tokens.</summary>
+    internal OauthTokens Issue(string jkt, string scope, TimeSpan lifetime)
+    {
+        string access = "at-" + Interlocked.Increment(ref _serial);
+        string refresh = "rt-" + Interlocked.Increment(ref _serial);
+        _tokens[access] = new IssuedToken(jkt, Clock.GetUtcNow() + lifetime, scope);
+        _refreshTokens[refresh] = jkt + " " + scope;
+        return new OauthTokens(access, refresh, Clock.GetUtcNow() + lifetime, scope);
+    }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        string url = request.RequestUri!.GetLeftPart(UriPartial.Path);
+        Calls.Add(request.Method.Method + " " + url);
+        string body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+        return url switch
+        {
+            "https://mcp.test/mcp" => await McpAsync(request, body),
+            "https://mcp.test/.well-known/oauth-protected-resource/mcp" => Json(HttpStatusCode.OK, new JsonObject
+            {
+                ["resource"] = MetadataResource ?? Resource.ToString(),
+                ["authorization_servers"] = new JsonArray(Issuer),
+                ["scopes_supported"] = new JsonArray("mcp:read", "mcp:execute", "mcp:write"),
+                ["dpop_bound_access_tokens_required"] = true
+            }),
+            "https://as.test/.well-known/oauth-authorization-server" => Json(HttpStatusCode.OK, new JsonObject
+            {
+                ["issuer"] = MetadataIssuer ?? Issuer,
+                ["authorization_endpoint"] = AuthorizeEndpoint.ToString(),
+                ["token_endpoint"] = TokenEndpointOverride ?? TokenEndpoint.ToString(),
+                ["registration_endpoint"] = AllowRegistration ? RegisterEndpoint.ToString() : null,
+                ["code_challenge_methods_supported"] = new JsonArray("S256")
+            }),
+            "https://as.test/register" => Register(body),
+            "https://as.test/token" => await TokenAsync(request, body),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        };
+    }
+
+    private HttpResponseMessage Register(string body)
+    {
+        JsonObject request = JsonNode.Parse(body)!.AsObject();
+        Registrations.Add(request);
+        if (request["scope"]?.GetValue<string>().Contains("mcp:admin", StringComparison.Ordinal) == true)
+        {
+            return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "invalid_client_metadata", ["error_description"] = "A requested scope is not offered." });
+        }
+
+        return Json(HttpStatusCode.Created, new JsonObject { ["client_id"] = "dyn_" + Interlocked.Increment(ref _serial), ["scope"] = request["scope"]?.GetValue<string>() });
+    }
+
+    private async Task<HttpResponseMessage> TokenAsync(HttpRequestMessage request, string body)
+    {
+        TokenRequests++;
+        string? proof = request.Headers.TryGetValues("DPoP", out IEnumerable<string>? values) ? values.Single() : null;
+        DpopProofResult checkedProof = await _verifier.VerifyAsync(proof, "POST", TokenEndpoint, null);
+        if (!checkedProof.IsValid)
+        {
+            return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "invalid_dpop_proof", ["error_description"] = checkedProof.Status.ToString() });
+        }
+
+        if ((RequireTokenNonce && ProofNonce(proof!) != TokenNonce) || AlwaysAskForNonce)
+        {
+            HttpResponseMessage ask = Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "use_dpop_nonce", ["error_description"] = "Use the nonce." });
+            ask.Headers.Add("DPoP-Nonce", TokenNonce);
+            return ask;
+        }
+
+        Dictionary<string, string> form = Form(body);
+        if (form.GetValueOrDefault("resource") != Resource.ToString())
+        {
+            return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "invalid_target", ["error_description"] = "Not a resource this provider issues tokens for." });
+        }
+
+        string jkt = checkedProof.Proof!.Jkt;
+        string scope;
+        if (form["grant_type"] == "authorization_code")
+        {
+            if (!_codes.Remove(form["code"], out IssuedCode? code)
+                || code.ClientId != form["client_id"] || code.RedirectUri != form["redirect_uri"]
+                || code.Challenge != PkceChallenge.ChallengeOf(form["code_verifier"]) || code.Jkt != jkt || code.Resource != form["resource"])
+            {
+                return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "invalid_grant", ["error_description"] = "The code doesn't match." });
+            }
+
+            scope = code.Scope;
+        }
+        else
+        {
+            Refreshes++;
+            if (!_refreshTokens.Remove(form["refresh_token"], out string? bound) || !bound.StartsWith(jkt + " ", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "invalid_grant", ["error_description"] = "The refresh token was refused." });
+            }
+
+            scope = bound.Substring(jkt.Length + 1);
+        }
+
+        LastJkt = jkt;
+        LastTokenResource = form["resource"];
+        OauthTokens tokens = Issue(jkt, scope, TimeSpan.FromSeconds(TokenLifetimeSeconds));
+        return Json(HttpStatusCode.OK, new JsonObject
+        {
+            ["access_token"] = tokens.AccessToken,
+            ["token_type"] = "DPoP",
+            ["expires_in"] = TokenLifetimeSeconds,
+            ["refresh_token"] = tokens.RefreshToken,
+            ["scope"] = scope
+        });
+    }
+
+    private async Task<HttpResponseMessage> McpAsync(HttpRequestMessage request, string body)
+    {
+        AuthenticationHeaderValue? authorization = request.Headers.Authorization;
+        string? proof = request.Headers.TryGetValues("DPoP", out IEnumerable<string>? values) ? values.Single() : null;
+        string? session = request.Headers.TryGetValues("Mcp-Session-Id", out IEnumerable<string>? sessions) ? sessions.Single() : null;
+        ResourceCall call = new ResourceCall(authorization?.Scheme, proof is not null, session, body);
+        ResourceCalls.Add(call);
+        if (authorization is null)
+        {
+            HttpResponseMessage challenge = Json(HttpStatusCode.Unauthorized, new JsonObject { ["code"] = "unauthorized", ["message"] = "Sign in to use bambot's MCP endpoint." });
+            string hint = ResourceMetadataHint ?? "https://mcp.test/.well-known/oauth-protected-resource/mcp";
+            challenge.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("DPoP", $"algs=\"ES256\", resource_metadata=\"{hint}\""));
+            return challenge;
+        }
+
+        if (authorization.Scheme != "DPoP" || authorization.Parameter is null || !_tokens.TryGetValue(authorization.Parameter, out IssuedToken? token))
+        {
+            return Refuse("invalid_token", "That token isn't one this level accepts.");
+        }
+
+        DpopProofResult checkedProof = await _verifier.VerifyAsync(proof, request.Method.Method, Resource, authorization.Parameter);
+        if (!checkedProof.IsValid || checkedProof.Proof!.Jkt != token.Jkt)
+        {
+            return Refuse("invalid_dpop_proof", "The proof doesn't match the token's key.");
+        }
+
+        if ((RequireResourceNonce && ProofNonce(proof!) != ResourceNonce) || AlwaysAskForNonce)
+        {
+            HttpResponseMessage ask = Refuse("use_dpop_nonce", "Use the nonce.");
+            ask.Headers.Add("DPoP-Nonce", ResourceNonce);
+            return ask;
+        }
+
+        if (token.ExpiresAt <= Clock.GetUtcNow())
+        {
+            return Refuse("invalid_token", "The token has expired.");
+        }
+
+        JsonObject message = JsonNode.Parse(body)!.AsObject();
+        string method = message["method"]!.GetValue<string>();
+        if (!message.ContainsKey("id"))
+        {
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        }
+
+        JsonNode id = message["id"]!.DeepClone();
+        JsonObject result;
+        switch (method)
+        {
+            case "initialize":
+                result = new JsonObject { ["protocolVersion"] = "2025-11-25", ["capabilities"] = new JsonObject(), ["serverInfo"] = new JsonObject { ["name"] = "bambot", ["version"] = "1" } };
+                break;
+            case "tools/list":
+                result = new JsonObject
+                {
+                    ["tools"] = new JsonArray(
+                        new JsonObject { ["name"] = "directory_list", ["description"] = "Lists a folder.", ["inputSchema"] = new JsonObject { ["type"] = "object" } },
+                        new JsonObject { ["name"] = "file_read", ["description"] = "Reads a file." })
+                };
+                break;
+            case "tools/call":
+                string tool = message["params"]!["name"]!.GetValue<string>();
+                if (tool == "file_write" && !token.Scope.Split(' ').Contains("mcp:write"))
+                {
+                    return Json(HttpStatusCode.Forbidden, new JsonObject { ["code"] = "insufficient_scope", ["message"] = "file_write needs mcp:write." });
+                }
+
+                if (tool == "missing")
+                {
+                    return Rpc(id, null, new JsonObject { ["code"] = -32602, ["message"] = "Unknown tool: missing" });
+                }
+
+                string path = message["params"]!["arguments"]?["path"]?.GetValue<string>() ?? "(none)";
+                result = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = tool + " " + path }), ["isError"] = tool == "broken" };
+                break;
+            default:
+                return Rpc(id, null, new JsonObject { ["code"] = -32601, ["message"] = "Method not found" });
+        }
+
+        HttpResponseMessage answer = Rpc(id, result, null);
+        if (method == "initialize")
+        {
+            answer.Headers.Add("Mcp-Session-Id", "session-1");
+        }
+
+        return answer;
+    }
+
+    private HttpResponseMessage Rpc(JsonNode id, JsonObject? result, JsonObject? error)
+    {
+        JsonObject response = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id };
+        if (error is not null)
+        {
+            response["error"] = error;
+        }
+        else
+        {
+            response["result"] = result;
+        }
+
+        if (!AnswerWithEvents)
+        {
+            return Json(HttpStatusCode.OK, response);
+        }
+
+        string events = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\ndata: " + response.ToJsonString() + "\r\n\r\n";
+        HttpResponseMessage stream = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(events, Encoding.UTF8, "text/event-stream") };
+        return stream;
+    }
+
+    private static HttpResponseMessage Refuse(string error, string description)
+    {
+        HttpResponseMessage refused = Json(HttpStatusCode.Unauthorized, new JsonObject { ["code"] = "unauthorized", ["message"] = description });
+        refused.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("DPoP", $"error=\"{error}\", algs=\"ES256\""));
+        return refused;
+    }
+
+    private static HttpResponseMessage Json(HttpStatusCode status, JsonObject body)
+    {
+        return new HttpResponseMessage(status) { Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json") };
+    }
+
+    private static Dictionary<string, string> Form(string body)
+    {
+        Dictionary<string, string> form = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string pair in body.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int equals = pair.IndexOf('=');
+            form[Uri.UnescapeDataString(pair.Substring(0, equals).Replace('+', ' '))] = Uri.UnescapeDataString(pair.Substring(equals + 1).Replace('+', ' '));
+        }
+
+        return form;
+    }
+
+    private static string? ProofNonce(string proof)
+    {
+        string payload = proof.Split('.')[1].Replace('-', '+').Replace('_', '/');
+        payload = payload.PadRight(payload.Length + ((4 - (payload.Length % 4)) % 4), '=');
+        using (JsonDocument document = JsonDocument.Parse(Convert.FromBase64String(payload)))
+        {
+            return document.RootElement.TryGetProperty("nonce", out JsonElement nonce) ? nonce.GetString() : null;
+        }
+    }
+
+    private sealed record IssuedCode(string ClientId, string RedirectUri, string Challenge, string Resource, string Jkt, string Scope);
+
+    private sealed record IssuedToken(string Jkt, DateTimeOffset ExpiresAt, string Scope);
+}
+
+/// <summary>One call the MCP resource saw.</summary>
+internal sealed record ResourceCall(string? Scheme, bool HasProof, string? SessionId, string Body);
+
+/// <summary>
+/// Plays the person's browser: reads the authorization URL, has <see cref="McpWorld"/> issue a code, and goes back to
+/// the loopback redirect over real TCP, optionally with a changed state, an error, or not at all.
+/// </summary>
+internal sealed class FakeBrowser : IBrowserLauncher
+{
+    private readonly McpWorld _world;
+
+    internal FakeBrowser(McpWorld world)
+    {
+        _world = world;
+    }
+
+    internal string? StateOverride { get; set; }
+
+    internal string? Error { get; set; }
+
+    internal bool NeverReturns { get; set; }
+
+    internal bool KnockOnAnotherPathFirst { get; set; }
+
+    internal Uri? Opened { get; private set; }
+
+    public void Open(Uri uri)
+    {
+        Opened = uri;
+        if (NeverReturns)
+        {
+            return;
+        }
+
+        IReadOnlyDictionary<string, string> query = LoopbackRedirect.Query(uri.PathAndQuery);
+        string code = _world.Authorize(query);
+        string state = StateOverride ?? query["state"];
+        string back = Error is null
+            ? $"{query["redirect_uri"]}?code={Uri.EscapeDataString(code)}&state={Uri.EscapeDataString(state)}"
+            : $"{query["redirect_uri"]}?error={Uri.EscapeDataString(Error)}&error_description=The+person+said+no&state={Uri.EscapeDataString(state)}";
+        _ = Task.Run(async () =>
+        {
+            using (HttpClient browser = new HttpClient())
+            {
+                if (KnockOnAnotherPathFirst)
+                {
+                    Uri redirect = new Uri(query["redirect_uri"]);
+                    await browser.GetAsync(new Uri(redirect, "/favicon.ico"));
+                }
+
+                await browser.GetAsync(back);
+            }
+        });
+    }
+}

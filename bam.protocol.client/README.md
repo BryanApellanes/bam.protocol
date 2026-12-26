@@ -173,3 +173,39 @@ using ActorAuthRequestDecorator actorAuth = new ActorAuthRequestDecorator(keys.E
 - **Redirects.** These are refused, not followed. With a supplied `HttpClient` that follows redirects, an answer that came from anywhere other than the address the step was sent to is refused too.
 - **Path base.** By default the endpoints are at `/actor/*` on the host's origin. For a host served under a path base, set `ActorEnrollmentClientOptions.EnrollmentPath`, which is resolved against the host's origin: for `https://gateway.test/app/`, `app/actor/` or `/app/actor/`. A path that resolves to another origin is refused, and so is a host address with a user name or password.
 - **Admission.** Registering and confirming don't grant access by themselves. The host's operator, or a policy such as admitting confirmed actors, admits the handle.
+
+## Signing in with OAuth and calling an MCP server
+
+`Bam.Protocol.Client.Oauth` and `Bam.Protocol.Client.Mcp` (bambot#476) let a CLI or an agent sign a person in with a whoiam.is-style authorization server and call a Model Context Protocol server that wants DPoP-bound tokens, such as bambot's `/mcp`. They use `DpopProofSigner` for the key and the proofs, and no third-party package.
+
+| Class | What it does |
+|-------|--------------|
+| `OauthDiscovery` | Calls the resource with no token, follows the `resource_metadata` its 401 names (RFC 9728), then reads the authorization server's metadata (RFC 8414). It refuses metadata that names another resource or issuer, metadata on another host, and endpoints that aren't https (http is allowed on loopback only). |
+| `PublicClientRegistrar` | Registers a public client (RFC 7591): `token_endpoint_auth_method: none`, DPoP-bound tokens, and a loopback redirect. |
+| `LoopbackRedirect` / `LoopbackSignIn` | Run the authorization code flow through the person's browser (RFC 8252). They send PKCE S256, a random `state`, `resource` (RFC 8707) and `dpop_jkt`, and wait for the browser on `http://127.0.0.1:<free port>/callback`. A changed `state`, an error sent back, a missing code or a timeout throws. |
+| `DpopTokenClient` | Swaps the code for tokens and refreshes them, with a DPoP proof on each request. It retries once with the server's `DPoP-Nonce` when asked, never more. |
+| `DpopTokenSession` | Holds the tokens and refreshes them a minute before they expire. It raises `TokensChanged` so the caller can store a rotated refresh token. |
+| `DpopHttpHandler` | A `DelegatingHandler` that adds `Authorization: DPoP <token>` and a fresh proof (with `ath`) to every request, and answers a resource's nonce request once. |
+| `McpHttpClient` | Streamable HTTP MCP: `initialize`, `tools/list` (every page) and `tools/call`. It accepts a JSON or an event-stream answer, carries `Mcp-Session-Id` and `MCP-Protocol-Version`, and reports 401, 403 and JSON-RPC errors in plain words through `McpClientException`. |
+
+```csharp
+HttpClient http = new HttpClient();
+OauthServerProfile server = await new OauthDiscovery(http).DiscoverAsync(new Uri("https://dev.bambot.net/mcp"));
+string[] scopes = { "mcp:read", "offline_access" };
+using DpopProofSigner key = DpopProofSigner.Create();
+using LoopbackRedirect redirect = LoopbackRedirect.Start();
+PublicClientRegistration client = await new PublicClientRegistrar(http).RegisterAsync(server, "bam", redirect.Uri, scopes);
+LoopbackSignInResult signIn = await new LoopbackSignIn(new SystemBrowserLauncher())
+    .SignInAsync(redirect, server, client.ClientId!, scopes, key, LoopbackSignIn.DefaultTimeout);
+DpopTokenClient tokens = new DpopTokenClient(http, server, client.ClientId!, key, TimeProvider.System);
+OauthTokens first = await tokens.RedeemAsync(signIn.Code, signIn.Verifier, signIn.RedirectUri);
+DpopTokenSession session = new DpopTokenSession(tokens, first, key, TimeProvider.System);
+
+McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(session, new HttpClientHandler())), server.Resource);
+IReadOnlyList<McpTool> tools = await mcp.ListToolsAsync();
+McpToolResult listing = await mcp.CallToolAsync("directory_list", McpHttpClient.ParseArguments(new[] { "path=." }));
+```
+
+- **Secrets.** The key (`DpopProofSigner.ToPkcs8`), the access token and the refresh token are secrets. Keep them in protected storage, never print them. `OauthTokens` and `LoopbackSignInResult` leave them out of `ToString`.
+- **Replies.** Every reply is read up to `OauthReply.MaxBytes` (256 KiB), and a longer one is refused.
+- **Redirect ports.** whoiam.is matches a loopback redirect on any port (RFC 8252 section 7.3), so a client registered once with one port can sign in later on another.
