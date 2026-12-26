@@ -170,12 +170,12 @@ public sealed class LoopbackSignIn
             {
                 if (!string.Equals(iss, server.Server.Issuer, StringComparison.Ordinal))
                 {
-                    throw new OauthClientException($"The sign-in came back from issuer {ServerText.Printable(iss)}, not {server.Server.Issuer}, so it was refused.");
+                    throw new OauthClientException($"The sign-in came back from issuer {ServerText.Printable(iss)}, not {ServerText.Printable(server.Server.Issuer)}, so it was refused.");
                 }
             }
             else if (server.Server.AuthorizationResponseIssParameterSupported)
             {
-                throw new OauthClientException($"The sign-in came back without naming its issuer, which {server.Server.Issuer} says it always does, so it was refused.");
+                throw new OauthClientException($"The sign-in came back without naming its issuer, which {ServerText.Printable(server.Server.Issuer)} says it always does, so it was refused.");
             }
 
             if (query.TryGetValue("error", out string? error))

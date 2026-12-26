@@ -14,6 +14,7 @@ public sealed class DpopTokenSession
     private readonly object _gate = new object();
     private Task<OauthTokens>? _refresh;
     private OauthTokens _current;
+    private TimeSpan? _lifetime;
 
     /// <summary>Makes the session.</summary>
     /// <param name="tokens">The token client that refreshes.</param>
@@ -53,12 +54,24 @@ public sealed class DpopTokenSession
     /// <param name="cancellationToken">Stops waiting for a refresh.</param>
     /// <returns>The access token.</returns>
     /// <exception cref="OauthClientException">The token is expiring and there's no refresh token, or the refresh was refused.</exception>
-    public async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken = default)
+    public Task<string> GetAccessTokenAsync(CancellationToken cancellationToken = default) => GetAccessTokenAsync(TimeSpan.Zero, cancellationToken);
+
+    /// <summary>
+    /// Gets an access token that stays good for at least <paramref name="minimumLifetime"/>, refreshing first when the
+    /// current one won't.  A resource such as bambot's <c>/mcp</c> stops a request when its token expires, so a call
+    /// that may run for minutes asks for that long.  When the server's tokens are shorter than that, it gets as much
+    /// as a fresh token has, and doesn't refresh on every call.
+    /// </summary>
+    /// <param name="minimumLifetime">How long the token has to stay good; <see cref="RefreshMargin"/> at least.</param>
+    /// <param name="cancellationToken">Stops this caller waiting; a refresh already started still finishes and is kept.</param>
+    /// <returns>The access token.</returns>
+    /// <exception cref="OauthClientException">The token has expired and can't be refreshed.</exception>
+    public async Task<string> GetAccessTokenAsync(TimeSpan minimumLifetime, CancellationToken cancellationToken)
     {
         Task<OauthTokens> refresh;
         lock (_gate)
         {
-            if (!NeedsRefresh(_current))
+            if (!NeedsRefresh(_current, minimumLifetime))
             {
                 return _current.AccessToken;
             }
@@ -97,13 +110,24 @@ public sealed class DpopTokenSession
         lock (_gate)
         {
             _current = refreshed;
+            _lifetime = refreshed.ExpiresAt - _clock.GetUtcNow();
         }
 
         TokensChanged?.Invoke(this, new OauthTokensChangedEventArgs(refreshed));
         return refreshed;
     }
 
-    private bool NeedsRefresh(OauthTokens tokens) => tokens.ExpiresAt - _clock.GetUtcNow() <= RefreshMargin;
+    private bool NeedsRefresh(OauthTokens tokens, TimeSpan minimumLifetime)
+    {
+        TimeSpan wanted = minimumLifetime;
+        if (_lifetime is TimeSpan lifetime && wanted > lifetime - RefreshMargin)
+        {
+            // A fresh token can't last that long; asking for more than it gives would refresh on every call.
+            wanted = lifetime - RefreshMargin;
+        }
+
+        return tokens.ExpiresAt - _clock.GetUtcNow() <= (wanted > RefreshMargin ? wanted : RefreshMargin);
+    }
 }
 
 /// <summary>The tokens a <see cref="DpopTokenSession"/> holds after a refresh.</summary>

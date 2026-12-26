@@ -19,8 +19,31 @@ public static class ServerText
             return string.Empty;
         }
 
-        string printable = new string(text.Where(c => !char.IsControl(c) && c != '‎' && c != '‏' && (c < '‪' || c > '‮') && (c < '⁦' || c > '⁩')).ToArray());
-        return printable.Length > MaxLength ? printable.Substring(0, MaxLength) + "..." : printable;
+        string printable = new string(text.Where(IsPrintable).ToArray());
+        if (printable.Length <= MaxLength)
+        {
+            return printable;
+        }
+
+        // Never cut between the two halves of a surrogate pair.
+        int cut = char.IsHighSurrogate(printable[MaxLength - 1]) ? MaxLength - 1 : MaxLength;
+        return printable.Substring(0, cut) + "...";
+    }
+
+    /// <summary>
+    /// Whether a character may be shown: not a control character, not a direction mark, embedding, override or isolate,
+    /// and not a zero-width character that could hide or join text.
+    /// </summary>
+    /// <param name="c">The character.</param>
+    /// <returns>True when it may be shown.</returns>
+    public static bool IsPrintable(char c)
+    {
+        return !char.IsControl(c)
+            && c != '\u061C'
+            && c != '\u200B' && c != '\u200C' && c != '\u200D' && c != '\u200E' && c != '\u200F'
+            && (c < '\u202A' || c > '\u202E')
+            && (c < '\u2060' || c > '\u2069')
+            && c != '\uFEFF';
     }
 
     /// <summary>Whether an answer came from the address asked: neither a redirect status nor one a client followed.</summary>

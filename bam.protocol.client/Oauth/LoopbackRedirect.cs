@@ -116,7 +116,12 @@ public sealed class LoopbackRedirect : IDisposable
                 string page = query.ContainsKey("error")
                     ? "The sign-in didn't finish. You can close this tab and go back to the terminal."
                     : "The sign-in came back. You can close this tab and go back to the terminal.";
-                await AnswerAsync(stream, "200 OK", page, limit.Token).ConfigureAwait(false);
+                // Written under its own limit: once the callback is set, the listener stops, and that would cut this
+                // page off if it shared the listener's cancellation.
+                using (CancellationTokenSource writing = new CancellationTokenSource(ConnectionReadLimit))
+                {
+                    await AnswerAsync(stream, "200 OK", page, writing.Token).ConfigureAwait(false);
+                }
             }
             catch (Exception ex) when (ex is IOException || ex is SocketException || ex is OperationCanceledException || ex is ObjectDisposedException)
             {

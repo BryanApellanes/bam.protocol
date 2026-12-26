@@ -76,6 +76,12 @@ internal sealed class McpWorld : HttpMessageHandler
 
     internal TaskCompletionSource? RefreshGate { get; set; }
 
+    /// <summary>How long the "approval" tool waits for a person; bambot's gate cuts it off when its token expires.</summary>
+    internal TimeSpan ApprovalWait { get; set; } = TimeSpan.FromMinutes(4);
+
+    /// <summary>Holds every initialize answer until set, so two first calls can be made to overlap.</summary>
+    internal TaskCompletionSource? InitializeGate { get; set; }
+
     internal List<string> PresentedRefreshTokens { get; } = new List<string>();
 
     internal bool EndSessions { get; set; }
@@ -324,6 +330,11 @@ internal sealed class McpWorld : HttpMessageHandler
         switch (method)
         {
             case "initialize":
+                if (InitializeGate is not null)
+                {
+                    await InitializeGate.Task;
+                }
+
                 result = new JsonObject { ["protocolVersion"] = "2025-11-25", ["capabilities"] = new JsonObject(), ["serverInfo"] = new JsonObject { ["name"] = "bambot", ["version"] = "1" } };
                 break;
             case "tools/list":
@@ -344,6 +355,23 @@ internal sealed class McpWorld : HttpMessageHandler
                 if (tool == "escape")
                 {
                     return Rpc(id, null, new JsonObject { ["code"] = -32000, ["message"] = "bad\u001b]0;owned\u0007 \u202Eword" });
+                }
+
+                if (tool == "approval")
+                {
+                    // bambot's McpRequestGate links the request to the token's expiry plus 60 s of clock skew.
+                    if (token.ExpiresAt + TimeSpan.FromSeconds(60) < Clock.GetUtcNow() + ApprovalWait)
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BrokenStream(true)) };
+                    }
+
+                    Clock.Advance(ApprovalWait);
+                }
+
+                if (tool == "big")
+                {
+                    result = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new string('x', 300 * 1024) }) };
+                    break;
                 }
 
                 if (tool == "missing")

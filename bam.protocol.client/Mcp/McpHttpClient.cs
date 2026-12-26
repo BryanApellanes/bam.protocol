@@ -29,6 +29,7 @@ public sealed class McpHttpClient : IAsyncDisposable
     private readonly HttpClient _http;
     private readonly Uri _endpoint;
     private readonly string _clientVersion;
+    private readonly SemaphoreSlim _starting = new SemaphoreSlim(1, 1);
     private string? _sessionId;
     private string? _negotiatedVersion;
     private int _nextId;
@@ -51,6 +52,12 @@ public sealed class McpHttpClient : IAsyncDisposable
 
     /// <summary>How long a tool call may take, answer included.  Default 5 minutes.</summary>
     public TimeSpan ToolCallTimeout { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// The longest answer a tool call may send, in bytes (4 MiB unless set); a tool can return a file or a long
+    /// listing.  Every other answer is held to <see cref="OauthReply.MaxBytes"/>.
+    /// </summary>
+    public int MaxToolAnswerBytes { get; init; } = 4 * 1024 * 1024;
 
     /// <summary>The server's session id, once it has handed one out.</summary>
     public string? SessionId => _sessionId;
@@ -243,9 +250,23 @@ public sealed class McpHttpClient : IAsyncDisposable
 
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
-        if (Server is null)
+        if (Server is not null)
         {
-            await InitializeAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Two first calls at once would open two sessions, and the first would never be closed.
+        await _starting.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Server is null)
+            {
+                await InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _starting.Release();
         }
     }
 
@@ -253,7 +274,8 @@ public sealed class McpHttpClient : IAsyncDisposable
     {
         int id = Interlocked.Increment(ref _nextId);
         JsonObject message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters };
-        McpReply reply = await PostAsync(message, timeout ?? RequestTimeout, cancellationToken).ConfigureAwait(false);
+        int maxBytes = method == "tools/call" ? Math.Max(MaxToolAnswerBytes, OauthReply.MaxBytes) : OauthReply.MaxBytes;
+        McpReply reply = await PostAsync(message, timeout ?? RequestTimeout, cancellationToken, maxBytes).ConfigureAwait(false);
         if (reply.Status == HttpStatusCode.Accepted)
         {
             throw new McpClientException($"The server accepted {method} without answering it.", reply.Status);
@@ -281,7 +303,7 @@ public sealed class McpHttpClient : IAsyncDisposable
         await PostAsync(message, RequestTimeout, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<McpReply> PostAsync(JsonObject message, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<McpReply> PostAsync(JsonObject message, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes)
     {
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
         {
@@ -299,7 +321,7 @@ public sealed class McpHttpClient : IAsyncDisposable
             request.Headers.Add("MCP-Protocol-Version", _negotiatedVersion);
         }
 
-        OauthReply reply = await SendAsync(request, timeout, cancellationToken).ConfigureAwait(false);
+        OauthReply reply = await SendAsync(request, timeout, cancellationToken, maxBytes).ConfigureAwait(false);
         if (!reply.IsSuccess)
         {
             if (reply.Status == HttpStatusCode.NotFound && _sessionId is not null)
@@ -315,8 +337,14 @@ public sealed class McpHttpClient : IAsyncDisposable
         return new McpReply(reply.Status, reply.Body, reply.ContentType);
     }
 
-    private async Task<OauthReply> SendAsync(HttpRequestMessage request, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<OauthReply> SendAsync(HttpRequestMessage request, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes)
     {
+        if (timeout != Timeout.InfiniteTimeSpan)
+        {
+            // bambot stops a request when its access token expires, so the token has to outlast the call.
+            request.Options.Set(DpopHttpHandler.MinimumTokenLifetime, timeout);
+        }
+
         using (CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             if (timeout != Timeout.InfiniteTimeSpan)
@@ -335,10 +363,10 @@ public sealed class McpHttpClient : IAsyncDisposable
                         throw new McpClientException($"{_endpoint.GetLeftPart(UriPartial.Authority)} {redirected}.", response.StatusCode);
                     }
 
-                    byte[]? body = await BoundedResponseReader.ReadAsync(response, OauthReply.MaxBytes, deadline.Token).ConfigureAwait(false);
+                    byte[]? body = await BoundedResponseReader.ReadAsync(response, maxBytes, deadline.Token).ConfigureAwait(false);
                     if (body is null)
                     {
-                        throw new McpClientException($"The server sent an answer longer than {OauthReply.MaxBytes} bytes.", response.StatusCode);
+                        throw new McpClientException($"The server sent an answer longer than {maxBytes} bytes.", response.StatusCode);
                     }
 
                     string? sessionId = response.Headers.TryGetValues("Mcp-Session-Id", out IEnumerable<string>? values) ? values.FirstOrDefault() : null;

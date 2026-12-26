@@ -35,7 +35,7 @@ public sealed class OauthDiscovery
         OauthReply resourceReply = await OauthReply.SendAsync(_http, Get(metadataUri), cancellationToken).ConfigureAwait(false);
         if (!resourceReply.IsSuccess)
         {
-            throw new OauthClientException($"{metadataUri} answered {(int)resourceReply.Status} instead of the resource's metadata.", resourceReply.Status);
+            throw new OauthClientException($"{ServerText.Printable(metadataUri.AbsoluteUri)} answered {(int)resourceReply.Status} instead of the resource's metadata.", resourceReply.Status);
         }
 
         ProtectedResourceMetadata resourceMetadata = resourceReply.Read<ProtectedResourceMetadata>("resource metadata");
@@ -55,7 +55,7 @@ public sealed class OauthDiscovery
         OauthReply serverReply = await OauthReply.SendAsync(_http, Get(serverMetadataUri), cancellationToken).ConfigureAwait(false);
         if (!serverReply.IsSuccess)
         {
-            throw new OauthClientException($"{serverMetadataUri} answered {(int)serverReply.Status} instead of the authorization server's metadata.", serverReply.Status);
+            throw new OauthClientException($"{ServerText.Printable(serverMetadataUri.AbsoluteUri)} answered {(int)serverReply.Status} instead of the authorization server's metadata.", serverReply.Status);
         }
 
         AuthorizationServerMetadata server = serverReply.Read<AuthorizationServerMetadata>("authorization server metadata");
@@ -164,7 +164,7 @@ public sealed class OauthDiscovery
         bool loopbackAllowed = resource is null || resource.IsLoopback;
         if (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback && loopbackAllowed))
         {
-            throw new OauthClientException($"{what} ({uri}) isn't https.");
+            throw new OauthClientException($"{what} ({ServerText.Printable(uri.AbsoluteUri)}) isn't https.");
         }
     }
 }

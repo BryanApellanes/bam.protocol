@@ -22,6 +22,12 @@ public sealed class DpopHttpHandler : DelegatingHandler
         _session = session;
     }
 
+    /// <summary>
+    /// A request option: how long the request's access token has to stay good, for a request that may run long.
+    /// <see cref="Bam.Protocol.Client.Mcp.McpHttpClient"/> sets it to each call's time limit.
+    /// </summary>
+    public static readonly HttpRequestOptionsKey<TimeSpan> MinimumTokenLifetime = new HttpRequestOptionsKey<TimeSpan>("Bam.Dpop.MinimumTokenLifetime");
+
     /// <inheritdoc />
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -30,7 +36,8 @@ public sealed class DpopHttpHandler : DelegatingHandler
         byte[]? body = request.Content is null ? null : await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
         MediaTypeHeaderValue? contentType = request.Content?.Headers.ContentType;
 
-        string accessToken = await _session.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        TimeSpan minimumLifetime = request.Options.TryGetValue(MinimumTokenLifetime, out TimeSpan wanted) ? wanted : TimeSpan.Zero;
+        string accessToken = await _session.GetAccessTokenAsync(minimumLifetime, cancellationToken).ConfigureAwait(false);
         Prove(request, target, accessToken);
         HttpResponseMessage response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         string? nonce = Nonce(response);

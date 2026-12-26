@@ -234,6 +234,7 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                 because.ItsTrue($"closing sends DELETE with the session id, once ({outcome.Deleted})", outcome.Deleted == "session-2,session-3");
                 because.ItsTrue("and forgets it", outcome.IdAfterClose is null);
                 because.ItsTrue($"a server that doesn't allow DELETE is fine ({outcome.NotAllowed})", outcome.NotAllowed == "closed");
+                because.ItsTrue($"three sessions were opened in all, one per start ({outcome.Initializations})", outcome.Initializations == 3);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -275,6 +276,8 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                 Dictionary<string, string> results = new Dictionary<string, string>();
                 results["pkce"] = Discover(new McpWorld(new ManualClock(Start)) { OmitPkceMethods = true });
                 results["loopback"] = Discover(new McpWorld(new ManualClock(Start)) { TokenEndpointOverride = "http://127.0.0.1:9/token" });
+                results["escapedEndpoint"] = Discover(new McpWorld(new ManualClock(Start)) { TokenEndpointOverride = "http://x.test/\u001b]0;t\u0007" });
+                results["escapedMetadata"] = Discover(new McpWorld(new ManualClock(Start)) { ResourceMetadataHint = "https://mcp.test/m\u001b]0;t\u0007" });
                 results["target"] = Attempt(new McpWorld(new ManualClock(Start)) { MetadataResource = "https://mcp.test/mcp/" }, browser => { });
 
                 McpWorld world = new McpWorld(new ManualClock(Start));
@@ -299,10 +302,82 @@ public class McpClientHardeningShould : UnitTestMenuContainer
             {
                 because.ItsTrue($"a server that doesn't list PKCE methods is refused ({outcome.Results["pkce"]})", outcome.Results["pkce"].Contains("PKCE S256", StringComparison.Ordinal));
                 because.ItsTrue($"a remote server's plain-http loopback endpoint is refused ({outcome.Results["loopback"]})", outcome.Results["loopback"].Contains("isn't https", StringComparison.Ordinal));
+                because.ItsTrue($"an endpoint carrying an escape sequence is refused without it ({outcome.Results["escapedEndpoint"]})", outcome.Results["escapedEndpoint"].Contains("isn't https", StringComparison.Ordinal) && !outcome.Results["escapedEndpoint"].Any(char.IsControl));
+                because.ItsTrue($"so is a metadata address that answers 404 ({outcome.Results["escapedMetadata"]})", outcome.Results["escapedMetadata"].Contains("answered 404", StringComparison.Ordinal) && !outcome.Results["escapedMetadata"].Any(char.IsControl));
                 because.ItsTrue($"a resource the server doesn't know is reported ({outcome.Results["target"]})", outcome.Results["target"].Contains("invalid_target", StringComparison.Ordinal));
                 because.ItsTrue($"a Bearer token is refused as a sign-in problem ({outcome.Results["bearer"]})", outcome.Results["bearer"].Contains("invalid_token", StringComparison.Ordinal));
                 because.ItsTrue($"a resource at a host's root is sent as written ({outcome.Results["root"]})", outcome.Results["root"] == "https://mcp.test");
                 because.ItsTrue($"a PKCE pair's text leaves out the verifier ({outcome.Results["pkceText"]})", outcome.Results["pkceText"] == "hidden");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTheTokenGoodForALongCallAndOpenOneSession()
+    {
+        When.A<HardeningScenario>("refreshes before a tool call that could outlast its token, without refreshing on every call, opens one session for two first calls, and takes a large tool answer", (scenario) =>
+            {
+                Dictionary<string, string> results = new Dictionary<string, string>();
+                ManualClock clock = new ManualClock(Start);
+                McpWorld world = new McpWorld(clock);
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource);
+                    clock.Advance(TimeSpan.FromMinutes(7));
+                    mcp.ListToolsAsync().GetAwaiter().GetResult();
+                    results["listRefreshes"] = world.Refreshes.ToString();
+                    McpToolResult approved = mcp.CallToolAsync("approval", new JsonObject()).GetAwaiter().GetResult();
+                    results["approved"] = approved.Content.Single().Text ?? "(no text)";
+                    results["callRefreshes"] = world.Refreshes.ToString();
+
+                    clock.Advance(TimeSpan.FromMinutes(3.5));
+                    McpHttpClient unbounded = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource) { ToolCallTimeout = Timeout.InfiniteTimeSpan };
+                    results["unbounded"] = Message(() => unbounded.CallToolAsync("approval", new JsonObject()).GetAwaiter().GetResult());
+
+                    results["big"] = mcp.CallToolAsync("big", new JsonObject()).GetAwaiter().GetResult().Content.Single().Text?.Length.ToString() ?? "(no text)";
+                }
+
+                McpWorld shortTokens = new McpWorld(new ManualClock(Start)) { TokenLifetimeSeconds = 180 };
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(shortTokens, new FakeBrowser(shortTokens), key);
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, shortTokens)), McpWorld.Resource);
+                    for (int call = 0; call < 3; call++)
+                    {
+                        mcp.CallToolAsync("directory_list", new JsonObject()).GetAwaiter().GetResult();
+                    }
+
+                    results["shortRefreshes"] = shortTokens.Refreshes.ToString();
+                }
+
+                McpWorld gated = new McpWorld(new ManualClock(Start));
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(gated, new FakeBrowser(gated), key);
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, gated)), McpWorld.Resource);
+                    gated.InitializeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Task<IReadOnlyList<McpTool>> first = Task.Run(() => mcp.ListToolsAsync());
+                    Task<IReadOnlyList<McpTool>> second = Task.Run(() => mcp.ListToolsAsync());
+                    Thread.Sleep(200);
+                    gated.InitializeGate.SetResult();
+                    Task.WhenAll(first, second).GetAwaiter().GetResult();
+                    results["initializations"] = gated.Initializations.ToString();
+                }
+
+                return new ResultsOutcome(results);
+            })
+            .TheTest
+            .ShouldPass<ResultsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a quick call with 3 minutes of token left doesn't refresh ({outcome.Results["listRefreshes"]})", outcome.Results["listRefreshes"] == "0");
+                because.ItsTrue($"a tool call that may run 5 minutes refreshes first ({outcome.Results["callRefreshes"]})", outcome.Results["callRefreshes"] == "1");
+                because.ItsTrue($"so a 4-minute approval finishes ({outcome.Results["approved"]})", outcome.Results["approved"].StartsWith("approval", StringComparison.Ordinal));
+                because.ItsTrue($"without a time limit to ask for, the gate cuts the call off ({outcome.Results["unbounded"]})", outcome.Results["unbounded"].Contains("cut off", StringComparison.Ordinal));
+                because.ItsTrue($"tokens shorter than the call's limit refresh once, not on every call ({outcome.Results["shortRefreshes"]})", outcome.Results["shortRefreshes"] == "1");
+                because.ItsTrue($"two first calls open one session ({outcome.Results["initializations"]})", outcome.Results["initializations"] == "1");
+                because.ItsTrue($"a tool answer over 256 KiB is taken ({outcome.Results["big"]})", outcome.Results["big"] == (300 * 1024).ToString());
             })
             .SoBeHappy()
             .UnlessItFailed();
