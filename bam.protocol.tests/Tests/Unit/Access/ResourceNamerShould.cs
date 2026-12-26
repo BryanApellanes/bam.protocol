@@ -105,16 +105,25 @@ public class ResourceNamerShould : UnitTestMenuContainer
                 Namer.ForRoute("/admin/agents?x=1")?.Value,
                 Namer.ForRoute("/_admin")?.Value,
                 Namer.ForRoute(nineSegments)?.Value,
+                Namer.ForRoute("//")?.Value,
+                Namer.ForRoute("/admin//")?.Value,
                 Namer.ForOperation(null, "Pause")?.Value,
                 Namer.ForOperation(typeof(AgentService), null)?.Value,
                 Namer.ForOperation(typeof(AgentService), "")?.Value,
                 Namer.ForOperation(typeof(AgentService), "Pause/Resume")?.Value,
                 Namer.ForOperation(typeof(List<int>), "Add")?.Value,
+                Namer.ForOperation(typeof(GenericOuter<int>.Inner), nameof(GenericOuter<int>.Inner.Go))?.Value,
+                Namer.ForOperation(typeof(GenericOuter<>.Inner), "Go")?.Value,
+                Namer.ForOperation(typeof(GenericOuter<>).GetGenericArguments()[0], "Go")?.Value,
+                Namer.ForOperation(typeof(GenericOuter<int>.Inner).GetMethod(nameof(GenericOuter<int>.Inner.Go)))?.Value,
+                Namer.ForOperation(typeof(AgentService).GetMethod(nameof(AgentService.Echo)))?.Value,
+                Namer.ForOperation((System.Reflection.MethodInfo?)null)?.Value,
                 Namer.ForOperationIdentifier(null)?.Value,
                 Namer.ForOperationIdentifier("not an identifier")?.Value,
                 Namer.ForOperationIdentifier("Ns.AgentService+, bam.protocol.tests")?.Value,
                 Namer.ForOperationIdentifier("System.Collections.Generic.List`1[[System.Int32, System.Private.CoreLib]]+Add, System.Private.CoreLib")?.Value,
                 Namer.ForOperationIdentifier("Ns.Agent Service+Pause, bam.protocol.tests")?.Value,
+                Namer.ForOperationIdentifier(OperationIdentifier.For(typeof(GenericOuter<int>.Inner), nameof(GenericOuter<int>.Inner.Go)))?.Value,
                 Namer.ForCommand(null, "pause")?.Value,
                 Namer.ForCommand("agents", "")?.Value,
                 Namer.ForCommand("agents/admin", "pause")?.Value,
@@ -149,7 +158,8 @@ public class ResourceNamerShould : UnitTestMenuContainer
                 Namer.ForOperationIdentifier(nestedId)?.Value,
                 Namer.ForOperationIdentifier(topLevelId + ", Version=1.0.0.0, Culture=neutral, PublicKeyToken=null")?.Value,
                 Namer.ForOperationIdentifier("AgentService+Pause, bam.protocol.tests")?.Value,
-                Namer.ForOperationIdentifier("Some.Other.Deep.Namespace.AgentService+Pause, other.assembly")?.Value);
+                Namer.ForOperationIdentifier("Some.Other.Deep.Namespace.AgentService+Pause, other.assembly")?.Value,
+                Namer.ForOperation(typeof(AgentService).GetMethod(nameof(AgentService.Pause)))?.Value);
         })
         .TheTest
         .ShouldPass<AgreementOutcome>((because, outcome) =>
@@ -159,6 +169,34 @@ public class ResourceNamerShould : UnitTestMenuContainer
             because.ItsTrue($"a fully qualified assembly name changes nothing ({outcome.QualifiedInvoke})", outcome.QualifiedInvoke == outcome.TopLevelNative);
             because.ItsTrue($"an identifier carrying only the simple type name gives the same name ({outcome.SimpleInvoke})", outcome.SimpleInvoke == outcome.TopLevelNative);
             because.ItsTrue($"so does one with any namespace: the simple name is what's named ({outcome.OtherNamespaceInvoke})", outcome.OtherNamespaceInvoke == outcome.TopLevelNative);
+            because.ItsTrue($"and the resolved method's name is the same ({outcome.ResolvedMethod})", outcome.ResolvedMethod == outcome.TopLevelNative);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NameAnInheritedMethodByTheTypeThatDeclaresIt()
+    {
+        When.A<ResourceNamerShould>("names a method a derived service inherits, from the resolved method and from an identifier that spells the derived type (bam.protocol#324 review)", () => this, _ =>
+        {
+            System.Reflection.MethodInfo resolved = typeof(DerivedService).GetMethod(nameof(BaseService.Shared))!;
+            string resolvedId = OperationIdentifier.For(resolved);
+            return new InheritedOutcome(
+                resolved.DeclaringType!.Name,
+                Namer.ForOperation(resolved)?.Value,
+                Namer.ForOperationIdentifier(resolvedId)?.Value,
+                Namer.ForOperationIdentifier(typeof(DerivedService).FullName + "+" + nameof(BaseService.Shared) + ", bam.protocol.tests")?.Value,
+                Namer.ForOperation(typeof(DerivedService).GetMethod(nameof(DerivedService.Own)))?.Value);
+        })
+        .TheTest
+        .ShouldPass<InheritedOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the resolved method is the base type's ({outcome.DeclaringType})", outcome.DeclaringType == nameof(BaseService));
+            because.ItsTrue($"so it's named by the base type, which is what runs ({outcome.Resolved})", outcome.Resolved == "bam://bambot/service/BaseService/Shared");
+            because.ItsTrue($"which the identifier OperationIdentifier.For writes for it also spells ({outcome.ResolvedIdentifier})", outcome.ResolvedIdentifier == outcome.Resolved);
+            because.ItsTrue($"while a caller's identifier spelling the derived type names something else, which is why access checks don't use it ({outcome.CallerIdentifier})", outcome.CallerIdentifier == "bam://bambot/service/DerivedService/Shared");
+            because.ItsTrue($"and the derived type's own method is named by the derived type ({outcome.Own})", outcome.Own == "bam://bambot/service/DerivedService/Own");
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -214,7 +252,9 @@ public class ResourceNamerShould : UnitTestMenuContainer
 
     private sealed record RefusedOutcome(string?[] Refused, string? EightSegments);
 
-    private sealed record AgreementOutcome(string? TopLevelNative, string? TopLevelInvoke, string? NestedNative, string? NestedInvoke, string? QualifiedInvoke, string? SimpleInvoke, string? OtherNamespaceInvoke);
+    private sealed record AgreementOutcome(string? TopLevelNative, string? TopLevelInvoke, string? NestedNative, string? NestedInvoke, string? QualifiedInvoke, string? SimpleInvoke, string? OtherNamespaceInvoke, string? ResolvedMethod);
+
+    private sealed record InheritedOutcome(string DeclaringType, string? Resolved, string? ResolvedIdentifier, string? CallerIdentifier, string? Own);
 
     private sealed record ProductOutcome(string?[] Products, bool[] Refused, string Accepted);
 }
@@ -224,6 +264,44 @@ public sealed class AgentService
 {
     /// <summary>A method to name.</summary>
     public void Pause()
+    {
+    }
+
+    /// <summary>An open generic method, which has no name.</summary>
+    /// <typeparam name="T">Anything.</typeparam>
+    /// <param name="value">The value.</param>
+    /// <returns>The value.</returns>
+    public T Echo<T>(T value) => value;
+}
+
+/// <summary>A generic type whose nested type's simple name carries no type arguments.</summary>
+/// <typeparam name="T">Anything.</typeparam>
+public static class GenericOuter<T>
+{
+    /// <summary>Nested in a generic type, so generic itself.</summary>
+    public sealed class Inner
+    {
+        /// <summary>A method to name.</summary>
+        public void Go()
+        {
+        }
+    }
+}
+
+/// <summary>A service whose method a derived service inherits.</summary>
+public class BaseService
+{
+    /// <summary>Declared here, inherited by <see cref="DerivedService"/>.</summary>
+    public void Shared()
+    {
+    }
+}
+
+/// <summary>A service that inherits <see cref="BaseService.Shared"/>.</summary>
+public sealed class DerivedService : BaseService
+{
+    /// <summary>Declared here.</summary>
+    public void Own()
     {
     }
 }

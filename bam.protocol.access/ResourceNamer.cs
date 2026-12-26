@@ -1,12 +1,16 @@
+using System.Reflection;
+
 namespace Bam.Protocol.Access;
 
 /// <summary>
 /// Names the <see cref="ResourceName"/> a call needs access to (bam.protocol#242, design Q2), from code the host
 /// declares and never from what a caller sends: a service operation, an endpoint's route template or a menu command.
 /// <list type="bullet">
-/// <item><see cref="ForOperation(Type, string)"/>: <c>bam://&lt;product&gt;/service/&lt;Type&gt;/&lt;Method&gt;</c>.</item>
-/// <item><see cref="ForOperationIdentifier"/>: the same name from an <c>/invoke</c> operation identifier, so the
-/// native server and the ASP.NET bridge name one method alike.</item>
+/// <item><see cref="ForOperation(MethodInfo)"/>: <c>bam://&lt;product&gt;/service/&lt;Type&gt;/&lt;Method&gt;</c> for the
+/// method that will actually run, named by the type that declares it. Access checks use this form.</item>
+/// <item><see cref="ForOperation(Type, string)"/>: the same name from a declaring type and a method name.</item>
+/// <item><see cref="ForOperationIdentifier"/>: the name an operation identifier's text spells, for display and logs;
+/// never for authorizing what a caller sent.</item>
 /// <item><see cref="ForRoute"/>: <c>bam://&lt;product&gt;/</c> and the template's literal segments up to the first
 /// parameter, so <c>/admin/agents/{id}</c> is <c>bam://&lt;product&gt;/admin/agents</c>.</item>
 /// <item><see cref="ForCommand"/>: <c>bam://&lt;product&gt;/command/&lt;menu&gt;/&lt;command&gt;</c>.</item>
@@ -39,23 +43,44 @@ public sealed class ResourceNamer
     public ResourceName Product { get; }
 
     /// <summary>
-    /// Names a service operation: <c>bam://&lt;product&gt;/service/&lt;Type&gt;/&lt;Method&gt;</c>, with the type's
-    /// simple name. Pass the type that declares the method, as <c>OperationIdentifier.For</c> does, so this agrees with
-    /// <see cref="ForOperationIdentifier"/>.
+    /// Names the service operation a resolved method is: <c>bam://&lt;product&gt;/service/&lt;Type&gt;/&lt;Method&gt;</c>,
+    /// where <c>Type</c> is the simple name of the type that declares the method. This is the form an access check
+    /// uses: resolve the caller's request to the method that will run, against the registered types, then name and
+    /// authorize that method and dispatch the same one. An inherited method is named by its base type, because the
+    /// base type's method is what runs.
     /// </summary>
-    /// <param name="type">The type that declares the method.</param>
-    /// <param name="method">The method's name.</param>
-    /// <returns>The name, or <see langword="null"/> when the type's simple name or the method isn't a segment (a generic type's <c>`1</c>, for one).</returns>
-    public ResourceName? ForOperation(Type? type, string? method)
+    /// <param name="method">The method that will run.</param>
+    /// <returns>The name, or <see langword="null"/> when the method has no declaring type, has open generic parameters, or its type or name isn't a segment.</returns>
+    public ResourceName? ForOperation(MethodInfo? method)
     {
-        return type is null ? null : Name(ServiceSegment, type.Name, method);
+        return method is null || method.ContainsGenericParameters ? null : ForOperation(method.DeclaringType, method.Name);
     }
 
     /// <summary>
-    /// Names the operation an <c>/invoke</c> operation identifier points at,
-    /// <c>{Type.FullName}+{Method}, {Assembly}[, ...]</c>, the same way <see cref="ForOperation(Type, string)"/> names
-    /// it: the type's simple name is what follows the last <c>.</c> or <c>+</c> of its full name. Name the target only
-    /// after it resolves to a registered method: the identifier comes from the caller.
+    /// Names a service operation from the type that declares it and the method's name:
+    /// <c>bam://&lt;product&gt;/service/&lt;Type&gt;/&lt;Method&gt;</c>, with the type's simple name. Prefer
+    /// <see cref="ForOperation(MethodInfo)"/> on the resolved method; passing a type the method is only inherited
+    /// into names a resource the call doesn't run.
+    /// </summary>
+    /// <param name="type">The type that declares the method.</param>
+    /// <param name="method">The method's name.</param>
+    /// <returns>
+    /// The name, or <see langword="null"/> for a generic type, a type nested in a generic type (its simple name carries
+    /// no type arguments, so every construction would share it), a generic parameter, or a name that isn't a segment.
+    /// </returns>
+    public ResourceName? ForOperation(Type? type, string? method)
+    {
+        return type is null || type.IsGenericType || type.IsGenericParameter || type.ContainsGenericParameters ? null : Name(ServiceSegment, type.Name, method);
+    }
+
+    /// <summary>
+    /// The name an operation identifier's text spells, <c>{Type.FullName}+{Method}, {Assembly}[, ...]</c>: the type's
+    /// simple name is what follows the last <c>.</c> or <c>+</c> of its full name, and the namespace and assembly are
+    /// dropped. For an identifier <c>OperationIdentifier.For</c> wrote, this matches
+    /// <see cref="ForOperation(MethodInfo)"/>. <b>Not for authorizing a caller's identifier:</b> the text names a type
+    /// by its simple name, so a same-named type in another namespace or assembly, or a derived type the method is
+    /// only inherited into, spells the same or a different name than the method that would run. Use it for display,
+    /// logs and listing resources; authorize with <see cref="ForOperation(MethodInfo)"/> on the resolved method.
     /// </summary>
     /// <param name="operationIdentifier">The identifier.</param>
     /// <returns>The name, or <see langword="null"/> when the identifier doesn't parse, names a generic type, or its parts aren't segments.</returns>
@@ -75,14 +100,17 @@ public sealed class ResourceNamer
     /// Parameters, optional and catch-all parameters, constraints and complex segments such as <c>{a}.{b}</c> or
     /// <c>file{n}</c> all end the name, and so does an escaped brace; a template with no literal segment first names
     /// the product. Stopping early only ever names a resource higher in the tree, which needs a grant at least as
-    /// broad. Pass the endpoint's template (a <c>RoutePattern.RawText</c> or the string given to <c>Map</c>), never
-    /// the request's path: a path is the caller's text and could name a resource the endpoint isn't.
+    /// broad. Pass the matched endpoint's full template, group prefixes included, as its <c>RoutePattern.RawText</c>,
+    /// never the request's path: a path is the caller's text and could name a resource the endpoint isn't. A pattern
+    /// built from <c>RoutePattern</c> objects rather than a string has a <c>RawText</c> that leaves out a group prefix
+    /// (and may be null); a null template has no name and is denied, and a template missing its prefix names a
+    /// different resource, so build such patterns from strings or name them another way.
     /// </summary>
     /// <param name="routeTemplate">The route template, such as <c>/admin/agents/{id}</c>.</param>
-    /// <returns>The name, or <see langword="null"/> when a literal segment isn't a segment <see cref="ResourceName"/> accepts, a segment is empty, or there are more than <see cref="ResourceName.MaximumSegments"/>.</returns>
+    /// <returns>The name, or <see langword="null"/> when a literal segment isn't a segment <see cref="ResourceName"/> accepts, a segment is empty (<c>//</c>), or there are more than <see cref="ResourceName.MaximumSegments"/>.</returns>
     public ResourceName? ForRoute(string? routeTemplate)
     {
-        if (routeTemplate is null)
+        if (routeTemplate is null || routeTemplate.Contains("//", StringComparison.Ordinal))
         {
             return null;
         }
