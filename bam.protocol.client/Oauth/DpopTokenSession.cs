@@ -11,7 +11,8 @@ public sealed class DpopTokenSession
 
     private readonly DpopTokenClient _tokens;
     private readonly TimeProvider _clock;
-    private readonly SemaphoreSlim _refreshing = new SemaphoreSlim(1, 1);
+    private readonly object _gate = new object();
+    private Task<OauthTokens>? _refresh;
     private OauthTokens _current;
 
     /// <summary>Makes the session.</summary>
@@ -43,19 +44,19 @@ public sealed class DpopTokenSession
     /// <summary>The tokens held now.</summary>
     public OauthTokens Current => _current;
 
-    /// <summary>Gets an access token that won't expire within <see cref="RefreshMargin"/>, refreshing when needed.</summary>
-    /// <param name="cancellationToken">Cancels a refresh.</param>
+    /// <summary>
+    /// Gets an access token that won't expire within <see cref="RefreshMargin"/>, refreshing when needed.  Only one refresh
+    /// runs at a time, and callers that need one share it.  A started refresh always finishes and its tokens are kept:
+    /// <paramref name="cancellationToken"/> stops only this caller's wait, because abandoning a refresh the server has
+    /// already rotated would leave the old refresh token, and presenting a spent one again ends the whole sign-in.
+    /// </summary>
+    /// <param name="cancellationToken">Stops waiting for a refresh.</param>
     /// <returns>The access token.</returns>
     /// <exception cref="OauthClientException">The token is expiring and there's no refresh token, or the refresh was refused.</exception>
     public async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken = default)
     {
-        if (!NeedsRefresh(_current))
-        {
-            return _current.AccessToken;
-        }
-
-        await _refreshing.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        Task<OauthTokens> refresh;
+        lock (_gate)
         {
             if (!NeedsRefresh(_current))
             {
@@ -67,24 +68,39 @@ public sealed class DpopTokenSession
                 throw new OauthClientException("The sign-in has expired and there's no refresh token. Sign in again.");
             }
 
-            OauthTokens refreshed;
-            try
+            if (_refresh is null || _refresh.IsCompleted)
             {
-                refreshed = await _tokens.RefreshAsync(_current.RefreshToken, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OauthClientException ex) when (ex.Error == "invalid_grant")
-            {
-                throw new OauthClientException("The sign-in can't be renewed any more (the refresh token was refused). Sign in again.", ex.Status, ex.Error);
+                _refresh = RefreshAsync(_current.RefreshToken);
             }
 
-            _current = refreshed;
-            TokensChanged?.Invoke(this, new OauthTokensChangedEventArgs(refreshed));
-            return refreshed.AccessToken;
+            refresh = _refresh;
         }
-        finally
+
+        OauthTokens refreshed = await refresh.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return refreshed.AccessToken;
+    }
+
+    private async Task<OauthTokens> RefreshAsync(string refreshToken)
+    {
+        await Task.Yield();
+        OauthTokens refreshed;
+        try
         {
-            _refreshing.Release();
+            // Not cancellable by a caller; the token client's own time limit bounds it.
+            refreshed = await _tokens.RefreshAsync(refreshToken, CancellationToken.None).ConfigureAwait(false);
         }
+        catch (OauthClientException ex) when (ex.Error == "invalid_grant")
+        {
+            throw new OauthClientException("The sign-in can't be renewed any more (the refresh token was refused). Sign in again.", ex.Status, ex.Error);
+        }
+
+        lock (_gate)
+        {
+            _current = refreshed;
+        }
+
+        TokensChanged?.Invoke(this, new OauthTokensChangedEventArgs(refreshed));
+        return refreshed;
     }
 
     private bool NeedsRefresh(OauthTokens tokens) => tokens.ExpiresAt - _clock.GetUtcNow() <= RefreshMargin;

@@ -41,7 +41,7 @@ public sealed class OauthDiscovery
         ProtectedResourceMetadata resourceMetadata = resourceReply.Read<ProtectedResourceMetadata>("resource metadata");
         if (!Uri.TryCreate(resourceMetadata.Resource, UriKind.Absolute, out Uri? named) || !SameResource(named, resource))
         {
-            throw new OauthClientException($"The resource metadata names {resourceMetadata.Resource ?? "no resource"}, not {resource}.");
+            throw new OauthClientException($"The resource metadata names {ServerText.Printable(resourceMetadata.Resource ?? "no resource")}, not {resource}.");
         }
 
         string? issuer = resourceMetadata.AuthorizationServers?.FirstOrDefault();
@@ -50,7 +50,7 @@ public sealed class OauthDiscovery
             throw new OauthClientException("The resource metadata names no authorization server.");
         }
 
-        RequireSecure(issuerUri, "The authorization server");
+        RequireSecure(issuerUri, "The authorization server", resource);
         Uri serverMetadataUri = ServerMetadataUri(issuerUri);
         OauthReply serverReply = await OauthReply.SendAsync(_http, Get(serverMetadataUri), cancellationToken).ConfigureAwait(false);
         if (!serverReply.IsSuccess)
@@ -61,19 +61,20 @@ public sealed class OauthDiscovery
         AuthorizationServerMetadata server = serverReply.Read<AuthorizationServerMetadata>("authorization server metadata");
         if (!string.Equals(server.Issuer, issuer, StringComparison.Ordinal))
         {
-            throw new OauthClientException($"The authorization server's metadata names issuer {server.Issuer ?? "(none)"}, not {issuer}.");
+            throw new OauthClientException($"The authorization server's metadata names issuer {ServerText.Printable(server.Issuer ?? "(none)")}, not {ServerText.Printable(issuer)}.");
         }
 
-        RequireEndpoint(server.AuthorizationEndpoint, "authorization_endpoint");
-        RequireEndpoint(server.TokenEndpoint, "token_endpoint");
+        RequireEndpoint(server.AuthorizationEndpoint, "authorization_endpoint", resource);
+        RequireEndpoint(server.TokenEndpoint, "token_endpoint", resource);
         if (!string.IsNullOrEmpty(server.RegistrationEndpoint))
         {
-            RequireEndpoint(server.RegistrationEndpoint, "registration_endpoint");
+            RequireEndpoint(server.RegistrationEndpoint, "registration_endpoint", resource);
         }
 
-        if (server.CodeChallengeMethodsSupported is not null && !server.CodeChallengeMethodsSupported.Contains(PkceChallenge.Method, StringComparer.Ordinal))
+        // MCP clients must refuse to go on when the server doesn't say it offers PKCE S256, absent included.
+        if (server.CodeChallengeMethodsSupported is null || !server.CodeChallengeMethodsSupported.Contains(PkceChallenge.Method, StringComparer.Ordinal))
         {
-            throw new OauthClientException("The authorization server doesn't offer PKCE S256.");
+            throw new OauthClientException("The authorization server doesn't say it offers PKCE S256, so it isn't used.");
         }
 
         return new OauthServerProfile(named, resourceMetadata, server);
@@ -128,7 +129,7 @@ public sealed class OauthDiscovery
         if (!Uri.TryCreate(named, UriKind.Absolute, out Uri? metadataUri)
             || !string.Equals(metadataUri.GetLeftPart(UriPartial.Authority), resource.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
         {
-            throw new OauthClientException($"{resource} named resource metadata on another host ({named}).");
+            throw new OauthClientException($"{resource} named resource metadata on another host ({ServerText.Printable(named)}).");
         }
 
         return metadataUri;
@@ -146,19 +147,22 @@ public sealed class OauthDiscovery
         return string.Equals(named.GetLeftPart(UriPartial.Path).TrimEnd('/'), resource.GetLeftPart(UriPartial.Path).TrimEnd('/'), StringComparison.Ordinal);
     }
 
-    private static void RequireEndpoint(string? endpoint, string name)
+    private static void RequireEndpoint(string? endpoint, string name, Uri resource)
     {
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out Uri? uri))
         {
             throw new OauthClientException($"The authorization server's metadata has no usable {name}.");
         }
 
-        RequireSecure(uri, $"The authorization server's {name}");
+        RequireSecure(uri, $"The authorization server's {name}", resource);
     }
 
-    private static void RequireSecure(Uri uri, string what)
+    private static void RequireSecure(Uri uri, string what, Uri? resource = null)
     {
-        if (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
+        // Plain http is allowed on loopback only, and for a remote resource's servers not even there, so a remote
+        // server's metadata can't point the client at local services.
+        bool loopbackAllowed = resource is null || resource.IsLoopback;
+        if (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback && loopbackAllowed))
         {
             throw new OauthClientException($"{what} ({uri}) isn't https.");
         }

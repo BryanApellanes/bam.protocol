@@ -73,6 +73,12 @@ public sealed class LoopbackSignIn
         _browser = browser;
     }
 
+    /// <summary>
+    /// Shown the authorization URL before the browser is opened, so a person whose browser can't be opened (a headless
+    /// machine, say) can open it themselves; the sign-in keeps waiting either way.
+    /// </summary>
+    public Action<Uri>? ShowAuthorizationUri { get; init; }
+
     /// <summary>Builds the authorization URL for a sign-in.</summary>
     /// <param name="server">The authorization server and resource.</param>
     /// <param name="clientId">The client id.</param>
@@ -96,7 +102,7 @@ public sealed class LoopbackSignIn
             new KeyValuePair<string, string>("state", state),
             new KeyValuePair<string, string>("code_challenge", pkce.Challenge),
             new KeyValuePair<string, string>("code_challenge_method", PkceChallenge.Method),
-            new KeyValuePair<string, string>("resource", server.Resource.ToString()),
+            new KeyValuePair<string, string>("resource", server.ResourceIdentifier),
             new KeyValuePair<string, string>("dpop_jkt", key.Thumbprint)
         };
         string encoded = string.Join('&', query.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)));
@@ -127,7 +133,21 @@ public sealed class LoopbackSignIn
         {
             waiting.CancelAfter(timeout);
             Task<IReadOnlyDictionary<string, string>> callback = redirect.WaitAsync(waiting.Token);
-            _browser.Open(authorize);
+            ShowAuthorizationUri?.Invoke(authorize);
+            try
+            {
+                _browser.Open(authorize);
+            }
+            catch (Exception ex) when (ShowAuthorizationUri is not null && ex is not OperationCanceledException)
+            {
+                // The address was shown; the person can open it themselves while the listener waits.
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                waiting.Cancel();
+                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Open this address yourself: {authorize}", ex);
+            }
+
             IReadOnlyDictionary<string, string> query;
             try
             {
@@ -135,7 +155,7 @@ public sealed class LoopbackSignIn
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new OauthClientException($"The browser didn't come back within {(timeout.TotalSeconds < 60 ? $"{timeout.TotalSeconds:0.#} seconds" : $"{timeout.TotalMinutes:0.#} minutes")}. Run the sign-in again.");
+                throw new OauthClientException($"The browser didn't come back within {(timeout.TotalSeconds < 60 ? $"{timeout.TotalSeconds:0.#} seconds" : $"{timeout.TotalMinutes:0.#} minutes")}. If the sign-in page showed an error, that's why. Run the sign-in again.");
             }
 
             if (!query.TryGetValue("state", out string? returned)
@@ -144,10 +164,24 @@ public sealed class LoopbackSignIn
                 throw new OauthClientException("The sign-in came back with a different state, so it was refused. Run the sign-in again.");
             }
 
+            // RFC 9207: the issuer named on the way back must be the one discovered, which stops a mix-up where another
+            // server's code is sent here.  Checked before acting on anything else the callback says.
+            if (query.TryGetValue("iss", out string? iss))
+            {
+                if (!string.Equals(iss, server.Server.Issuer, StringComparison.Ordinal))
+                {
+                    throw new OauthClientException($"The sign-in came back from issuer {ServerText.Printable(iss)}, not {server.Server.Issuer}, so it was refused.");
+                }
+            }
+            else if (server.Server.AuthorizationResponseIssParameterSupported)
+            {
+                throw new OauthClientException($"The sign-in came back without naming its issuer, which {server.Server.Issuer} says it always does, so it was refused.");
+            }
+
             if (query.TryGetValue("error", out string? error))
             {
-                string description = query.TryGetValue("error_description", out string? text) ? text : "no reason given";
-                throw new OauthClientException($"The sign-in was refused ({error}): {description}.", null, error);
+                string description = query.TryGetValue("error_description", out string? text) ? ServerText.Printable(text).TrimEnd('.') : "no reason given";
+                throw new OauthClientException($"The sign-in was refused ({ServerText.Printable(error)}): {description}.", null, ServerText.Printable(error));
             }
 
             if (!query.TryGetValue("code", out string? code) || string.IsNullOrEmpty(code))

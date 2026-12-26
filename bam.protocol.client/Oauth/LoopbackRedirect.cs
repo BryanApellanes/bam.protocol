@@ -38,30 +38,89 @@ public sealed class LoopbackRedirect : IDisposable
         return new LoopbackRedirect(listener);
     }
 
-    /// <summary>Waits for the browser to come back to <see cref="CallbackPath"/> and returns its query parameters.</summary>
+    /// <summary>How long one connection may take to send its request line and headers.</summary>
+    public static readonly TimeSpan ConnectionReadLimit = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Waits for the browser to come back to <see cref="CallbackPath"/> and returns its query parameters.  Each connection
+    /// is served on its own, with <see cref="ConnectionReadLimit"/> to send its request, so a connection a browser opens
+    /// ahead of need, one that stalls, or one that breaks can't hold up the callback.  Other paths get a 404.
+    /// </summary>
     /// <param name="cancellationToken">Cancels the wait.</param>
     /// <returns>The callback's query parameters, decoded.</returns>
     public async Task<IReadOnlyDictionary<string, string>> WaitAsync(CancellationToken cancellationToken)
     {
-        while (true)
+        TaskCompletionSource<IReadOnlyDictionary<string, string>> callback = new TaskCompletionSource<IReadOnlyDictionary<string, string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            using (TcpClient client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false))
-            using (NetworkStream stream = client.GetStream())
+            List<Task> connections = new List<Task>();
+            Task<IReadOnlyDictionary<string, string>> answered = callback.Task;
+            try
             {
-                string? target = await ReadTargetAsync(stream, cancellationToken).ConfigureAwait(false);
+                while (!answered.IsCompleted)
+                {
+                    Task<TcpClient> accepting = _listener.AcceptTcpClientAsync(stop.Token).AsTask();
+                    Task first = await Task.WhenAny(accepting, answered).ConfigureAwait(false);
+                    if (first == answered)
+                    {
+                        break;
+                    }
+
+                    TcpClient client = await accepting.ConfigureAwait(false);
+                    connections.RemoveAll(task => task.IsCompleted);
+                    connections.Add(ServeAsync(client, callback, stop.Token));
+                }
+
+                return await answered.ConfigureAwait(false);
+            }
+            finally
+            {
+                stop.Cancel();
+                try
+                {
+                    await Task.WhenAll(connections).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Each connection's failure is its own; ServeAsync already swallows them.
+                }
+            }
+        }
+    }
+
+    private static async Task ServeAsync(TcpClient client, TaskCompletionSource<IReadOnlyDictionary<string, string>> callback, CancellationToken cancellationToken)
+    {
+        using (client)
+        using (CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            limit.CancelAfter(ConnectionReadLimit);
+            try
+            {
+                NetworkStream stream = client.GetStream();
+                string? target = await ReadTargetAsync(stream, limit.Token).ConfigureAwait(false);
                 if (target is null || !target.StartsWith(CallbackPath, StringComparison.Ordinal)
                     || (target.Length > CallbackPath.Length && target[CallbackPath.Length] != '?'))
                 {
-                    await AnswerAsync(stream, "404 Not Found", "Not here.", cancellationToken).ConfigureAwait(false);
-                    continue;
+                    await AnswerAsync(stream, "404 Not Found", "Not here.", limit.Token).ConfigureAwait(false);
+                    return;
                 }
 
                 IReadOnlyDictionary<string, string> query = Query(target);
+                if (!callback.TrySetResult(query))
+                {
+                    await AnswerAsync(stream, "409 Conflict", "This sign-in has already come back. You can close this tab.", limit.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                // The callback is kept whether or not this page reaches the browser.
                 string page = query.ContainsKey("error")
                     ? "The sign-in didn't finish. You can close this tab and go back to the terminal."
-                    : "Signed in. You can close this tab and go back to the terminal.";
-                await AnswerAsync(stream, "200 OK", page, cancellationToken).ConfigureAwait(false);
-                return query;
+                    : "The sign-in came back. You can close this tab and go back to the terminal.";
+                await AnswerAsync(stream, "200 OK", page, limit.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException || ex is SocketException || ex is OperationCanceledException || ex is ObjectDisposedException)
+            {
+                // Not the callback, or a callback whose page couldn't be written: keep listening.
             }
         }
     }

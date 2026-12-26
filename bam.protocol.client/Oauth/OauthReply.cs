@@ -25,39 +25,61 @@ public sealed record OauthReply(HttpStatusCode Status, string Body, string? Cont
     /// <summary>Whether the status is 2xx.</summary>
     public bool IsSuccess => (int)Status >= 200 && (int)Status < 300;
 
-    /// <summary>Sends a request and reads its reply, refusing a body longer than <see cref="MaxBytes"/>.</summary>
-    /// <param name="http">The client to send with.</param>
+    /// <summary>
+    /// Sends a request and reads its reply, refusing a body longer than <see cref="MaxBytes"/> and a redirect.  The
+    /// client's <see cref="HttpClient.Timeout"/> covers the body too, not only the headers.
+    /// </summary>
+    /// <param name="http">The client to send with.  It shouldn't follow redirects (<c>AllowAutoRedirect = false</c>); an
+    /// answer from another address than the one asked is refused either way.</param>
     /// <param name="request">The request; it is disposed.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>The reply.</returns>
-    /// <exception cref="OauthClientException">The reply was too long, or the server couldn't be reached.</exception>
+    /// <exception cref="OauthClientException">The reply was too long, redirected, cut off or late, or the server couldn't be reached.</exception>
     public static async Task<OauthReply> SendAsync(HttpClient http, HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(request);
-        Uri? target = request.RequestUri;
-        try
+        Uri target = request.RequestUri ?? throw new ArgumentException("The request names no address.", nameof(request));
+        using (CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            using (request)
-            using (HttpResponseMessage response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
+            if (http.Timeout != Timeout.InfiniteTimeSpan)
             {
-                byte[]? body = await BoundedResponseReader.ReadAsync(response, MaxBytes, cancellationToken).ConfigureAwait(false);
-                if (body is null)
-                {
-                    throw new OauthClientException($"{Describe(target)} sent a reply longer than {MaxBytes} bytes.", response.StatusCode);
-                }
-
-                return new OauthReply(response.StatusCode, Encoding.UTF8.GetString(body), response.Content.Headers.ContentType?.MediaType,
-                    Challenges(response.Headers.WwwAuthenticate), Nonce(response));
+                deadline.CancelAfter(http.Timeout);
             }
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new OauthClientException($"Couldn't reach {Describe(target)}: {ex.Message}", ex);
-        }
-        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new OauthClientException($"{Describe(target)} didn't answer in time.", ex);
+
+            try
+            {
+                using (request)
+                using (HttpResponseMessage response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false))
+                {
+                    string? redirected = ServerText.Redirected(response, target);
+                    if (redirected is not null)
+                    {
+                        throw new OauthClientException($"{Describe(target)} {redirected}.", response.StatusCode);
+                    }
+
+                    byte[]? body = await BoundedResponseReader.ReadAsync(response, MaxBytes, deadline.Token).ConfigureAwait(false);
+                    if (body is null)
+                    {
+                        throw new OauthClientException($"{Describe(target)} sent a reply longer than {MaxBytes} bytes.", response.StatusCode);
+                    }
+
+                    return new OauthReply(response.StatusCode, Encoding.UTF8.GetString(body), response.Content.Headers.ContentType?.MediaType,
+                        Challenges(response.Headers.WwwAuthenticate), Nonce(response));
+                }
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new OauthClientException($"Couldn't reach {Describe(target)}: {ServerText.Printable(ex.Message)}", ex);
+            }
+            catch (IOException ex)
+            {
+                throw new OauthClientException($"{Describe(target)}'s reply was cut off: {ServerText.Printable(ex.Message)}", ex);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new OauthClientException($"{Describe(target)} didn't answer in time.", ex);
+            }
         }
     }
 
@@ -84,10 +106,14 @@ public sealed record OauthReply(HttpStatusCode Status, string Body, string? Cont
     }
 
     /// <summary>The OAuth <c>error</c> member of a JSON body, or the <c>code</c> member of a resource's problem body, or null.</summary>
-    public string? ErrorCode => Member("error") ?? Member("code");
+    public string? ErrorCode => ServerTextOrNull(Member("error") ?? Member("code"));
 
     /// <summary>The <c>error_description</c> member of a JSON body, or the <c>message</c> member of a resource's problem body, or null.</summary>
-    public string? ErrorDescription => (Member("error_description") ?? Member("message"))?.TrimEnd('.');
+    public string? ErrorDescription => ServerTextOrNull(Member("error_description") ?? Member("message"))?.TrimEnd('.');
+
+    /// <summary>A description safe to show: the status and the body's length, never the body (it can hold tokens).</summary>
+    /// <returns>The description.</returns>
+    public override string ToString() => $"OauthReply {{ Status = {(int)Status}, ContentType = {ContentType}, Body = {Body.Length} chars }}";
 
     /// <summary>
     /// Whether the server asked for a DPoP nonce (RFC 9449 section 8): a 400 <c>use_dpop_nonce</c> from a token
@@ -161,6 +187,8 @@ public sealed record OauthReply(HttpStatusCode Status, string Body, string? Cont
         string? nonce = values.FirstOrDefault();
         return nonce is null || nonce.Length == 0 || nonce.Length > MaxNonceLength || nonce.Any(c => c < '!' || c > '~') ? null : nonce;
     }
+
+    private static string? ServerTextOrNull(string? text) => text is null ? null : ServerText.Printable(text);
 
     private static string Describe(Uri? target) => target is null ? "The server" : target.GetLeftPart(UriPartial.Authority);
 }

@@ -1,3 +1,4 @@
+using Bam.Protocol.Client.Oauth;
 using System.Net;
 using System.Text.Json;
 
@@ -48,6 +49,16 @@ public sealed class McpClientException : Exception
     /// <param name="inner">What was thrown.</param>
     public McpClientException(string message, Exception inner) : base(message, inner)
     {
+    }
+
+    /// <summary>Makes the exception around a sign-in failure, keeping its status and error code.</summary>
+    /// <param name="message">What went wrong, in plain words.</param>
+    /// <param name="inner">The sign-in failure.</param>
+    public McpClientException(string message, OauthClientException inner) : base(message, inner)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        Status = inner.Status;
+        Code = inner.Error;
     }
 
     /// <summary>The HTTP status, when there was one.</summary>

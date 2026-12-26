@@ -11,10 +11,15 @@ namespace Bam.Protocol.Client.Mcp;
 /// A Model Context Protocol client over streamable HTTP: <c>initialize</c>, <c>tools/list</c> and <c>tools/call</c> as
 /// JSON-RPC posts, accepting a JSON or a server-sent-events answer, and carrying the server's <c>Mcp-Session-Id</c>
 /// once it hands one out.  Authentication is the <see cref="HttpClient"/>'s business: give it a
-/// <see cref="DpopHttpHandler"/> for a server like bambot's that wants DPoP-bound tokens.
+/// <see cref="DpopHttpHandler"/> for a server like bambot's that wants DPoP-bound tokens.  Dispose it (or call
+/// <see cref="CloseAsync"/>) when done, so the server can let go of the session: servers cap how many one caller holds.
+/// Redirects are refused, and each request, body included, has a time limit.
 /// </summary>
-public sealed class McpHttpClient
+public sealed class McpHttpClient : IAsyncDisposable
 {
+    /// <summary>The most pages of tools read.</summary>
+    public const int MaxToolPages = 100;
+
     /// <summary>The protocol revision asked for.</summary>
     public const string ProtocolVersion = "2025-11-25";
 
@@ -41,6 +46,12 @@ public sealed class McpHttpClient
         _clientVersion = clientVersion;
     }
 
+    /// <summary>How long a request other than a tool call may take, answer included.  Default 30 seconds.</summary>
+    public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>How long a tool call may take, answer included.  Default 5 minutes.</summary>
+    public TimeSpan ToolCallTimeout { get; init; } = TimeSpan.FromMinutes(5);
+
     /// <summary>The server's session id, once it has handed one out.</summary>
     public string? SessionId => _sessionId;
 
@@ -53,6 +64,8 @@ public sealed class McpHttpClient
     /// <exception cref="McpClientException">The server refused or answered with something other than MCP.</exception>
     public async Task<McpServerInfo> InitializeAsync(CancellationToken cancellationToken = default)
     {
+        // A new session always starts without the old one's id and version.
+        ForgetSession();
         JsonObject parameters = new JsonObject
         {
             ["protocolVersion"] = ProtocolVersion,
@@ -76,8 +89,13 @@ public sealed class McpHttpClient
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         List<McpTool> tools = new List<McpTool>();
         string? cursor = null;
-        for (int page = 0; page < 100; page++)
+        for (int page = 0; ; page++)
         {
+            if (page == MaxToolPages)
+            {
+                throw new McpClientException($"The server's tool list ran past {MaxToolPages} pages, so it was given up on.");
+            }
+
             JsonObject parameters = new JsonObject();
             if (cursor is not null)
             {
@@ -118,7 +136,7 @@ public sealed class McpHttpClient
         ArgumentNullException.ThrowIfNull(arguments);
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         JsonObject parameters = new JsonObject { ["name"] = name, ["arguments"] = arguments.DeepClone() };
-        JsonElement result = await CallAsync("tools/call", parameters, cancellationToken).ConfigureAwait(false);
+        JsonElement result = await CallAsync("tools/call", parameters, cancellationToken, ToolCallTimeout).ConfigureAwait(false);
         List<McpContent> content = new List<McpContent>();
         if (result.TryGetProperty("content", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
         {
@@ -172,6 +190,57 @@ public sealed class McpHttpClient
         return result;
     }
 
+    /// <summary>
+    /// Ends the session: sends <c>DELETE</c> with the session id, as the protocol asks of a client that no longer needs
+    /// one.  A server that doesn't allow that (405) or has already let it go (404) is fine.  Nothing is sent when there's
+    /// no session.  Afterwards the client starts a new session on its next call.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <exception cref="McpClientException">The server couldn't be reached or refused otherwise.</exception>
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        string? sessionId = _sessionId;
+        string? version = _negotiatedVersion;
+        ForgetSession();
+        if (sessionId is null)
+        {
+            return;
+        }
+
+        HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Delete, _endpoint);
+        request.Headers.Add("Mcp-Session-Id", sessionId);
+        if (version is not null)
+        {
+            request.Headers.Add("MCP-Protocol-Version", version);
+        }
+
+        OauthReply reply = await SendAsync(request, RequestTimeout, cancellationToken).ConfigureAwait(false);
+        if (!reply.IsSuccess && reply.Status != HttpStatusCode.MethodNotAllowed && reply.Status != HttpStatusCode.NotFound)
+        {
+            throw Refused(reply);
+        }
+    }
+
+    /// <summary>Ends the session (see <see cref="CloseAsync"/>), ignoring a failure: the server lets it go in time anyway.</summary>
+    /// <returns>A task that completes when the session is closed.</returns>
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await CloseAsync().ConfigureAwait(false);
+        }
+        catch (McpClientException)
+        {
+        }
+    }
+
+    private void ForgetSession()
+    {
+        _sessionId = null;
+        _negotiatedVersion = null;
+        Server = null;
+    }
+
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
         if (Server is null)
@@ -180,11 +249,11 @@ public sealed class McpHttpClient
         }
     }
 
-    private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken)
+    private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         int id = Interlocked.Increment(ref _nextId);
         JsonObject message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters };
-        McpReply reply = await PostAsync(message, cancellationToken).ConfigureAwait(false);
+        McpReply reply = await PostAsync(message, timeout ?? RequestTimeout, cancellationToken).ConfigureAwait(false);
         if (reply.Status == HttpStatusCode.Accepted)
         {
             throw new McpClientException($"The server accepted {method} without answering it.", reply.Status);
@@ -193,8 +262,9 @@ public sealed class McpHttpClient
         JsonElement response = FindResponse(reply, id, method);
         if (response.TryGetProperty("error", out JsonElement error) && error.ValueKind == JsonValueKind.Object)
         {
-            int code = error.TryGetProperty("code", out JsonElement codeValue) && codeValue.TryGetInt32(out int number) ? number : 0;
-            throw new McpClientException($"The server refused {method}: {Text(error, "message")?.TrimEnd('.') ?? "no reason given"}.", reply.Status, null, code);
+            int code = error.TryGetProperty("code", out JsonElement codeValue) && codeValue.ValueKind == JsonValueKind.Number && codeValue.TryGetInt32(out int number) ? number : 0;
+            string? text = Text(error, "message");
+            throw new McpClientException($"The server refused {method}: {(text is null ? "no reason given" : ServerText.Printable(text).TrimEnd('.'))}.", reply.Status, null, code);
         }
 
         if (!response.TryGetProperty("result", out JsonElement result) || result.ValueKind != JsonValueKind.Object)
@@ -208,10 +278,10 @@ public sealed class McpHttpClient
     private async Task NotifyAsync(string method, CancellationToken cancellationToken)
     {
         JsonObject message = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
-        await PostAsync(message, cancellationToken).ConfigureAwait(false);
+        await PostAsync(message, RequestTimeout, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<McpReply> PostAsync(JsonObject message, CancellationToken cancellationToken)
+    private async Task<McpReply> PostAsync(JsonObject message, TimeSpan timeout, CancellationToken cancellationToken)
     {
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
         {
@@ -229,41 +299,79 @@ public sealed class McpHttpClient
             request.Headers.Add("MCP-Protocol-Version", _negotiatedVersion);
         }
 
-        string? sessionId;
-        OauthReply reply;
-        try
-        {
-            using (request)
-            using (HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
-            {
-                byte[]? body = await BoundedResponseReader.ReadAsync(response, OauthReply.MaxBytes, cancellationToken).ConfigureAwait(false);
-                if (body is null)
-                {
-                    throw new McpClientException($"The server sent an answer longer than {OauthReply.MaxBytes} bytes.", response.StatusCode);
-                }
-
-                sessionId = response.Headers.TryGetValues("Mcp-Session-Id", out IEnumerable<string>? values) ? values.FirstOrDefault() : null;
-                reply = new OauthReply(response.StatusCode, Encoding.UTF8.GetString(body), response.Content.Headers.ContentType?.MediaType,
-                    response.Headers.WwwAuthenticate.Count == 0 ? null : string.Join(", ", response.Headers.WwwAuthenticate.Select(challenge => challenge.ToString())), null);
-            }
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new McpClientException($"Couldn't reach {_endpoint.GetLeftPart(UriPartial.Authority)}: {ex.Message}", ex);
-        }
-
+        OauthReply reply = await SendAsync(request, timeout, cancellationToken).ConfigureAwait(false);
         if (!reply.IsSuccess)
         {
-            throw Refused(reply);
-        }
+            if (reply.Status == HttpStatusCode.NotFound && _sessionId is not null)
+            {
+                // The session has ended; the next call has to start a new one, without this id.
+                ForgetSession();
+                throw new McpClientException("The server has ended this session (404). Call again to start a new one.", reply.Status, "session_ended");
+            }
 
-        if (sessionId is not null && sessionId.Length <= 256 && sessionId.All(c => c >= '!' && c <= '~'))
-        {
-            _sessionId = sessionId;
+            throw Refused(reply);
         }
 
         return new McpReply(reply.Status, reply.Body, reply.ContentType);
     }
+
+    private async Task<OauthReply> SendAsync(HttpRequestMessage request, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        using (CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            if (timeout != Timeout.InfiniteTimeSpan)
+            {
+                deadline.CancelAfter(timeout);
+            }
+
+            try
+            {
+                using (request)
+                using (HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false))
+                {
+                    string? redirected = ServerText.Redirected(response, _endpoint);
+                    if (redirected is not null)
+                    {
+                        throw new McpClientException($"{_endpoint.GetLeftPart(UriPartial.Authority)} {redirected}.", response.StatusCode);
+                    }
+
+                    byte[]? body = await BoundedResponseReader.ReadAsync(response, OauthReply.MaxBytes, deadline.Token).ConfigureAwait(false);
+                    if (body is null)
+                    {
+                        throw new McpClientException($"The server sent an answer longer than {OauthReply.MaxBytes} bytes.", response.StatusCode);
+                    }
+
+                    string? sessionId = response.Headers.TryGetValues("Mcp-Session-Id", out IEnumerable<string>? values) ? values.FirstOrDefault() : null;
+                    if (response.IsSuccessStatusCode && sessionId is not null && sessionId.Length <= 256 && sessionId.All(c => c >= '!' && c <= '~'))
+                    {
+                        _sessionId = sessionId;
+                    }
+
+                    return new OauthReply(response.StatusCode, Encoding.UTF8.GetString(body), response.Content.Headers.ContentType?.MediaType,
+                        response.Headers.WwwAuthenticate.Count == 0 ? null : string.Join(", ", response.Headers.WwwAuthenticate.Select(challenge => challenge.ToString())), null);
+                }
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new McpClientException($"Couldn't reach {_endpoint.GetLeftPart(UriPartial.Authority)}: {ServerText.Printable(ex.Message)}", ex);
+            }
+            catch (IOException ex)
+            {
+                throw new McpClientException($"{_endpoint.GetLeftPart(UriPartial.Authority)}'s answer was cut off: {ServerText.Printable(ex.Message)}", ex);
+            }
+            catch (OauthClientException ex)
+            {
+                // From a DpopHttpHandler: the sign-in couldn't be renewed.
+                throw new McpClientException(ex.Message, ex);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new McpClientException($"{_endpoint.GetLeftPart(UriPartial.Authority)} didn't answer within {Describe(timeout)}.", ex);
+            }
+        }
+    }
+
+    private static string Describe(TimeSpan timeout) => timeout.TotalSeconds < 120 ? $"{timeout.TotalSeconds:0.#} seconds" : $"{timeout.TotalMinutes:0.#} minutes";
 
     private static McpClientException Refused(OauthReply reply)
     {
@@ -271,7 +379,7 @@ public sealed class McpHttpClient
         string? described = reply.ErrorDescription;
         string message = reply.Status switch
         {
-            HttpStatusCode.Unauthorized => $"The server wants a sign-in ({reply.ChallengeParameter("error") ?? code ?? "unauthorized"}): {described ?? "sign in again"}.",
+            HttpStatusCode.Unauthorized => $"The server wants a sign-in ({ServerText.Printable(reply.ChallengeParameter("error") ?? code ?? "unauthorized")}): {described ?? "sign in again"}.",
             HttpStatusCode.Forbidden => $"The server refused this caller ({code ?? "forbidden"}): {described ?? "not allowed"}.",
             HttpStatusCode.NotFound => "The server has no MCP endpoint there (404), or the session it handed out has ended.",
             _ => $"The server answered {(int)reply.Status} ({code ?? "no error code"}): {described ?? "no reason given"}."
@@ -299,7 +407,9 @@ public sealed class McpHttpClient
                 continue;
             }
 
-            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("id", out JsonElement value) && value.TryGetInt32(out int number) && number == id)
+            // A server may send its own requests and notifications before the answer; those carry a method and are skipped.
+            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("method", out _)
+                && root.TryGetProperty("id", out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int number) && number == id)
             {
                 return root;
             }

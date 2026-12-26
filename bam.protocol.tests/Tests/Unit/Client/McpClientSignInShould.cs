@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text.Json.Nodes;
 using Bam.DependencyInjection;
 using Bam.Protocol.Client.Mcp;
@@ -234,7 +234,7 @@ public class McpClientSignInShould : UnitTestMenuContainer
                 because.ItsTrue($"a scope refusal says 403 and why ({outcome.Results["scope"]})", outcome.Results["scope"].StartsWith("403 insufficient_scope", StringComparison.Ordinal) && outcome.Results["scope"].Contains("mcp:write", StringComparison.Ordinal));
                 because.ItsTrue($"a JSON-RPC error carries its code ({outcome.Results["rpc"]})", outcome.Results["rpc"].StartsWith("-32602", StringComparison.Ordinal) && outcome.Results["rpc"].Contains("Unknown tool", StringComparison.Ordinal));
                 because.ItsTrue("a tool that fails is an answer, not an exception", outcome.Results["toolError"] == "isError");
-                because.ItsTrue($"a token used with another key is refused as a sign-in problem ({outcome.Results["key"]})", outcome.Results["key"].StartsWith("401", StringComparison.Ordinal) && outcome.Results["key"].Contains("invalid_dpop_proof", StringComparison.Ordinal) && outcome.Results["key"].Contains("sign-in", StringComparison.Ordinal));
+                because.ItsTrue($"a token used with another key is refused as a sign-in problem ({outcome.Results["key"]})", outcome.Results["key"].StartsWith("401", StringComparison.Ordinal) && outcome.Results["key"].Contains("invalid_token", StringComparison.Ordinal) && outcome.Results["key"].Contains("sign-in", StringComparison.Ordinal));
                 because.ItsTrue($"a refused registration says why ({outcome.Results["registration"]})", outcome.Results["registration"].StartsWith("invalid_client_metadata", StringComparison.Ordinal) && outcome.Results["registration"].Contains("not offered", StringComparison.Ordinal));
                 because.ItsTrue($"a server without registration says a client id must be set up ({outcome.Results["noRegistration"]})", outcome.Results["noRegistration"].Contains("ahead of time", StringComparison.Ordinal));
                 because.ItsTrue($"an expired sign-in with no refresh token says sign in again ({outcome.Results["expired"]})", outcome.Results["expired"].Contains("Sign in again", StringComparison.Ordinal));

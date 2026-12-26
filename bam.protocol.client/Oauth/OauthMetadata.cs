@@ -45,6 +45,9 @@ public sealed record AuthorizationServerMetadata
     [JsonPropertyName("registration_endpoint")] public string? RegistrationEndpoint { get; init; }
 
     /// <summary>The PKCE challenge methods the server accepts.</summary>
+    /// <summary>Whether the server sends <c>iss</c> back with the authorization response (RFC 9207).</summary>
+    [JsonPropertyName("authorization_response_iss_parameter_supported")] public bool AuthorizationResponseIssParameterSupported { get; init; }
+
     [JsonPropertyName("code_challenge_methods_supported")] public IReadOnlyList<string>? CodeChallengeMethodsSupported { get; init; }
 
     /// <summary>The DPoP signing algorithms the server accepts.</summary>
@@ -67,5 +70,11 @@ public sealed record OauthServerProfile(Uri Resource, ProtectedResourceMetadata 
     public Uri AuthorizationEndpoint => new Uri(Server.AuthorizationEndpoint!);
 
     /// <summary>The registration endpoint, or null when the server doesn't let clients register themselves.</summary>
+    /// <summary>
+    /// The resource identifier exactly as the resource's metadata wrote it, sent as <c>resource</c> (RFC 8707).  Servers
+    /// look resources up by their exact text, and <see cref="Uri.ToString"/> would add a slash to a host's root.
+    /// </summary>
+    public string ResourceIdentifier => ResourceMetadata.Resource ?? Resource.ToString();
+
     public Uri? RegistrationEndpoint => string.IsNullOrEmpty(Server.RegistrationEndpoint) ? null : new Uri(Server.RegistrationEndpoint);
 }

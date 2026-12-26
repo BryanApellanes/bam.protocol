@@ -1,0 +1,379 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json.Nodes;
+using Bam.DependencyInjection;
+using Bam.Protocol.Client.Mcp;
+using Bam.Protocol.Client.Oauth;
+using Bam.Protocol.Tests.Unit.Accounts;
+using Bam.Test;
+
+namespace Bam.Protocol.Tests;
+
+/// <summary>The edges of the MCP client found by the review of bam.protocol#328.</summary>
+[UnitTestMenu("MCP client hardening should", "mcph")]
+public class McpClientHardeningShould : UnitTestMenuContainer
+{
+    private static readonly DateTimeOffset Start = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
+    private static readonly string[] Scopes = { "mcp:read", "offline_access" };
+
+    public McpClientHardeningShould(ServiceRegistry serviceRegistry) : base(serviceRegistry)
+    {
+    }
+
+    [UnitTest]
+    public void RefuseRedirectsAndAnswersFromElsewhere()
+    {
+        When.A<HardeningScenario>("refuses a redirecting token endpoint and an MCP answer from another address", (scenario) =>
+            {
+                Dictionary<string, string> results = new Dictionary<string, string>();
+                McpWorld world = new McpWorld(new ManualClock(Start));
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    foreach (int status in new[] { 307, 302 })
+                    {
+                        world.TokenRedirectStatus = status;
+                        results[status.ToString()] = Message(() => signedIn.Tokens.RefreshAsync(signedIn.First.RefreshToken!).GetAwaiter().GetResult());
+                    }
+
+                    world.TokenRedirectStatus = null;
+                    world.McpAnswersFromElsewhere = true;
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource);
+                    results["mcp"] = Message(() => mcp.ListToolsAsync().GetAwaiter().GetResult());
+                }
+
+                return new ResultsOutcome(results);
+            })
+            .TheTest
+            .ShouldPass<ResultsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a 307 from the token endpoint is refused ({outcome.Results["307"]})", outcome.Results["307"].Contains("redirect (307)", StringComparison.Ordinal));
+                because.ItsTrue($"so is a 302 ({outcome.Results["302"]})", outcome.Results["302"].Contains("redirect (302)", StringComparison.Ordinal));
+                because.ItsTrue($"an MCP answer that came from another address is refused ({outcome.Results["mcp"]})", outcome.Results["mcp"].Contains("another address", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepListeningPastIdleAndBrokenConnections()
+    {
+        When.A<HardeningScenario>("signs in although a connection sits idle and another resets before the callback", (scenario) =>
+            {
+                McpWorld world = new McpWorld(new ManualClock(Start));
+                FakeBrowser browser = new FakeBrowser(world) { IdleConnectionFirst = true, ResetConnectionFirst = true };
+                Stopwatch watch = Stopwatch.StartNew();
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    string result;
+                    try
+                    {
+                        result = SignIn(world, browser, key).First.Scope;
+                    }
+                    catch (Exception ex)
+                    {
+                        result = ex.GetType().Name + ": " + ex.Message;
+                    }
+                    finally
+                    {
+                        browser.Held.ForEach(client => client.Dispose());
+                    }
+
+                    return new TimedOutcome(result, watch.Elapsed);
+                }
+            })
+            .TheTest
+            .ShouldPass<TimedOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the sign-in finishes ({outcome.Result})", outcome.Result == "mcp:read offline_access");
+                because.ItsTrue($"without waiting out the idle connection ({outcome.Elapsed.TotalSeconds:0.0} s)", outcome.Elapsed < TimeSpan.FromSeconds(4));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseACallbackFromAnotherIssuer()
+    {
+        When.A<HardeningScenario>("checks iss on the callback (RFC 9207), before acting on an error", (scenario) =>
+            {
+                Dictionary<string, string> results = new Dictionary<string, string>();
+                results["same"] = Attempt(new McpWorld(new ManualClock(Start)) { AdvertiseIss = true }, browser => browser.Iss = McpWorld.Issuer);
+                results["other"] = Attempt(new McpWorld(new ManualClock(Start)), browser => browser.Iss = "https://evil.test");
+                results["missing"] = Attempt(new McpWorld(new ManualClock(Start)) { AdvertiseIss = true }, browser => { });
+                results["error"] = Attempt(new McpWorld(new ManualClock(Start)), browser => { browser.Iss = "https://evil.test"; browser.Error = "access_denied"; });
+                return new ResultsOutcome(results);
+            })
+            .TheTest
+            .ShouldPass<ResultsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the discovered issuer is accepted ({outcome.Results["same"]})", outcome.Results["same"] == "ok");
+                because.ItsTrue($"another issuer is refused ({outcome.Results["other"]})", outcome.Results["other"].Contains("issuer https://evil.test", StringComparison.Ordinal));
+                because.ItsTrue($"a missing iss is refused when the server says it sends one ({outcome.Results["missing"]})", outcome.Results["missing"].Contains("without naming its issuer", StringComparison.Ordinal));
+                because.ItsTrue($"iss is checked before an error is believed ({outcome.Results["error"]})", outcome.Results["error"].Contains("issuer https://evil.test", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void GiveUpOnAStalledOrBrokenReply()
+    {
+        When.A<HardeningScenario>("puts a time limit on the body, not just the headers, and reports a cut-off reply", (scenario) =>
+            {
+                Dictionary<string, string> results = new Dictionary<string, string>();
+                McpWorld world = new McpWorld(new ManualClock(Start));
+                Stopwatch watch;
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    DpopTokenClient impatient = new DpopTokenClient(new HttpClient(world) { Timeout = TimeSpan.FromSeconds(1) }, signedIn.Profile, signedIn.ClientId, key, world.Clock);
+                    world.StallTokenBody = true;
+                    watch = Stopwatch.StartNew();
+                    results["stalled"] = Message(() => impatient.RefreshAsync(signedIn.First.RefreshToken!).GetAwaiter().GetResult());
+                    TimeSpan stalled = watch.Elapsed;
+                    world.StallTokenBody = false;
+                    world.CutTokenBody = true;
+                    results["cut"] = Message(() => impatient.RefreshAsync(signedIn.First.RefreshToken!).GetAwaiter().GetResult());
+                    world.CutTokenBody = false;
+
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource) { RequestTimeout = TimeSpan.FromSeconds(1) };
+                    world.StallMcpBody = true;
+                    watch = Stopwatch.StartNew();
+                    results["mcp"] = Message(() => mcp.ListToolsAsync().GetAwaiter().GetResult());
+                    results["timing"] = (stalled < TimeSpan.FromSeconds(4) && watch.Elapsed < TimeSpan.FromSeconds(4)) ? "prompt" : $"slow {stalled.TotalSeconds:0.0}/{watch.Elapsed.TotalSeconds:0.0}";
+                }
+
+                return new ResultsOutcome(results);
+            })
+            .TheTest
+            .ShouldPass<ResultsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a token reply that stalls mid-body times out as a sign-in error ({outcome.Results["stalled"]})", outcome.Results["stalled"].StartsWith("OauthClientException", StringComparison.Ordinal) && outcome.Results["stalled"].Contains("didn't answer in time", StringComparison.Ordinal));
+                because.ItsTrue($"a reply cut off mid-body is reported ({outcome.Results["cut"]})", outcome.Results["cut"].StartsWith("OauthClientException", StringComparison.Ordinal) && outcome.Results["cut"].Contains("cut off", StringComparison.Ordinal));
+                because.ItsTrue($"an MCP answer that stalls times out ({outcome.Results["mcp"]})", outcome.Results["mcp"].StartsWith("McpClientException", StringComparison.Ordinal) && outcome.Results["mcp"].Contains("didn't answer within", StringComparison.Ordinal));
+                because.ItsTrue($"both within their limits ({outcome.Results["timing"]})", outcome.Results["timing"] == "prompt");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LetAStartedRefreshFinishAndShareIt()
+    {
+        When.A<HardeningScenario>("refreshes once for concurrent callers and keeps a refresh whose caller gave up", (scenario) =>
+            {
+                ManualClock clock = new ManualClock(Start);
+                McpWorld world = new McpWorld(clock);
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    clock.Advance(TimeSpan.FromSeconds(590));
+                    world.RefreshGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using (CancellationTokenSource giveUp = new CancellationTokenSource())
+                    {
+                        Task<string> first = signedIn.Session.GetAccessTokenAsync(giveUp.Token);
+                        Task<string> second = signedIn.Session.GetAccessTokenAsync();
+                        giveUp.Cancel();
+                        bool firstCancelled = Catch(() => first.GetAwaiter().GetResult()) is OperationCanceledException;
+                        world.RefreshGate.SetResult();
+                        string secondToken = second.GetAwaiter().GetResult();
+                        string third = signedIn.Session.GetAccessTokenAsync().GetAwaiter().GetResult();
+                        return new RefreshOutcome(firstCancelled, world.Refreshes, world.PresentedRefreshTokens.Distinct().Count() == world.PresentedRefreshTokens.Count,
+                            secondToken == third && secondToken != signedIn.First.AccessToken, signedIn.Session.Current.RefreshToken != signedIn.First.RefreshToken);
+                    }
+                }
+            })
+            .TheTest
+            .ShouldPass<RefreshOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the caller that gave up stops waiting", outcome.FirstCancelled);
+                because.ItsTrue($"one refresh serves every caller ({outcome.Refreshes})", outcome.Refreshes == 1);
+                because.ItsTrue("no refresh token is presented twice", outcome.NoReuse);
+                because.ItsTrue("the refreshed token is kept and handed out", outcome.Kept);
+                because.ItsTrue("and so is the rotated refresh token", outcome.Rotated);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void StartANewSessionAfterOneEndsAndCloseIt()
+    {
+        When.A<HardeningScenario>("starts over without the dead session id after a 404, and sends DELETE on close", (scenario) =>
+            {
+                McpWorld world = new McpWorld(new ManualClock(Start));
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource);
+                    mcp.ListToolsAsync().GetAwaiter().GetResult();
+                    world.EndSessions = true;
+                    string ended = Message(() => mcp.ListToolsAsync().GetAwaiter().GetResult());
+                    string? idAfterEnd = mcp.SessionId;
+                    int tools = mcp.ListToolsAsync().GetAwaiter().GetResult().Count;
+                    string? newId = mcp.SessionId;
+                    mcp.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    string? idAfterClose = mcp.SessionId;
+                    mcp.CloseAsync().GetAwaiter().GetResult();
+
+                    McpHttpClient refusing = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource);
+                    refusing.ListToolsAsync().GetAwaiter().GetResult();
+                    world.DeleteAnswer = HttpStatusCode.MethodNotAllowed;
+                    string notAllowed = Message(() => { refusing.CloseAsync().GetAwaiter().GetResult(); return "closed"; });
+                    return new SessionOutcome(ended, idAfterEnd, tools, newId, world.Initializations, string.Join(",", world.DeletedSessions), idAfterClose, notAllowed);
+                }
+            })
+            .TheTest
+            .ShouldPass<SessionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"an ended session is reported ({outcome.Ended})", outcome.Ended.Contains("ended this session", StringComparison.Ordinal));
+                because.ItsTrue("and its id is dropped", outcome.IdAfterEnd is null);
+                because.ItsTrue($"the next call starts a new session without the old id ({outcome.NewId})", outcome.Tools == 2 && outcome.NewId == "session-2");
+                because.ItsTrue($"closing sends DELETE with the session id, once ({outcome.Deleted})", outcome.Deleted == "session-2,session-3");
+                because.ItsTrue("and forgets it", outcome.IdAfterClose is null);
+                because.ItsTrue($"a server that doesn't allow DELETE is fine ({outcome.NotAllowed})", outcome.NotAllowed == "closed");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReadPastServerRequestsAndKeepServerTextPrintable()
+    {
+        When.A<HardeningScenario>("skips the server's own requests in an event stream and strips control characters from its messages", (scenario) =>
+            {
+                McpWorld world = new McpWorld(new ManualClock(Start)) { AnswerWithEvents = true, ServerRequestsFirst = true };
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    McpHttpClient mcp = new McpHttpClient(new HttpClient(new DpopHttpHandler(signedIn.Session, world)), McpWorld.Resource);
+                    int tools = mcp.ListToolsAsync().GetAwaiter().GetResult().Count;
+                    world.ServerRequestsFirst = false;
+                    world.AnswerWithEvents = false;
+                    string escaped = Message(() => mcp.CallToolAsync("escape", new JsonObject()).GetAwaiter().GetResult());
+                    return new PrintableOutcome(tools, escaped, escaped.Any(c => char.IsControl(c) || c == '‮'));
+                }
+            })
+            .TheTest
+            .ShouldPass<PrintableOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the answer is found past a same-numbered server request and string ids ({outcome.Tools})", outcome.Tools == 2);
+                because.ItsTrue($"the server's message is kept ({outcome.Message})", outcome.Message.Contains("owned", StringComparison.Ordinal));
+                because.ItsTrue("without escape, bell or direction characters", !outcome.HasControl);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseWhatTheSpecSaysToRefuseAndSendTheResourceAsWritten()
+    {
+        When.A<HardeningScenario>("refuses absent PKCE, a remote server's loopback endpoint, a Bearer token and an unknown resource", (scenario) =>
+            {
+                Dictionary<string, string> results = new Dictionary<string, string>();
+                results["pkce"] = Discover(new McpWorld(new ManualClock(Start)) { OmitPkceMethods = true });
+                results["loopback"] = Discover(new McpWorld(new ManualClock(Start)) { TokenEndpointOverride = "http://127.0.0.1:9/token" });
+                results["target"] = Attempt(new McpWorld(new ManualClock(Start)) { MetadataResource = "https://mcp.test/mcp/" }, browser => { });
+
+                McpWorld world = new McpWorld(new ManualClock(Start));
+                using (DpopProofSigner key = DpopProofSigner.Create())
+                {
+                    SignedIn signedIn = SignIn(world, new FakeBrowser(world), key);
+                    HttpClient bearer = new HttpClient(world);
+                    bearer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", signedIn.First.AccessToken);
+                    results["bearer"] = Message(() => new McpHttpClient(bearer, McpWorld.Resource).ListToolsAsync().GetAwaiter().GetResult());
+
+                    OauthServerProfile root = signedIn.Profile with { ResourceMetadata = signedIn.Profile.ResourceMetadata with { Resource = "https://mcp.test" } };
+                    Uri authorize = LoopbackSignIn.AuthorizationUri(root, "dyn_1", new Uri("http://127.0.0.1:1/callback"), Scopes, PkceChallenge.Create(), "state", key);
+                    results["root"] = LoopbackRedirect.Query(authorize.PathAndQuery)["resource"];
+                }
+
+                return new ResultsOutcome(results);
+            })
+            .TheTest
+            .ShouldPass<ResultsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"a server that doesn't list PKCE methods is refused ({outcome.Results["pkce"]})", outcome.Results["pkce"].Contains("PKCE S256", StringComparison.Ordinal));
+                because.ItsTrue($"a remote server's plain-http loopback endpoint is refused ({outcome.Results["loopback"]})", outcome.Results["loopback"].Contains("isn't https", StringComparison.Ordinal));
+                because.ItsTrue($"a resource the server doesn't know is reported ({outcome.Results["target"]})", outcome.Results["target"].Contains("invalid_target", StringComparison.Ordinal));
+                because.ItsTrue($"a Bearer token is refused as a sign-in problem ({outcome.Results["bearer"]})", outcome.Results["bearer"].Contains("invalid_token", StringComparison.Ordinal));
+                because.ItsTrue($"a resource at a host's root is sent as written ({outcome.Results["root"]})", outcome.Results["root"] == "https://mcp.test");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static SignedIn SignIn(McpWorld world, FakeBrowser browser, DpopProofSigner key)
+    {
+        HttpClient http = new HttpClient(world);
+        OauthServerProfile profile = new OauthDiscovery(http).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult();
+        using (LoopbackRedirect redirect = LoopbackRedirect.Start())
+        {
+            PublicClientRegistration registration = new PublicClientRegistrar(http).RegisterAsync(profile, "bam", redirect.Uri, Scopes).GetAwaiter().GetResult();
+            LoopbackSignInResult result = new LoopbackSignIn(browser)
+                .SignInAsync(redirect, profile, registration.ClientId!, Scopes, key, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            DpopTokenClient tokens = new DpopTokenClient(http, profile, registration.ClientId!, key, world.Clock);
+            OauthTokens first = tokens.RedeemAsync(result.Code, result.Verifier, result.RedirectUri).GetAwaiter().GetResult();
+            return new SignedIn(profile, registration.ClientId!, tokens, first, new DpopTokenSession(tokens, first, key, world.Clock));
+        }
+    }
+
+    private static string Attempt(McpWorld world, Action<FakeBrowser> arrange)
+    {
+        FakeBrowser browser = new FakeBrowser(world);
+        arrange(browser);
+        using (DpopProofSigner key = DpopProofSigner.Create())
+        {
+            string message = Message(() => SignIn(world, browser, key));
+            return message.StartsWith("SignedIn", StringComparison.Ordinal) ? "ok" : message;
+        }
+    }
+
+    private static string Discover(McpWorld world)
+    {
+        return Message(() => new OauthDiscovery(new HttpClient(world)).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult());
+    }
+
+    private static string Message<T>(Func<T> action)
+    {
+        try
+        {
+            return action()?.ToString() ?? "null";
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name + ": " + ex.Message;
+        }
+    }
+
+    private static Exception? Catch(Action action)
+    {
+        try
+        {
+            action();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex;
+        }
+    }
+
+    public sealed class HardeningScenario
+    {
+    }
+
+    private sealed record SignedIn(OauthServerProfile Profile, string ClientId, DpopTokenClient Tokens, OauthTokens First, DpopTokenSession Session);
+
+    private sealed record ResultsOutcome(Dictionary<string, string> Results);
+
+    private sealed record TimedOutcome(string Result, TimeSpan Elapsed);
+
+    private sealed record RefreshOutcome(bool FirstCancelled, int Refreshes, bool NoReuse, bool Kept, bool Rotated);
+
+    private sealed record SessionOutcome(string Ended, string? IdAfterEnd, int Tools, string? NewId, int Initializations, string Deleted, string? IdAfterClose, string NotAllowed);
+
+    private sealed record PrintableOutcome(int Tools, string Message, bool HasControl);
+}

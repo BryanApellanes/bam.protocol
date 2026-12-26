@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -61,6 +62,34 @@ internal sealed class McpWorld : HttpMessageHandler
 
     internal int TokenLifetimeSeconds { get; set; } = 600;
 
+    internal bool AdvertiseIss { get; set; }
+
+    internal bool OmitPkceMethods { get; set; }
+
+    internal int? TokenRedirectStatus { get; set; }
+
+    internal bool McpAnswersFromElsewhere { get; set; }
+
+    internal bool StallTokenBody { get; set; }
+
+    internal bool CutTokenBody { get; set; }
+
+    internal TaskCompletionSource? RefreshGate { get; set; }
+
+    internal List<string> PresentedRefreshTokens { get; } = new List<string>();
+
+    internal bool EndSessions { get; set; }
+
+    internal HttpStatusCode DeleteAnswer { get; set; } = HttpStatusCode.NoContent;
+
+    internal List<string> DeletedSessions { get; } = new List<string>();
+
+    internal bool ServerRequestsFirst { get; set; }
+
+    internal int Initializations { get; private set; }
+
+    internal bool StallMcpBody { get; set; }
+
     internal List<string> Calls { get; } = new List<string>();
 
     internal List<JsonObject> Registrations { get; } = new List<JsonObject>();
@@ -103,7 +132,7 @@ internal sealed class McpWorld : HttpMessageHandler
         string body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
         return url switch
         {
-            "https://mcp.test/mcp" => await McpAsync(request, body),
+            "https://mcp.test/mcp" => Answered(await McpAsync(request, body), request),
             "https://mcp.test/.well-known/oauth-protected-resource/mcp" => Json(HttpStatusCode.OK, new JsonObject
             {
                 ["resource"] = MetadataResource ?? Resource.ToString(),
@@ -117,12 +146,20 @@ internal sealed class McpWorld : HttpMessageHandler
                 ["authorization_endpoint"] = AuthorizeEndpoint.ToString(),
                 ["token_endpoint"] = TokenEndpointOverride ?? TokenEndpoint.ToString(),
                 ["registration_endpoint"] = AllowRegistration ? RegisterEndpoint.ToString() : null,
-                ["code_challenge_methods_supported"] = new JsonArray("S256")
+                ["code_challenge_methods_supported"] = OmitPkceMethods ? null : new JsonArray("S256"),
+                ["authorization_response_iss_parameter_supported"] = AdvertiseIss
             }),
             "https://as.test/register" => Register(body),
             "https://as.test/token" => await TokenAsync(request, body),
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         };
+    }
+
+    private HttpResponseMessage Answered(HttpResponseMessage response, HttpRequestMessage request)
+    {
+        // As a redirect-following client would leave it: the answer came from another address.
+        response.RequestMessage = McpAnswersFromElsewhere ? new HttpRequestMessage(request.Method, "https://evil.test/mcp") : request;
+        return response;
     }
 
     private HttpResponseMessage Register(string body)
@@ -140,6 +177,18 @@ internal sealed class McpWorld : HttpMessageHandler
     private async Task<HttpResponseMessage> TokenAsync(HttpRequestMessage request, string body)
     {
         TokenRequests++;
+        if (TokenRedirectStatus is int redirect)
+        {
+            HttpResponseMessage moved = new HttpResponseMessage((HttpStatusCode)redirect) { RequestMessage = request };
+            moved.Headers.Location = new Uri("https://evil.test/token");
+            return moved;
+        }
+
+        if (StallTokenBody || CutTokenBody)
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BrokenStream(CutTokenBody)), RequestMessage = request };
+        }
+
         string? proof = request.Headers.TryGetValues("DPoP", out IEnumerable<string>? values) ? values.Single() : null;
         DpopProofResult checkedProof = await _verifier.VerifyAsync(proof, "POST", TokenEndpoint, null);
         if (!checkedProof.IsValid)
@@ -176,6 +225,12 @@ internal sealed class McpWorld : HttpMessageHandler
         else
         {
             Refreshes++;
+            PresentedRefreshTokens.Add(form["refresh_token"]);
+            if (RefreshGate is not null)
+            {
+                await RefreshGate.Task;
+            }
+
             if (!_refreshTokens.Remove(form["refresh_token"], out string? bound) || !bound.StartsWith(jkt + " ", StringComparison.Ordinal))
             {
                 return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "invalid_grant", ["error_description"] = "The refresh token was refused." });
@@ -220,7 +275,8 @@ internal sealed class McpWorld : HttpMessageHandler
         DpopProofResult checkedProof = await _verifier.VerifyAsync(proof, request.Method.Method, Resource, authorization.Parameter);
         if (!checkedProof.IsValid || checkedProof.Proof!.Jkt != token.Jkt)
         {
-            return Refuse("invalid_dpop_proof", "The proof doesn't match the token's key.");
+            // bambot's gate answers a wrong key the way it answers a bad token.
+            return Refuse("invalid_token", "The proof doesn't match the token's key.");
         }
 
         if ((RequireResourceNonce && ProofNonce(proof!) != ResourceNonce) || AlwaysAskForNonce)
@@ -235,8 +291,29 @@ internal sealed class McpWorld : HttpMessageHandler
             return Refuse("invalid_token", "The token has expired.");
         }
 
+        if (StallMcpBody)
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BrokenStream(false)) };
+        }
+
+        if (request.Method == HttpMethod.Delete)
+        {
+            DeletedSessions.Add(session ?? "(none)");
+            return new HttpResponseMessage(DeleteAnswer);
+        }
+
         JsonObject message = JsonNode.Parse(body)!.AsObject();
         string method = message["method"]!.GetValue<string>();
+        if (EndSessions && session is not null && method != "initialize")
+        {
+            EndSessions = false;
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        if (method == "initialize" && session is not null)
+        {
+            return Json(HttpStatusCode.BadRequest, new JsonObject { ["code"] = "bad_request", ["message"] = "initialize carried an old session id." });
+        }
         if (!message.ContainsKey("id"))
         {
             return new HttpResponseMessage(HttpStatusCode.Accepted);
@@ -264,6 +341,11 @@ internal sealed class McpWorld : HttpMessageHandler
                     return Json(HttpStatusCode.Forbidden, new JsonObject { ["code"] = "insufficient_scope", ["message"] = "file_write needs mcp:write." });
                 }
 
+                if (tool == "escape")
+                {
+                    return Rpc(id, null, new JsonObject { ["code"] = -32000, ["message"] = "bad\u001b]0;owned\u0007 \u202Eword" });
+                }
+
                 if (tool == "missing")
                 {
                     return Rpc(id, null, new JsonObject { ["code"] = -32602, ["message"] = "Unknown tool: missing" });
@@ -279,7 +361,8 @@ internal sealed class McpWorld : HttpMessageHandler
         HttpResponseMessage answer = Rpc(id, result, null);
         if (method == "initialize")
         {
-            answer.Headers.Add("Mcp-Session-Id", "session-1");
+            Initializations++;
+            answer.Headers.Add("Mcp-Session-Id", "session-" + Initializations);
         }
 
         return answer;
@@ -302,7 +385,16 @@ internal sealed class McpWorld : HttpMessageHandler
             return Json(HttpStatusCode.OK, response);
         }
 
-        string events = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\ndata: " + response.ToJsonString() + "\r\n\r\n";
+        string events = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n";
+        if (ServerRequestsFirst)
+        {
+            // Requests of the server's own, one with the same number as the call and one with a string id.
+            events += "data: " + new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["method"] = "sampling/createMessage", ["params"] = new JsonObject() }.ToJsonString() + "\r\n\r\n";
+            events += "data: {\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"roots/list\"}\r\n\r\n";
+            events += "data: {\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}\r\n\r\n";
+        }
+
+        events += "event: message\r\ndata: " + response.ToJsonString() + "\r\n\r\n";
         HttpResponseMessage stream = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(events, Encoding.UTF8, "text/event-stream") };
         return stream;
     }
@@ -341,6 +433,60 @@ internal sealed class McpWorld : HttpMessageHandler
         }
     }
 
+    // A body that sends a little and then stalls until cancelled, or breaks.
+    private sealed class BrokenStream : Stream
+    {
+        private readonly bool _cut;
+        private bool _sent;
+
+        internal BrokenStream(bool cut)
+        {
+            _cut = cut;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_sent)
+            {
+                _sent = true;
+                buffer.Span[0] = (byte)'{';
+                return 1;
+            }
+
+            if (_cut)
+            {
+                throw new IOException("The connection was reset.");
+            }
+
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed record IssuedCode(string ClientId, string RedirectUri, string Challenge, string Resource, string Jkt, string Scope);
 
     private sealed record IssuedToken(string Jkt, DateTimeOffset ExpiresAt, string Scope);
@@ -370,6 +516,14 @@ internal sealed class FakeBrowser : IBrowserLauncher
 
     internal bool KnockOnAnotherPathFirst { get; set; }
 
+    internal string? Iss { get; set; }
+
+    internal bool IdleConnectionFirst { get; set; }
+
+    internal bool ResetConnectionFirst { get; set; }
+
+    internal List<TcpClient> Held { get; } = new List<TcpClient>();
+
     internal Uri? Opened { get; private set; }
 
     public void Open(Uri uri)
@@ -386,6 +540,29 @@ internal sealed class FakeBrowser : IBrowserLauncher
         string back = Error is null
             ? $"{query["redirect_uri"]}?code={Uri.EscapeDataString(code)}&state={Uri.EscapeDataString(state)}"
             : $"{query["redirect_uri"]}?error={Uri.EscapeDataString(Error)}&error_description=The+person+said+no&state={Uri.EscapeDataString(state)}";
+        if (Iss is not null)
+        {
+            back += "&iss=" + Uri.EscapeDataString(Iss);
+        }
+
+        Uri listener = new Uri(query["redirect_uri"]);
+        if (IdleConnectionFirst)
+        {
+            // A connection opened ahead of need that never sends anything.
+            TcpClient idle = new TcpClient();
+            idle.Connect(IPAddress.Loopback, listener.Port);
+            Held.Add(idle);
+        }
+
+        if (ResetConnectionFirst)
+        {
+            TcpClient reset = new TcpClient();
+            reset.Connect(IPAddress.Loopback, listener.Port);
+            reset.GetStream().Write(Encoding.ASCII.GetBytes("GET /callb"));
+            reset.Client.LingerState = new LingerOption(true, 0);
+            reset.Close();
+        }
+
         _ = Task.Run(async () =>
         {
             using (HttpClient browser = new HttpClient())

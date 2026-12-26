@@ -56,7 +56,7 @@ public sealed class DpopTokenClient
             ["code_verifier"] = verifier,
             ["redirect_uri"] = redirectUri.ToString(),
             ["client_id"] = _clientId,
-            ["resource"] = _server.Resource.ToString()
+            ["resource"] = _server.ResourceIdentifier
         }, null, cancellationToken);
     }
 
@@ -73,7 +73,7 @@ public sealed class DpopTokenClient
             ["grant_type"] = "refresh_token",
             ["refresh_token"] = refreshToken,
             ["client_id"] = _clientId,
-            ["resource"] = _server.Resource.ToString()
+            ["resource"] = _server.ResourceIdentifier
         }, refreshToken, cancellationToken);
     }
 
@@ -102,9 +102,10 @@ public sealed class DpopTokenClient
             throw new OauthClientException("The token reply wasn't a DPoP-bound access token.", reply.Status);
         }
 
-        if (token.ExpiresIn <= 0)
+        // A year is far longer than any access token lives; anything past it is refused rather than overflowing.
+        if (token.ExpiresIn <= 0 || token.ExpiresIn > 366L * 24 * 60 * 60)
         {
-            throw new OauthClientException("The token reply has no expiry.", reply.Status);
+            throw new OauthClientException("The token reply has no usable expiry.", reply.Status);
         }
 
         string scope = token.Scope ?? form.GetValueOrDefault("scope") ?? string.Empty;
