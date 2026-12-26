@@ -15,6 +15,14 @@ public interface IProfileManager
     OrganizationData RegisterOrganization(OrganizationRegistrationData organizationRegistrationData);
     OrganizationData FindOrganizationByHandle(string handle);
 
+    /// <summary>
+    /// Removes an organization that holds nothing (see <see cref="IProfileRepository.DeleteOrganization"/>). It
+    /// refuses one that still has people or records, and leaves it in place.
+    /// </summary>
+    /// <param name="handle">The organization's handle.</param>
+    /// <returns>Whether an organization was removed; false when none had the handle.</returns>
+    bool RemoveOrganization(string handle);
+
     AgentData RegisterAgent(AgentRegistrationData agentRegistrationData);
     AgentData FindAgentByHandle(string handle);
 

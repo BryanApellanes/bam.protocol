@@ -144,6 +144,12 @@ public class ProfileManager : IProfileManager
         return Repository.FindOrganizationByHandle(handle);
     }
 
+    /// <inheritdoc />
+    public bool RemoveOrganization(string handle)
+    {
+        return Repository.DeleteOrganization(handle) > 0;
+    }
+
     /// <summary>
     /// Registers an agent, linked to its person and device when they're found. A handle another agent already has is
     /// refused, and so is a handle a person holds, because certificates and key sets are found by handle whoever holds

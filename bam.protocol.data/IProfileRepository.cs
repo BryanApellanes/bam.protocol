@@ -166,6 +166,17 @@ public interface IProfileRepository
     int DeleteGroupMemberships(string personHandle);
 
     /// <summary>
+    /// Deletes an organization that holds nothing: no one in any of its <c>tenant/&lt;handle&gt;/</c> groups, and no
+    /// mailing address, certificate or additional properties recorded for it. Onboarding uses this to undo an
+    /// organization it created (bamtk#518); it must never take an organization holding anyone's data.
+    /// </summary>
+    /// <param name="handle">The organization's handle.</param>
+    /// <returns>How many organization rows were deleted: 0 when none is left.</returns>
+    /// <exception cref="InvalidOperationException">The organization still holds something, which the message names;
+    /// nothing is deleted.</exception>
+    int DeleteOrganization(string handle);
+
+    /// <summary>
     /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.
     /// </summary>
     /// <param name="agentHandle">The agent's handle; for a person, their handle.</param>

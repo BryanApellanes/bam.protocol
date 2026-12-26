@@ -378,6 +378,51 @@ public class EncryptedProfileRepository : IProfileRepository
         return DeleteAll(MembershipsOf(personHandle));
     }
 
+    /// <summary>The prefix of an organization's membership groups (threeheadz-tracker#82): tenant/&lt;handle&gt;/.</summary>
+    public static string TenantGroupPrefix(string organizationHandle) => "tenant/" + organizationHandle + "/";
+
+    /// <inheritdoc />
+    public int DeleteOrganization(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+
+        List<OrganizationData> organizations = Repository.Query<OrganizationData>(o => o.Handle == handle).ToList();
+        if (organizations.Count == 0)
+        {
+            return 0;
+        }
+
+        string prefix = TenantGroupPrefix(handle);
+        int members = Repository.RetrieveAll<GroupMembershipData>()
+            .Where(m => m.GroupName != null && m.GroupName.StartsWith(prefix, StringComparison.Ordinal))
+            .Select(m => m.PersonHandle)
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+        List<string> held = new List<string>();
+        if (members > 0)
+        {
+            held.Add(members == 1 ? "1 person in its groups" : $"{members} people in its groups");
+        }
+        if (Repository.RetrieveAll<OrganizationMailingAddress>().Any(a => a.OrganizationHandle == handle))
+        {
+            held.Add("a mailing address");
+        }
+        if (Repository.RetrieveAll<OrganizationCertificateData>().Any(c => c.OrganizationHandle == handle))
+        {
+            held.Add("a certificate");
+        }
+        if (Repository.RetrieveAll<OrganizationAdditionalProperties>().Any(p => p.OrganizationHandle == handle))
+        {
+            held.Add("additional properties");
+        }
+        if (held.Count > 0)
+        {
+            throw new InvalidOperationException($"The organization '{handle}' still holds {string.Join(", ", held)}, so it wasn't deleted.");
+        }
+
+        return DeleteAll(organizations);
+    }
+
     /// <inheritdoc />
     public int DeleteAgentCertificates(string agentHandle)
     {
