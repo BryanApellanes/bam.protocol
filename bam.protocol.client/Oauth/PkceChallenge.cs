@@ -34,5 +34,9 @@ public sealed record PkceChallenge(string Verifier, string Challenge)
     /// <returns>22 base64url characters from 16 random bytes.</returns>
     public static string NewState() => Base64Url(RandomNumberGenerator.GetBytes(16));
 
+    /// <summary>Describes the pair without the verifier, which is a secret until the code is redeemed.</summary>
+    /// <returns>The challenge only.</returns>
+    public override string ToString() => $"PkceChallenge {{ Challenge = {Challenge} }}";
+
     internal static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

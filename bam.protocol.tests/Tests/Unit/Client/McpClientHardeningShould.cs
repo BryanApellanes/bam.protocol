@@ -288,6 +288,8 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                     OauthServerProfile root = signedIn.Profile with { ResourceMetadata = signedIn.Profile.ResourceMetadata with { Resource = "https://mcp.test" } };
                     Uri authorize = LoopbackSignIn.AuthorizationUri(root, "dyn_1", new Uri("http://127.0.0.1:1/callback"), Scopes, PkceChallenge.Create(), "state", key);
                     results["root"] = LoopbackRedirect.Query(authorize.PathAndQuery)["resource"];
+                    PkceChallenge pkce = PkceChallenge.Create();
+                    results["pkceText"] = pkce.ToString().Contains(pkce.Verifier, StringComparison.Ordinal) ? "shows the verifier" : "hidden";
                 }
 
                 return new ResultsOutcome(results);
@@ -300,6 +302,7 @@ public class McpClientHardeningShould : UnitTestMenuContainer
                 because.ItsTrue($"a resource the server doesn't know is reported ({outcome.Results["target"]})", outcome.Results["target"].Contains("invalid_target", StringComparison.Ordinal));
                 because.ItsTrue($"a Bearer token is refused as a sign-in problem ({outcome.Results["bearer"]})", outcome.Results["bearer"].Contains("invalid_token", StringComparison.Ordinal));
                 because.ItsTrue($"a resource at a host's root is sent as written ({outcome.Results["root"]})", outcome.Results["root"] == "https://mcp.test");
+                because.ItsTrue($"a PKCE pair's text leaves out the verifier ({outcome.Results["pkceText"]})", outcome.Results["pkceText"] == "hidden");
             })
             .SoBeHappy()
             .UnlessItFailed();
