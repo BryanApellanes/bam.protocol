@@ -65,14 +65,19 @@ public abstract record AccountKeyAppendResult
 /// to confirm again. The appender never signs twice for one call, and holds no lock while the store prompts.
 /// </para>
 /// <para>
-/// A cancelled token gives <see cref="AccountKeyAppendResult.DeviceKeyFailed"/> with
-/// <see cref="DeviceKeyErrorCategory.Cancelled"/>, even from a store that throws <see cref="OperationCanceledException"/>.
+/// A cancellation gives <see cref="AccountKeyAppendResult.DeviceKeyFailed"/> with
+/// <see cref="DeviceKeyErrorCategory.Cancelled"/>, even from a store that throws <see cref="OperationCanceledException"/>,
+/// whether the caller's token or the store raised it. A store signature that isn't strict DER, an undefined level and
+/// an entry over the chain's limits are refusals, never exceptions; the limits are checked before the prompt.
 /// </para>
 /// </summary>
 public sealed class AccountKeyChainAppender
 {
     private readonly AccountKeyChainVerifier _verifier;
     private readonly IDeviceKeyStore _store;
+
+    // SEQUENCE header (2) plus two INTEGERs of at most 33 bytes with their headers (2 + 33 each).
+    private const int MaximumDerSignatureBytes = 72;
 
     /// <summary>
     /// Creates an appender.
@@ -97,9 +102,9 @@ public sealed class AccountKeyChainAppender
     {
         ArgumentNullException.ThrowIfNull(genesis);
         ArgumentNullException.ThrowIfNull(key);
-        if (genesis.Level != _verifier.ExpectedLevel)
+        if (genesis.Level != _verifier.Options.ExpectedLevel)
         {
-            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.WrongLevel, 0, $"The genesis entry names {AccountKeyEntryCodec.LevelName(genesis.Level)}; this verifier accepts {AccountKeyEntryCodec.LevelName(_verifier.ExpectedLevel)} chains.");
+            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.WrongLevel, 0, $"The genesis entry names {LevelText(genesis.Level)}; this verifier accepts {LevelText(_verifier.Options.ExpectedLevel)} chains.");
         }
         DeviceKeyResult<DeviceKeyInfo> described = await DescribeAsync(key, cancellationToken).ConfigureAwait(false);
         if (!described.Succeeded || described.Value == null)
@@ -145,6 +150,10 @@ public sealed class AccountKeyChainAppender
             return Failed(described.Error);
         }
         long seq = state.HeadSeq + 1;
+        if (chain.Envelopes.Count + 1 > _verifier.Options.MaximumEntries)
+        {
+            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.TooManyEntries, seq, $"The chain already has {chain.Envelopes.Count} entries; at most {_verifier.Options.MaximumEntries} are allowed.");
+        }
         AccountDeviceKey? signer = CurrentDevice(state, Canonical(described.Value.PublicKeySpki));
         if (signer == null)
         {
@@ -170,20 +179,30 @@ public sealed class AccountKeyChainAppender
         {
             return new AccountKeyAppendResult.Refused(AccountKeyRefusal.MalformedEntry, entry.Seq, payload.Error ?? "The entry can't be encoded.");
         }
+        // Sized with the longest DER P-256 signature, so an envelope over the limit is refused before the prompt.
+        AccountKeyCodecResult<byte[]> sized = AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload.Value, new byte[MaximumDerSignatureBytes]));
+        if (sized.Value == null || sized.Value.Length > _verifier.Options.MaximumEnvelopeBytes)
+        {
+            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.EnvelopeTooLarge, entry.Seq, $"The envelope could be larger than {_verifier.Options.MaximumEnvelopeBytes} bytes.");
+        }
         DeviceKeyResult<DeviceKeySignature> signed;
         try
         {
             signed = await _store.SignAsync(key, payload.Value, promptReason, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            return Failed(new DeviceKeyError(DeviceKeyErrorCategory.Cancelled, "The request was cancelled."));
+            return Failed(Cancelled(cancellationToken));
         }
         if (!signed.Succeeded || signed.Value == null)
         {
             return Failed(signed.Error);
         }
-        AccountKeyCodecResult<byte[]> envelope = AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload.Value, AccountKeyDerSignature.Canonicalize(signed.Value.Der)));
+        if (signed.Value.Der == null || !AccountKeyDerSignature.TryCanonicalize(signed.Value.Der, out byte[] canonical))
+        {
+            return new AccountKeyAppendResult.Refused(AccountKeyRefusal.BadSignature, entry.Seq, "The store's signature isn't a strict DER P-256 ECDSA signature.", true);
+        }
+        AccountKeyCodecResult<byte[]> envelope = AccountKeyEnvelopeCodec.Encode(AccountKeyEnvelope.Der(payload.Value, canonical));
         if (envelope.Value == null)
         {
             return new AccountKeyAppendResult.Refused(AccountKeyRefusal.MalformedEnvelope, entry.Seq, envelope.Error ?? "The envelope can't be encoded.", true);
@@ -203,9 +222,10 @@ public sealed class AccountKeyChainAppender
         {
             return await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            return DeviceKeyResult<DeviceKeyInfo>.Failure(DeviceKeyErrorCategory.Cancelled, "The request was cancelled.");
+            DeviceKeyError cancelled = Cancelled(cancellationToken);
+            return DeviceKeyResult<DeviceKeyInfo>.Failure(cancelled.Category, cancelled.Message);
         }
     }
 
@@ -217,6 +237,13 @@ public sealed class AccountKeyChainAppender
         }
         return record.Key.DeviceSpki.AsSpan().SequenceEqual(signerSpki) ? record.Key : null;
     }
+
+    // A cancellation the caller asked for, or one the store or platform raised on its own; neither throws.
+    private static DeviceKeyError Cancelled(CancellationToken cancellationToken)
+        => new DeviceKeyError(DeviceKeyErrorCategory.Cancelled, cancellationToken.IsCancellationRequested ? "The request was cancelled." : "The device key store cancelled the request.");
+
+    private static string LevelText(ProcessModes level)
+        => level is ProcessModes.Dev or ProcessModes.Test or ProcessModes.Prod ? AccountKeyEntryCodec.LevelName(level) : $"an undefined level ({(int)level})";
 
     private static byte[]? Canonical(byte[] spki) => CanonicalSpki.Canonicalize(spki).Value;
 

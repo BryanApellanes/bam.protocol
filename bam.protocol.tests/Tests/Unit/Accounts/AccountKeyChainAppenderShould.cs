@@ -81,6 +81,9 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
                 Describe(appender.AppendAsync(chain, new GenesisOperation(laptop.Key, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()),
                 Describe(appender.BeginAsync(new GenesisOperation(laptop.Key, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()),
                 Describe(appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), ProcessModes.Prod), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), (ProcessModes)99), phone.Id).GetAwaiter().GetResult()),
+                Describe(Limited(store, new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEntries = 1 }).AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
+                Describe(Limited(store, new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEnvelopeBytes = chain.Envelopes[0].Length }).AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
             };
             return new RefusalOutcome(results, store.Signs - before);
         })
@@ -98,6 +101,9 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
                 "refused SeqOutOfOrder at 1",
                 "refused SignerNotCurrent at 0",
                 "refused WrongLevel at 0",
+                "refused WrongLevel at 0",
+                "refused TooManyEntries at 1",
+                "refused EnvelopeTooLarge at 1",
             };
             because.ItsTrue($"each is refused with its rule ({string.Join(" | ", outcome.Results)})", outcome.Results.SequenceEqual(expected));
             because.ItsTrue($"and nobody was prompted ({outcome.Prompts})", outcome.Prompts == 0);
@@ -132,6 +138,12 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             store.ThrowOnCancel = false;
             store.SignAs = store.Create("impostor").Id;
             results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
+            store.SignAs = null;
+            store.SignatureBytes = new byte[] { 0x30, 0x03, 0x02, 0x01, 0x00 };
+            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
+            store.SignatureBytes = null;
+            store.CancelOnItsOwn = true;
+            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
             return new FailureOutcome(results);
         })
         .TheTest
@@ -148,6 +160,8 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             because.ItsTrue($"a cancelled token is the store's Cancelled ({outcome.Results[4]})", outcome.Results[4].StartsWith("failed Cancelled", StringComparison.Ordinal));
             because.ItsTrue($"and a store that throws on a cancelled token still gives Cancelled, not an exception ({outcome.Results[5]})", outcome.Results[5] == "failed Cancelled: The request was cancelled.");
             because.ItsTrue($"a store that signs with the wrong key is caught by the check after signing, and flagged ({outcome.Results[6]})", outcome.Results[6] == "refused BadSignature at 1 after signing");
+            because.ItsTrue($"a signature that isn't strict DER is a refusal after signing, not an exception ({outcome.Results[7]})", outcome.Results[7] == "refused BadSignature at 1 after signing");
+            because.ItsTrue($"a cancellation the store raises on its own is Cancelled, not an exception ({outcome.Results[8]})", outcome.Results[8] == "failed Cancelled: The device key store cancelled the request.");
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -159,6 +173,8 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
         using System.Security.Cryptography.ECDsa requestKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
         return new AccountDeviceKey(key.PublicKeySpki, CanonicalSpki.Canonicalize(requestKey.ExportSubjectPublicKeyInfo()).Value!, "Phone", protection);
     }
+
+    private static AccountKeyChainAppender Limited(IDeviceKeyStore store, AccountKeyChainOptions options) => new AccountKeyChainAppender(AccountChainBuilder.Verifier(options), store);
 
     private static string Describe(AccountKeyAppendResult result) => result switch
     {
@@ -183,6 +199,10 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
 
         public DeviceKeyId? SignAs { get; set; }
 
+        public byte[]? SignatureBytes { get; set; }
+
+        public bool CancelOnItsOwn { get; set; }
+
         public DeviceKeyInfo Create(string alias)
             => _inner.CreateAsync(new DeviceKeyCreateRequest { Scope = "account", Alias = alias, MinimumProtection = DeviceKeyProtection.Software }).GetAwaiter().GetResult().Value!;
 
@@ -196,6 +216,14 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             if (ThrowOnCancel)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+            }
+            if (CancelOnItsOwn)
+            {
+                throw new OperationCanceledException("The platform dismissed the prompt.");
+            }
+            if (SignatureBytes != null)
+            {
+                return Task.FromResult(DeviceKeyResult<DeviceKeySignature>.Success(new DeviceKeySignature { Id = id, Der = SignatureBytes }));
             }
             if (promptReason != null)
             {
