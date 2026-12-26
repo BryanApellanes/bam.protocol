@@ -1,6 +1,7 @@
 using Bam.Data.Objects;
 using Bam.Encryption;
 using Bam.Data.Repositories;
+using Bam.Protocol.Data.Retired;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Common;
 using Bam.Protocol.Data.Links;
@@ -131,9 +132,25 @@ public class EncryptedProfileRepository : IProfileRepository
         return Repository.Query<DeviceData>(d => d.Handle == handle).FirstOrDefault()!;
     }
 
+    /// <summary>
+    /// Saves an organization. A handle retired by <see cref="DeleteOrganization"/> is refused in any case.
+    /// </summary>
+    /// <exception cref="OrganizationHandleRetiredException">The handle belonged to a deleted organization.</exception>
     public OrganizationData SaveOrganization(OrganizationData organizationData)
     {
+        if (!string.IsNullOrEmpty(organizationData.Handle) && IsRetiredOrganizationHandle(organizationData.Handle))
+        {
+            throw new OrganizationHandleRetiredException(organizationData.Handle);
+        }
         return Repository.Create(organizationData);
+    }
+
+    /// <inheritdoc />
+    public bool IsRetiredOrganizationHandle(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        string key = handle.ToLowerInvariant();
+        return Repository.RetrieveAll<RetiredOrganizationHandleData>().Any(r => r.Handle == key);
     }
 
     public OrganizationData FindOrganizationByHandle(string handle)
@@ -376,6 +393,75 @@ public class EncryptedProfileRepository : IProfileRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(personHandle);
         return DeleteAll(MembershipsOf(personHandle));
+    }
+
+    /// <summary>
+    /// The prefix of an organization's membership groups in this profile store: tenant/&lt;handle&gt;/. Only memberships
+    /// recorded here with <see cref="AddPersonToGroup"/> are checked against it. The tenant members designed in
+    /// threeheadz-tracker#82 live in the signed access directory (bam.protocol#242) or in configuration, which this store
+    /// can't see.
+    /// </summary>
+    public static string TenantGroupPrefix(string organizationHandle) => "tenant/" + organizationHandle + "/";
+
+    /// <inheritdoc />
+    public int DeleteOrganization(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+
+        // Case doesn't tell organizations apart: Contoso and contoso are one handle, so both count here.
+        List<OrganizationData> organizations = Repository.Query<OrganizationData>(o => string.Equals(o.Handle, handle, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (organizations.Count == 0)
+        {
+            return 0;
+        }
+        if (organizations.Count > 1)
+        {
+            // Registration doesn't stop a second organization taking a handle, and the handle can't tell them apart, so
+            // deleting by handle could take an organization the caller never meant (bam.protocol#345 review).
+            throw new InvalidOperationException($"{organizations.Count} organizations have the handle '{handle}', so none was deleted: the handle can't tell which one to remove.");
+        }
+
+        // Case doesn't matter: Contoso's groups are contoso's. A membership whose group can't be read counts as held,
+        // so a damaged row refuses the delete rather than letting it through.
+        string prefix = TenantGroupPrefix(handle);
+        List<GroupMembershipData> memberships = Repository.RetrieveAll<GroupMembershipData>().ToList();
+        int members = memberships
+            .Where(m => m.GroupName != null && m.GroupName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(m => m.PersonHandle)
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+        List<string> held = new List<string>();
+        if (members > 0)
+        {
+            held.Add(members == 1 ? "1 person in its groups" : $"{members} people in its groups");
+        }
+        if (memberships.Any(m => m.GroupName == null))
+        {
+            held.Add("a group membership that can't be read");
+        }
+        if (Repository.RetrieveAll<OrganizationMailingAddress>().Any(a => string.Equals(a.OrganizationHandle, handle, StringComparison.OrdinalIgnoreCase)))
+        {
+            held.Add("a mailing address");
+        }
+        if (Repository.RetrieveAll<OrganizationCertificateData>().Any(c => string.Equals(c.OrganizationHandle, handle, StringComparison.OrdinalIgnoreCase)))
+        {
+            held.Add("a certificate");
+        }
+        if (Repository.RetrieveAll<OrganizationAdditionalProperties>().Any(p => string.Equals(p.OrganizationHandle, handle, StringComparison.OrdinalIgnoreCase)))
+        {
+            held.Add("additional properties");
+        }
+        if (held.Count > 0)
+        {
+            throw new InvalidOperationException($"The organization '{handle}' still holds {string.Join(", ", held)}, so it wasn't deleted.");
+        }
+
+        // Keep the handle reserved before the row goes, so a failed delete never leaves the handle free.
+        if (!IsRetiredOrganizationHandle(handle))
+        {
+            Repository.Create(new RetiredOrganizationHandleData { Handle = handle.ToLowerInvariant(), RetiredUtc = DateTime.UtcNow });
+        }
+        return DeleteAll(organizations);
     }
 
     /// <inheritdoc />

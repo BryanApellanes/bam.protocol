@@ -15,7 +15,22 @@ public interface IProfileRepository
     DeviceData SaveDevice(DeviceData deviceData);
     DeviceData FindDeviceByHandle(string handle);
 
+    /// <summary>
+    /// Saves an organization. A handle a deleted organization held is refused, in any case (bam.protocol#345); check
+    /// first with <see cref="IsRetiredOrganizationHandle"/>.
+    /// </summary>
+    /// <param name="organizationData">The organization to save.</param>
+    /// <returns>The saved organization.</returns>
+    /// <exception cref="OrganizationHandleRetiredException">The handle belonged to a deleted organization.</exception>
     OrganizationData SaveOrganization(OrganizationData organizationData);
+
+    /// <summary>
+    /// Whether <paramref name="handle"/>, in any case, belonged to a deleted organization in this store, so it can't
+    /// be registered again.
+    /// </summary>
+    /// <param name="handle">The handle to check.</param>
+    /// <returns>True when the handle is retired.</returns>
+    bool IsRetiredOrganizationHandle(string handle);
     OrganizationData FindOrganizationByHandle(string handle);
 
     AgentData SaveAgent(AgentData agentData);
@@ -164,6 +179,29 @@ public interface IProfileRepository
     /// <param name="personHandle">The person's handle.</param>
     /// <returns>How many memberships were deleted.</returns>
     int DeleteGroupMemberships(string personHandle);
+
+    /// <summary>
+    /// Deletes an organization that holds nothing in this profile store: no one in any of its
+    /// <c>tenant/&lt;handle&gt;/</c> groups recorded here, and no mailing address, certificate or additional properties.
+    /// Onboarding uses this to undo an organization it created (bamtk#518).
+    /// <para>
+    /// It sees only this store. Tenant members kept in the signed access directory (bam.protocol#242) or in
+    /// configuration are not checked: a caller that uses those must check them itself before calling this. Empty
+    /// <c>GroupData</c> rows for the organization's groups are left behind.
+    /// </para>
+    /// <para>
+    /// It refuses when more than one organization has the handle, since the handle can't tell them apart, and when a
+    /// group membership in the store can't be read.
+    /// </para>
+    /// <para>
+    /// The handle stays reserved: saving an organization under it again, in any case, is refused.
+    /// </para>
+    /// </summary>
+    /// <param name="handle">The organization's handle.</param>
+    /// <returns>How many organization rows were deleted: 0 when none is left.</returns>
+    /// <exception cref="InvalidOperationException">The organization still holds something, which the message names,
+    /// or more than one organization has the handle; nothing is deleted.</exception>
+    int DeleteOrganization(string handle);
 
     /// <summary>
     /// Deletes the certificates issued to an agent, and each certificate no other agent certificate still refers to.
