@@ -26,7 +26,7 @@ public class BamServiceClient : BamClient, IBamServiceClient
         EccPublicKey clientPublicKey = new EccPublicKey();
         StartSessionRequest request = new StartSessionRequest { ClientPublicKey = clientPublicKey };
         ClientSessionManager sessionManager = new ClientSessionManager(
-            this.HttpClient ?? new HttpClient(),
+            this.HttpClient ?? CreateDefaultHttpClient(),
             new HostBinding(host, port)
         );
         return sessionManager.StartSessionAsync(request).Result;

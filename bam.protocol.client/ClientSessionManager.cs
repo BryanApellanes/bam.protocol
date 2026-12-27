@@ -25,6 +25,12 @@ public class ClientSessionManager : IClientSessionManager
         StringContent content = new StringContent(json, Encoding.UTF8, "application/json");
 
         HttpResponseMessage httpResponse = await HttpClient.PostAsync(url, content);
+        if (RedirectRefusal.IsRedirect(httpResponse))
+        {
+            // A client that doesn't follow redirects hands the 3xx back; it is refused, never parsed as a session.
+            throw new BamProtocolException(RedirectRefusal.Describe(httpResponse));
+        }
+
         string responseJson = await httpResponse.Content.ReadAsStringAsync();
 
         var doc = System.Text.Json.JsonDocument.Parse(responseJson);

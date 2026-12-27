@@ -106,6 +106,22 @@ IBamClientRequest request = client.CreateRequestBuilder(BamClientProtocols.Http)
     .Build();
 ```
 
+### Redirects and the address a client is given
+
+A client doesn't resend a call's body to, or accept a reply from, an address it wasn't sent to.
+
+- The `HttpClient` that `BamClient`, `BamClient<T>` and `BamServiceClient` make for themselves
+  (`BamClient.CreateDefaultHttpClient()`) doesn't follow redirects.
+- A 3xx answer is refused, never followed and never a success. `ReceiveResponseAsync` returns it with its
+  3xx status and a refusal as its content; `InvokeAsync` throws `BamInvocationException` with that status;
+  starting a session throws `BamProtocolException`. The refusal names the status and the origin (scheme,
+  host and port) of the `Location` header only, never the answer's body.
+- Give the client the address that answers the call. For a public site that's the `www` address
+  (`www.example.test`), not the bare domain, which only redirects to `www`.
+- An `HttpClient` you set on `BamClient.HttpClient` is used as given, and its redirect handling is your
+  responsibility. To keep the same guarantee, build it with
+  `new HttpClientHandler { AllowAutoRedirect = false }`, or start from `BamClient.CreateDefaultHttpClient()`.
+
 ## Known Gaps / Not Yet Implemented
 
 - **TODO in `BamClient.ReceiveResponseAsync`** -- Contains a comment referencing legacy streaming client/server implementations from `Bam.Net` for improved request type dispatch. The current implementation dispatches by concrete request type, which works but could be more extensible.
