@@ -105,7 +105,7 @@ public sealed class DpopProofSigner : IDisposable
             jwk[member.Key] = member.Value;
         }
 
-        Dictionary<string, object> header = new Dictionary<string, object> { ["typ"] = DpopProofVerifier.ProofType, ["alg"] = Es256CompactJws.Algorithm, ["jwk"] = jwk };
+        Dictionary<string, object> header = new Dictionary<string, object> { ["typ"] = DpopProofText.ProofType, ["alg"] = Es256CompactJws.Algorithm, ["jwk"] = jwk };
         Dictionary<string, object> claims = new Dictionary<string, object>
         {
             ["htm"] = method,
@@ -115,7 +115,7 @@ public sealed class DpopProofSigner : IDisposable
         };
         if (accessToken is not null)
         {
-            claims["ath"] = DpopProofVerifier.AccessTokenHash(accessToken);
+            claims["ath"] = DpopProofText.AccessTokenHash(accessToken);
         }
 
         if (nonce is not null)
