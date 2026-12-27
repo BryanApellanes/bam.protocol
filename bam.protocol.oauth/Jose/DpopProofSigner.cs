@@ -15,8 +15,12 @@ namespace Bam.Protocol;
 /// tokens to.  <see cref="ToPkcs8"/> and <see cref="FromPkcs8"/> carry the private key between requests; whoever stores
 /// it must keep it secret (sealed, never in the browser).
 /// </para>
+/// <para>
+/// It holds its key in memory.  A native app that keeps its key in hardware signs through
+/// <see cref="DeviceKeyDpopProofSigner"/> instead; both implement <see cref="IDpopProofSigner"/> (bam.protocol#344).
+/// </para>
 /// </summary>
-public sealed class DpopProofSigner : IDisposable
+public sealed class DpopProofSigner : IDpopProofSigner, IDisposable
 {
     /// <summary>The longest encoded key <see cref="FromPkcs8"/> reads, well above a P-256 PKCS#8 key (about 190 characters).</summary>
     public const int MaxEncodedKeyLength = 512;
@@ -92,50 +96,17 @@ public sealed class DpopProofSigner : IDisposable
     /// <exception cref="ArgumentNullException"><paramref name="method"/> or <paramref name="uri"/> is null.</exception>
     public string Proof(string method, Uri uri, DateTimeOffset now, string? accessToken = null, string? nonce = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(method);
-        ArgumentNullException.ThrowIfNull(uri);
-        if (!uri.IsAbsoluteUri || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
-        {
-            throw new ArgumentException("A DPoP proof needs the request's absolute http or https URI.", nameof(uri));
-        }
-
-        Dictionary<string, object> jwk = new Dictionary<string, object>();
-        foreach (KeyValuePair<string, string> member in Jwk.ToMembers())
-        {
-            jwk[member.Key] = member.Value;
-        }
-
-        Dictionary<string, object> header = new Dictionary<string, object> { ["typ"] = DpopProofText.ProofType, ["alg"] = Es256CompactJws.Algorithm, ["jwk"] = jwk };
-        Dictionary<string, object> claims = new Dictionary<string, object>
-        {
-            ["htm"] = method,
-            ["htu"] = Target(uri),
-            ["iat"] = now.ToUnixTimeSeconds(),
-            ["jti"] = AccountKeyText.Base64Url(RandomNumberGenerator.GetBytes(16)),
-        };
-        if (accessToken is not null)
-        {
-            claims["ath"] = DpopProofText.AccessTokenHash(accessToken);
-        }
-
-        if (nonce is not null)
-        {
-            claims["nonce"] = nonce;
-        }
-
+        DpopProofClaims.Check(method, uri);
+        Dictionary<string, object> header = DpopProofClaims.Header(Jwk);
+        Dictionary<string, object> claims = DpopProofClaims.Claims(method, uri, now, accessToken, nonce);
         return Es256CompactJws.Sign(header, claims, _key.ExportPkcs8PrivateKeyPem().PemToKey());
     }
 
-    /// <summary>
-    /// The proof's <c>htu</c>: what <see cref="DpopProofVerifier"/> compares, with the host as a server reads it from the
-    /// <c>Host</c> header (punycode for an internationalized name).  User info is cleared before the builder rebuilds the URI, since
-    /// <see cref="UriBuilder"/> can't write a password without a user name (bam.protocol#322), and the components asked for leave it out
-    /// besides, so a password in the URI never reaches the <c>DPoP</c> header.
-    /// </summary>
-    private static string Target(Uri uri)
+    /// <inheritdoc />
+    public Task<string> ProofAsync(string method, Uri uri, DateTimeOffset now, string? accessToken = null, string? nonce = null, CancellationToken cancellationToken = default)
     {
-        UriBuilder ascii = new UriBuilder(uri) { Host = uri.IdnHost, UserName = string.Empty, Password = string.Empty };
-        return ascii.Uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(Proof(method, uri, now, accessToken, nonce));
     }
 
     private static bool IsNamedP256(ECCurve curve)

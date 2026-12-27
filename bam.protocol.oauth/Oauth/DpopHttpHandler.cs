@@ -8,6 +8,12 @@ namespace Bam.Protocol.Client.Oauth;
 /// When the resource asks for a DPoP nonce (a 401 with <c>error="use_dpop_nonce"</c>) it sends once more with the
 /// nonce and keeps it for later requests.
 /// </summary>
+/// <remarks>
+/// A key that can't sign the proof (the signer throws <see cref="System.Security.Cryptography.CryptographicException"/>, as
+/// <see cref="IDpopProofSigner.ProofAsync"/> says) fails the request with an <see cref="OauthClientException"/> whose inner
+/// exception is the signer's (a device key's <see cref="Bam.Encryption.DeviceKeys.DeviceKeySigningException"/>, for
+/// example); the request isn't sent.  The HttpClient's <see cref="HttpClient.Timeout"/> bounds the signature too.
+/// </remarks>
 public sealed class DpopHttpHandler : DelegatingHandler
 {
     private readonly DpopTokenSession _session;
@@ -38,7 +44,7 @@ public sealed class DpopHttpHandler : DelegatingHandler
 
         TimeSpan minimumLifetime = request.Options.TryGetValue(MinimumTokenLifetime, out TimeSpan wanted) ? wanted : TimeSpan.Zero;
         string accessToken = await _session.GetAccessTokenAsync(minimumLifetime, cancellationToken).ConfigureAwait(false);
-        Prove(request, target, accessToken);
+        await ProveAsync(request, target, accessToken, cancellationToken).ConfigureAwait(false);
         HttpResponseMessage response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         string? nonce = Nonce(response);
         if (nonce is null || response.StatusCode != HttpStatusCode.Unauthorized || !AsksForNonce(response))
@@ -69,7 +75,7 @@ public sealed class DpopHttpHandler : DelegatingHandler
                 again.Content.Headers.ContentType = contentType;
             }
 
-            Prove(again, target, accessToken);
+            await ProveAsync(again, target, accessToken, cancellationToken).ConfigureAwait(false);
             HttpResponseMessage second = await base.SendAsync(again, cancellationToken).ConfigureAwait(false);
             string? later = Nonce(second);
             if (later is not null)
@@ -81,11 +87,13 @@ public sealed class DpopHttpHandler : DelegatingHandler
         }
     }
 
-    private void Prove(HttpRequestMessage request, Uri target, string accessToken)
+    private async Task ProveAsync(HttpRequestMessage request, Uri target, string accessToken, CancellationToken cancellationToken)
     {
+        // The HttpClient's own Timeout already cancels cancellationToken, so no limit of the handler's own is added.
+        string proof = await DpopTokenClient.ProofAsync(_session.Key, request.Method.Method, target, _session.Clock.GetUtcNow(), accessToken, _nonce, Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
         request.Headers.Remove("DPoP");
         request.Headers.Authorization = new AuthenticationHeaderValue("DPoP", accessToken);
-        request.Headers.Add("DPoP", _session.Key.Proof(request.Method.Method, target, _session.Clock.GetUtcNow(), accessToken, _nonce));
+        request.Headers.Add("DPoP", proof);
     }
 
     private static bool AsksForNonce(HttpResponseMessage response)

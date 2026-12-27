@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace Bam.Protocol.Client.Oauth;
 
@@ -75,7 +73,8 @@ public sealed class LoopbackSignIn
 
     /// <summary>
     /// Shown the authorization URL before the browser is opened, so a person whose browser can't be opened (a headless
-    /// machine, say) can open it themselves; the sign-in keeps waiting either way.
+    /// machine, say) can open it themselves; the sign-in keeps waiting either way.  Show the URL to the person; don't
+    /// log it, since it carries the sign-in's state.
     /// </summary>
     public Action<Uri>? ShowAuthorizationUri { get; init; }
 
@@ -88,7 +87,7 @@ public sealed class LoopbackSignIn
     /// <param name="state">The sign-in's state.</param>
     /// <param name="key">The key tokens will be bound to.</param>
     /// <returns>The URL.</returns>
-    public static Uri AuthorizationUri(OauthServerProfile server, string clientId, Uri redirectUri, IEnumerable<string> scopes, PkceChallenge pkce, string state, DpopProofSigner key)
+    public static Uri AuthorizationUri(OauthServerProfile server, string clientId, Uri redirectUri, IEnumerable<string> scopes, PkceChallenge pkce, string state, IDpopProofSigner key)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(pkce);
@@ -97,7 +96,8 @@ public sealed class LoopbackSignIn
         {
             new KeyValuePair<string, string>("response_type", "code"),
             new KeyValuePair<string, string>("client_id", clientId),
-            new KeyValuePair<string, string>("redirect_uri", redirectUri.ToString()),
+            // The escaped form, exactly as registered: ToString() would unescape a path such as /app%20x.
+            new KeyValuePair<string, string>("redirect_uri", redirectUri.AbsoluteUri),
             new KeyValuePair<string, string>("scope", string.Join(' ', scopes)),
             new KeyValuePair<string, string>("state", state),
             new KeyValuePair<string, string>("code_challenge", pkce.Challenge),
@@ -121,7 +121,7 @@ public sealed class LoopbackSignIn
     /// <param name="cancellationToken">Cancels the wait.</param>
     /// <returns>The code, the verifier and the redirect URI.</returns>
     /// <exception cref="OauthClientException">The server sent an error back, the state didn't match, there was no code, or the wait timed out.</exception>
-    public async Task<LoopbackSignInResult> SignInAsync(LoopbackRedirect redirect, OauthServerProfile server, string clientId, IEnumerable<string> scopes, DpopProofSigner key, TimeSpan timeout, CancellationToken cancellationToken = default)
+    public async Task<LoopbackSignInResult> SignInAsync(LoopbackRedirect redirect, OauthServerProfile server, string clientId, IEnumerable<string> scopes, IDpopProofSigner key, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(redirect);
         ArgumentException.ThrowIfNullOrEmpty(clientId);
@@ -145,7 +145,8 @@ public sealed class LoopbackSignIn
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 waiting.Cancel();
-                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Open this address yourself: {ServerText.Printable(authorize.AbsoluteUri)}", ex);
+                // The listener stops here, so the address isn't offered: the browser's return would find nothing listening.
+                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Sign in again once a browser can be opened, or set ShowAuthorizationUri to show the address instead.", ex);
             }
 
             IReadOnlyDictionary<string, string> query;
@@ -158,37 +159,12 @@ public sealed class LoopbackSignIn
                 throw new OauthClientException($"The browser didn't come back within {(timeout.TotalSeconds < 60 ? $"{timeout.TotalSeconds:0.#} seconds" : $"{timeout.TotalMinutes:0.#} minutes")}. If the sign-in page showed an error, that's why. Run the sign-in again.");
             }
 
-            if (!query.TryGetValue("state", out string? returned)
-                || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(returned), Encoding.ASCII.GetBytes(state)))
+            if (!AuthorizationReturn.StateMatches(query, state))
             {
                 throw new OauthClientException("The sign-in came back with a different state, so it was refused. Run the sign-in again.");
             }
 
-            // RFC 9207: the issuer named on the way back must be the one discovered, which stops a mix-up where another
-            // server's code is sent here.  Checked before acting on anything else the callback says.
-            if (query.TryGetValue("iss", out string? iss))
-            {
-                if (!string.Equals(iss, server.Server.Issuer, StringComparison.Ordinal))
-                {
-                    throw new OauthClientException($"The sign-in came back from issuer {ServerText.Printable(iss)}, not {ServerText.Printable(server.Server.Issuer)}, so it was refused.");
-                }
-            }
-            else if (server.Server.AuthorizationResponseIssParameterSupported)
-            {
-                throw new OauthClientException($"The sign-in came back without naming its issuer, which {ServerText.Printable(server.Server.Issuer)} says it always does, so it was refused.");
-            }
-
-            if (query.TryGetValue("error", out string? error))
-            {
-                string description = query.TryGetValue("error_description", out string? text) ? ServerText.Printable(text).TrimEnd('.') : "no reason given";
-                throw new OauthClientException($"The sign-in was refused ({ServerText.Printable(error)}): {description}.", null, ServerText.Printable(error));
-            }
-
-            if (!query.TryGetValue("code", out string? code) || string.IsNullOrEmpty(code))
-            {
-                throw new OauthClientException("The sign-in came back without a code.");
-            }
-
+            string code = AuthorizationReturn.Code(query, server);
             return new LoopbackSignInResult(code, pkce.Verifier, redirect.Uri);
         }
     }

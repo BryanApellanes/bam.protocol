@@ -38,8 +38,8 @@ public class OauthAssemblyShould : UnitTestMenuContainer
                 List<string> elsewhere = new[]
                 {
                     typeof(DpopTokenSession), typeof(DpopHttpHandler), typeof(OauthDiscovery), typeof(AuthorizationServerMetadata), typeof(OauthTokens),
-                    typeof(PkceChallenge), typeof(PublicClientRegistrar), typeof(LoopbackSignIn), typeof(OauthClientException),
-                    typeof(DpopProofSigner), typeof(DpopProof), typeof(DpopProofResult), typeof(DpopProofStatus), typeof(DpopProofOptions), typeof(Jwk), typeof(CompactJws), typeof(Es256CompactJws), typeof(EcdsaSignatureEncoding)
+                    typeof(PkceChallenge), typeof(PublicClientRegistrar), typeof(LoopbackSignIn), typeof(AppLinkSignIn), typeof(AppLinkSignInResult), typeof(OauthClientException),
+                    typeof(DpopProofSigner), typeof(IDpopProofSigner), typeof(DeviceKeyDpopProofSigner), typeof(DpopProof), typeof(DpopProofResult), typeof(DpopProofStatus), typeof(DpopProofOptions), typeof(Jwk), typeof(CompactJws), typeof(Es256CompactJws), typeof(EcdsaSignatureEncoding)
                 }.Where(type => type.Assembly != oauth).Select(type => type.Name).ToList();
                 string verifierAssembly = typeof(DpopProofVerifier).Assembly.GetName().Name ?? string.Empty;
                 RestoreGraph.DependencyClosure closure = RestoreGraph.Closure("bam.protocol.oauth");
