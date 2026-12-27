@@ -76,7 +76,7 @@ What each part pins, by design section:
 | `client-statement.json` `accepted`, first case | Signing: the eight lines, the header, ECDSA P-256 with SHA-256 in DER, the body and description hashes |
 | `accepted` source file, `all`, expected list, five minutes ahead, round trip, `next` | Signing: `language`, `list` and check 3, check 5, check 4 over `servedSpaced`, Keys and pins (a planned key change) |
 | `refused` | Signing, What a client checks: each of checks 1 to 5 failing alone; a tampered description (check 4); a wrong statement version; bad signatures (check 1); a missing statement (bam.js#35 and bam.py#7); malformed headers and statements, padding included |
-| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered; an older statement with the same body; an older one with another body; the newest time kept; an equal time; a change of list (bam.protocol#237); times kept per list, language and service; statements refused for their signature or body hash not remembered |
+| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered; an older statement with the same body; an older one with another body; the newest time kept; an equal time; a return to an older body; a refused replay sent twice; a change of list and a return to an earlier list (bam.protocol#237); times kept per list, language, service and audience; statements refused for their signature or body hash not remembered |
 
 **Pinned by these vectors; design silent.** Each of these is a choice the design doesn't make. The
 C# stories either keep it or change these files:
@@ -101,8 +101,7 @@ C# stories either keep it or change these files:
 - **Primitive names**: `string`, `bool`, `char`, `byte`, `sbyte`, `short`, `ushort`, `int`, `uint`,
   `long`, `ulong`, `int128`, `uint128`, `float`, `double`, `decimal`, `dateTime`, `dateTimeOffset`,
   `dateOnly`, `timeOnly`, `guid`, `uri`, `timeSpan`, `bytes`. A typed id is described as its primitive.
-  `uint128` is its own name, so a client knows the range to check. A typed id is described as its
-  primitive.
+  `uint128` is its own name, so a client knows the range to check.
 - **Large numbers are text on the wire, never JSON numbers** (the design's Data types table):
   - `long`, `ulong`, `int128` and `uint128` values are a JSON string of decimal digits, as .NET's
     invariant `ToString()` writes them: an optional `-` for the signed types, no `+`, no leading zeros
@@ -146,7 +145,13 @@ C# stories either keep it or change these files:
   "not older than" accepts an equal time, even for another body.
 - **The remembered time is the newest accepted**, kept per audience, service, language and list.
   Accepting an older statement with the same body doesn't lower it, and a refused statement, for
-  any reason, is never remembered.
+  any reason, is never remembered. This settles the design's "unless the body hash is the one it
+  accepted" (design silent on both readings):
+  - the same-body exception compares only with the body of the **newest** accepted statement, never
+    with any body accepted before it (after A then a newer B, a replay of A is refused);
+  - after an equal time with another body, the later accepted body is the one remembered;
+  - going back to a list already seen uses the time kept for that list; a change of list forgets
+    nothing.
 - **A change of list** is accepted and reported, never refused (bam.protocol#237: an access level
   can really change). An accepted step's `listChange` names the list last accepted for the same
   audience, service and language and the new one when they differ, else `null`; check 6 starts fresh
@@ -154,6 +159,10 @@ C# stories either keep it or change these files:
   is pinned here.
 - **For `json`, a description hash that differs from the body hash is refused.** The design says the
   two are the same, but lists no check for it.
+- **Which languages refuse a description.** `languages` on a refused description includes `cs` for
+  the wrong name, wrong operation id, kind and format cases: the design asks those checks of bam.js
+  and bam.py, and these vectors ask the C# emitter for the same. Only the reserved JavaScript names
+  are `js` alone.
 - **`list` values** are `BamAccess` names (`Read`, `Execute`, `Write`) or `all`. The owner's answer
   on who sees the list doesn't change the format.
 - **`reason` labels** (`signature`, `audience`, `list`, `body-hash`, `future`, `older`, `version`,

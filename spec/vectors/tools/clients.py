@@ -308,9 +308,9 @@ def write_all():
     assert '\\u0045cho' in spaced_body
     spaced_body = (spaced_body + '\n').encode('utf-8')
     assert json.loads(spaced_body) == current and spaced_body != current_body
-    spaced_entry = {'name': 'servedSpaced', 'why': 'The served description as other bytes: indented, format first, '
+    spaced_entry = {'name': 'servedSpaced', 'description': current, 'why': 'The served description as other bytes: indented, format first, '
                     'a trailing newline and "\\u0045cho" for "Echo". It parses to the same object as served, and its '
-                    'own hash is what its statement signs.', 'bodyBase64': g.b64(spaced_body),
+                    'own hash is what its statement signs. Its description object is served\'s.', 'bodyBase64': g.b64(spaced_body),
                     'sha256': sha256_hex(spaced_body)}
 
     refused_descriptions = [
@@ -331,7 +331,7 @@ def write_all():
          description([dict(current['operations'][0], operationIdentifier='Bam.Sample.AdminService+Echo, Bam.Sample')]
                      + current['operations'][1:], 'Execute')),
         ('an operation named __proto__', 'bam.js refuses names such as then, constructor and __proto__ (design: '
-         'Deferred to the stories). Other languages refuse per their IdentifierPolicy.', 'identifier',
+         'Deferred to the stories). Only bam.js must refuse it; the other languages accept it.', 'identifier',
          description(current['operations'] + [dict(current['operations'][0], name='__proto__',
                                                     operationIdentifier='Bam.Sample.SampleService+__proto__, Bam.Sample')],
                      'Execute')),
@@ -520,12 +520,12 @@ def write_all():
     refused = [missing] + refused + [seven_case, no_dot_case, padded_case]
 
     def step(signed_at, now, body, body_name, outcome, reason=None, list_name='Execute', client_list=None,
-             language='json', service=SERVICE, signer=HOST, signed_body=None):
+             language='json', service=SERVICE, signer=HOST, signed_body=None, audience=AUDIENCE):
         assert BODIES.setdefault(body_name, body) == body
         body_hash = sha256_hex(body if signed_body is None else signed_body)
         description_hash = body_hash if language == 'json' else current_hash
-        text = statement_text(AUDIENCE, service, language, list_name, body_hash, description_hash, signed_at)
-        return {'nowUnixSeconds': now, 'askedService': service, 'askedLanguage': language, 'expectedList': client_list,
+        text = statement_text(audience, service, language, list_name, body_hash, description_hash, signed_at)
+        return {'nowUnixSeconds': now, 'configuredAudience': audience, 'askedService': service, 'askedLanguage': language, 'expectedList': client_list,
                 'body': body_name, 'statement': text, 'signingKey': signer.name, 'header': header_value(text, signer),
                 'expect': outcome, 'reason': reason}
 
@@ -548,7 +548,8 @@ def write_all():
          'accepted, the result names both lists (listChange), and check 6 starts fresh for Read, so its older time '
          'is not refused.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),
-          step(NOW - 10, NOW, older_body, 'previous', 'accepted', list_name='Read')]),
+          step(NOW - 10, NOW, older_body, 'previous', 'accepted', list_name='Read'),
+          step(NOW + 10, NOW + 10, current_body, 'served', 'accepted')]),
         ('the newest time is kept', 'Accepting an older statement with the same body does not lower the remembered '
          'time: it stays at the newest. A client that keeps the last accepted time instead accepts the replay of '
          'previous at NOW - 10. Check 6.',
@@ -572,17 +573,38 @@ def write_all():
          [step(NOW + 60, NOW, older_body, 'previous', 'refused', 'signature', signer=STRANGER),
           step(NOW, NOW, current_body, 'served', 'accepted')]),
         ('a statement refused for its body hash is not remembered', 'It signs previous\'s hash at NOW + 60 but the '
-         'body received is served. Its time must not be kept, or the good statement after it, for another body, would '
-         'be refused as older.',
+         'body received is served. Its time must not be kept, or the good statement after it would '
+         'be refused as older. The good statement is servedSpaced, whose hash differs from both the one signed and the '
+         'body received in step 1, so no same-body exception can accept it.',
          [step(NOW + 60, NOW, current_body, 'served', 'refused', 'body-hash', signed_body=older_body),
-          step(NOW, NOW, older_body, 'previous', 'accepted')]),
+          step(NOW, NOW, spaced_body, 'servedSpaced', 'accepted')]),
+        ('a return to an older body is refused', 'The same-body exception compares only with the body of the newest '
+         'accepted statement. After served at NOW and previous at NOW + 60, a replay of served at NOW is refused, '
+         'though served was accepted once. Check 6.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW + 60, NOW + 60, older_body, 'previous', 'accepted'),
+          step(NOW, NOW + 60, current_body, 'served', 'refused', 'older')]),
+        ('a refused replay sent twice is refused twice', 'A statement refused as older is not remembered, so sending '
+         'it again changes nothing.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 10, NOW, older_body, 'previous', 'refused', 'older'),
+          step(NOW - 10, NOW, older_body, 'previous', 'refused', 'older')]),
+        ('a return to an earlier list uses that list\'s time', 'A change of list does not forget the times kept for '
+         'other lists: back on Execute, previous at NOW - 10 is older than Execute\'s NOW.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 10, NOW, older_body, 'previous', 'accepted', list_name='Read'),
+          step(NOW - 10, NOW, older_body, 'previous', 'refused', 'older')]),
+        ('times are remembered per audience', 'An older statement for another configured audience is judged against '
+         'that audience only.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 10, NOW, older_body, 'previous', 'accepted', audience='https://other.example.test')]),
     ]
     sequence_entries = []
     for name, why, steps in sequences:
         remembered = {}
         for entry in steps:
             got = check(entry['header'], BODIES[entry['body']],
-                        dict(expected, list=entry['expectedList'], service=entry['askedService'],
+                        dict(expected, audience=entry['configuredAudience'], list=entry['expectedList'], service=entry['askedService'],
                              language=entry['askedLanguage']), pins, entry['nowUnixSeconds'], remembered)
             assert got[:2] == (entry['expect'], entry['reason']), (name, got)
             if entry['reason'] is None:
@@ -590,7 +612,7 @@ def write_all():
                 entry['reportedList'] = got[2]
                 entry['listChange'] = got[3]
         sequence_entries.append({'name': name, 'why': why,
-                                 'client': {'configuredAudience': AUDIENCE, 'pinnedFingerprints': pins},
+                                 'client': {'pinnedFingerprints': pins},
                                  'steps': steps})
 
     g.write('client-statement.json', {
@@ -602,7 +624,7 @@ def write_all():
                        'configured with and asked for, the body it received, the header, and the outcome. reason labels '
                        'which check refuses; the labels are these vectors\' names, not wire values. Each sequence starts '
                        'with nothing remembered and runs its steps in order on one client; each step says what was asked for and '
-                       'which key signed it. A refused statement is never remembered. An accepted step gives reportedList and '
+                       'which key signed it, with the audience the client was configured with. A refused statement is never remembered. An accepted step gives reportedList and '
                        'listChange (null, or the list last accepted for that audience, service and language and the new '
                        'one, when they differ). body names an entry of bodies (base64); '
                        '"served" and "previous" are the documents of the same names in service-description.json.',
