@@ -40,7 +40,7 @@ public sealed record MemberRef
     public string? Fingerprint { get; }
 
     /// <summary>A person's account. The id is a handle today and becomes the account id when those land; its form doesn't change.</summary>
-    /// <param name="id">A handle, or a 64-hex account id.</param>
+    /// <param name="id">A handle today, or the account id from the person record once it lands. The directory checks only its form, never what it refers to.</param>
     /// <returns>The ref.</returns>
     /// <exception cref="ArgumentException">The id isn't a valid account id.</exception>
     public static MemberRef Account(string id) => Parse("account:" + id);
