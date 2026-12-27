@@ -97,7 +97,7 @@ public class NameClaimResultShould : UnitTestMenuContainer
     [UnitTest]
     public void RefuseFinishingAnUndoThatHasNotBegunRemovingWithTheHeldRow()
     {
-        When.A<NameClaimResultShould>("refuses finishing an undo still at Holding, and a write on a retired row, and pattern-matches both (bam.protocol#356)", () => this, _ =>
+        When.A<NameClaimResultShould>("refuses finishing an undo still at Holding, a write on a retired row, and the same write from a caller with no pinned key, and pattern-matches each (bam.protocol#356)", () => this, _ =>
         {
             NameClaim holding = new NameClaim("contoso", NameKind.Organization, "01jfz7y0c8k6n2q3r4s5t6v7w8", "order-1", NameClaimState.Held, Array.Empty<NameMarkEntry>(), new NameClaimUndo("undo-8", NameUndoStage.Holding, HeldAt), HeldAt);
             NameClaim retired = new NameClaim("tailspin", NameKind.Organization, "01jfz7y0c8k6n2q3r4s5t6v7wa", "order-3", NameClaimState.Retired, Array.Empty<NameMarkEntry>(), null, Marked);
@@ -107,7 +107,10 @@ public class NameClaimResultShould : UnitTestMenuContainer
             NameClaimUndo? finishUndo = finish is NameClaimResult.Refused { Current: { } current } ? current.Undo : null;
             NameClaimRefusal? releaseReason = release is NameClaimResult.Refused gone ? gone.Reason : null;
             NameClaimState? releaseState = release is NameClaimResult.Refused { Current: { } row } ? row.State : null;
-            return new UndoOutcome(finishReason, finishUndo, releaseReason, releaseState);
+            NameClaimResult keyless = new NameClaimResult.Refused(NameClaimRefusal.CallerNotAllowed, null);
+            NameClaimRefusal? keylessReason = keyless is NameClaimResult.Refused stranger ? stranger.Reason : null;
+            bool keylessSeesRow = keyless is NameClaimResult.Refused { Current: not null };
+            return new UndoOutcome(finishReason, finishUndo, releaseReason, releaseState, keylessReason, keylessSeesRow);
         })
         .TheTest
         .ShouldPass<UndoOutcome>((because, outcome) =>
@@ -115,6 +118,7 @@ public class NameClaimResultShould : UnitTestMenuContainer
             because.ItsTrue($"finishing from Holding is refused as not started ({outcome.FinishReason})", outcome.FinishReason == NameClaimRefusal.UndoRemovalNotStarted);
             because.ItsTrue("the refusal carries the held row, still at Holding, with when it was held", outcome.FinishUndo is { Stage: NameUndoStage.Holding, UndoId: "undo-8" } && outcome.FinishUndo.HeldUtc == HeldAt);
             because.ItsTrue($"a write on a retired row is refused as Retired ({outcome.ReleaseReason})", outcome.ReleaseReason == NameClaimRefusal.Retired && outcome.ReleaseState == NameClaimState.Retired);
+            because.ItsTrue($"a caller with no pinned key is refused before the retired row is looked at, and sees no row ({outcome.KeylessReason})", outcome.KeylessReason == NameClaimRefusal.CallerNotAllowed && !outcome.KeylessSeesRow);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -126,5 +130,5 @@ public class NameClaimResultShould : UnitTestMenuContainer
 
     private sealed record OwnerOutcome(bool FoundIsFound, NameClaim? FoundClaim, NameClaim Expected, bool NoClaimIsFound, bool NoClaimMatches, bool UnreachableIsFound, NameClaimRefusal? UnreachableReason, NameClaimRefusal? NotAllowedReason, bool UnreachableIsNoClaim);
 
-    private sealed record UndoOutcome(NameClaimRefusal? FinishReason, NameClaimUndo? FinishUndo, NameClaimRefusal? ReleaseReason, NameClaimState? ReleaseState);
+    private sealed record UndoOutcome(NameClaimRefusal? FinishReason, NameClaimUndo? FinishUndo, NameClaimRefusal? ReleaseReason, NameClaimState? ReleaseState, NameClaimRefusal? KeylessReason, bool KeylessSeesRow);
 }

@@ -26,8 +26,10 @@ namespace Bam.Protocol.Claims;
 /// 26-character ULID) or is already used by another holder, past or present, of this name or any other. The only
 /// sharing allowed is between an organization and its own brands, which are claimed with the organization's
 /// TenantId.</para>
-/// <para>Every write on a row in <see cref="NameClaimState.Retired"/> gives <see cref="NameClaimRefusal.Retired"/>,
-/// whatever tenant, order or undo it names, before any other condition is checked.</para>
+/// <para>Once the caller is allowed to make the call, every write on a row in <see cref="NameClaimState.Retired"/>
+/// gives <see cref="NameClaimRefusal.Retired"/>, whatever tenant, order or undo it names, before any other condition
+/// of the row is checked. A caller that isn't allowed gets <see cref="NameClaimRefusal.CallerNotAllowed"/> with a null
+/// <see cref="NameClaimResult.Refused.Current"/> first, so a retired row tells it nothing.</para>
 /// </remarks>
 public interface INameClaims
 {

@@ -13,8 +13,9 @@ public enum NameClaimRefusal
     Reserved,
 
     /// <summary>The name is retired and may never be claimed again: <see cref="INameClaims.ClaimAsync"/> on a retired
-    /// handle, and every write on a row in <see cref="NameClaimState.Retired"/>, whatever tenant, order or undo it
-    /// names.</summary>
+    /// handle and, once the caller is allowed to make the call, every write on a row in
+    /// <see cref="NameClaimState.Retired"/>, whatever tenant, order or undo it names, before any other condition of the
+    /// row is checked. A caller that isn't allowed gets <see cref="CallerNotAllowed"/> instead.</summary>
     Retired,
 
     /// <summary>An existing organization already holds the name.</summary>
