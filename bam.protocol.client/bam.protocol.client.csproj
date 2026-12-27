@@ -20,6 +20,7 @@
       <ProjectReference Include="..\bam.protocol.data\bam.protocol.data.csproj" />
       <ProjectReference Include="..\bam.protocol.server\bam.protocol.server.csproj" />
       <ProjectReference Include="..\bam.protocol\bam.protocol.csproj" />
+      <ProjectReference Include="..\bam.protocol.oauth\bam.protocol.oauth.csproj" />
     </ItemGroup>
 
     <ItemGroup>

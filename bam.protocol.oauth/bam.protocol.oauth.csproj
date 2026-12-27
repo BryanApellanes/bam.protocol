@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!--
+      The OAuth and DPoP client (Bam.Protocol.Client.Oauth) and the JOSE types it signs with (Bam.Protocol: DPoP proofs,
+      JWKs, compact JWS; the proof verifier stays in bam.protocol, with the nonce store it claims from). It references bam.encryption and bam.protocol.accounts only, plus BouncyCastle, so a phone app
+      can sign in without bam.protocol's server, data and storage layers (bam.protocol#346). bam.protocol and
+      bam.protocol.client reference this project, so their consumers see the same types in the same namespaces.
+    -->
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <RootNamespace>Bam.Protocol</RootNamespace>
+        <Authors>Bryan Apellanes</Authors>
+        <Company>Three Headz</Company>
+        <Description>Bam Framework OAuth and DPoP client</Description>
+        <PackageVersion>3.0.0</PackageVersion>
+        <NoPackageAnalysis>true</NoPackageAnalysis>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <ProjectReference Include="..\..\bam.encryption\bam.encryption\bam.encryption.csproj" />
+      <ProjectReference Include="..\bam.protocol.accounts\bam.protocol.accounts.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <!-- The DPoP proof types use BouncyCastle's EC types. The version matches bam.encryption's. -->
+      <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    </ItemGroup>
+
+</Project>

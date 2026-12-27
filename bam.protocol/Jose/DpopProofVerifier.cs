@@ -16,7 +16,7 @@ public sealed class DpopProofVerifier
     /// <summary>
     /// The <c>typ</c> a DPoP proof's header must carry.
     /// </summary>
-    public const string ProofType = "dpop+jwt";
+    public const string ProofType = DpopProofText.ProofType;
 
     /// <summary>
     /// The prefix of the nonce-store scope a DPoP <c>jti</c> is claimed under; the key's thumbprint follows it.
@@ -169,13 +169,7 @@ public sealed class DpopProofVerifier
     /// turn into <c>?</c> and so give two tokens one hash.</exception>
     public static string AccessTokenHash(string accessToken)
     {
-        ArgumentNullException.ThrowIfNull(accessToken);
-        if (!IsPrintableAscii(accessToken))
-        {
-            throw new ArgumentException("An access token must be printable ASCII.", nameof(accessToken));
-        }
-
-        return AccountKeyText.Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(accessToken)));
+        return DpopProofText.AccessTokenHash(accessToken);
     }
 
     /// <summary>
@@ -205,15 +199,7 @@ public sealed class DpopProofVerifier
     /// </summary>
     private static bool IsPrintableAscii(string value)
     {
-        foreach (char c in value)
-        {
-            if (c < '!' || c > '~')
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return DpopProofText.IsPrintableAscii(value);
     }
 
     private static bool FixedTimeEquals(string left, string right)
