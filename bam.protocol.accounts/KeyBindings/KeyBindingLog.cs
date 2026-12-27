@@ -76,13 +76,20 @@ public sealed class KeyBindingLog
 
         foreach (UnbindReceipt receipt in receipts)
         {
-            if (IsWellFormed(receipt))
+            if (!IsWellFormed(receipt))
             {
-                StoreReceipt(set, receipt);
+                set.Unread(Refused(KeyBindingRefusal.Malformed, null, "A receipt isn't well formed."));
+            }
+            else if (!set.Entries.TryGetValue(receipt.UnbindHash, out SignedKeyBindingEntry? unbind) || unbind.Entry.Op != KeyBindingOp.Unbind
+                || unbind.Entry.AccountId != receipt.AccountId || unbind.Entry.Level != receipt.Level)
+            {
+                // Only a receipt for a held unbind of the same account and level is kept, so receipts for something else
+                // can't take the cap's places and push out the real one.
+                set.Unread(Refused(KeyBindingRefusal.Malformed, receipt.UnbindHash, "A receipt doesn't match a held unbind's account and level."));
             }
             else
             {
-                set.Unread(Refused(KeyBindingRefusal.Malformed, null, "A receipt isn't well formed."));
+                StoreReceipt(set, receipt);
             }
         }
 
@@ -290,6 +297,14 @@ public sealed class KeyBindingLog
             }
         }
 
+        // A copied origin that shares its nonce with exactly one held origin is stored even at a limit: holding both is
+        // what lets rule 3 void a replayed proof. A second such copy finds two held and meets the limits as usual.
+        if (source == KeyBindingSource.Copy && entry.Replaces is null
+            && set.Entries.Values.Count(held => held.Entry.Op == KeyBindingOp.Bind && held.Entry.Replaces is null && held.Entry.Nonce == entry.Nonce) == 1)
+        {
+            return null;
+        }
+
         if (Counted(set, chain) >= _limits.MaximumEntries - _limits.UnbindReserve)
         {
             return Refused(KeyBindingRefusal.LogFull, signed.Hash, "The log is nearly full; binds are refused before unbinds.");
@@ -370,7 +385,11 @@ public sealed class KeyBindingLog
             NeedsReceipt = signed.Entry.Op == KeyBindingOp.Unbind && set.ReceiptsFor(signed.Hash).Count == 0,
         };
 
-    private static bool IsWellFormed(UnbindReceipt? receipt) => receipt is not null && receipt.Signature is not null && receipt.Payload().Succeeded;
+    /// <summary>The longest strict DER ECDSA P-256 signature: 72 bytes.</summary>
+    private const int MaximumReceiptSignatureLength = 72;
+
+    private static bool IsWellFormed(UnbindReceipt? receipt)
+        => receipt is not null && receipt.Signature is not null && receipt.Signature.Length <= MaximumReceiptSignatureLength && receipt.Payload().Succeeded;
 
     private void StoreReceipt(KeyBindingSet set, UnbindReceipt receipt)
     {

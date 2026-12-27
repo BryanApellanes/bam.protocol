@@ -217,6 +217,100 @@ public class KeyBindingPublisherShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void StoreTheCopiedOriginThatVoidsAReplayEvenAtALimit()
+    {
+        When.A<KeyBindingPublisherShould>("fills the repository's per-device and per-log limits with a replay among them, then syncs the real origin",
+            () => this,
+            _ =>
+            {
+                using KeyBindingFamily family = new KeyBindingFamily();
+                ReplayAtLimit device = Replay(family, new KeyBindingLimits { MaximumBindsPerDevice = 3 }, family.Phone);
+                ReplayAtLimit log = Replay(family, new KeyBindingLimits { MaximumEntries = 6, UnbindReserve = 2 }, family.Tablet);
+                return new LimitReplayOutcome(device.Full, device.OriginCopied, device.ReplayStatus, device.ThirdCopied, log.Full, log.OriginCopied, log.ReplayStatus, log.ThirdCopied);
+            })
+            .TheTest
+            .ShouldPass<LimitReplayOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the repository is at its device limit ({outcome.DeviceFull})", outcome.DeviceFull == "DeviceFull");
+                because.ItsTrue($"the real origin is still stored, so the replay is void ({outcome.DeviceOriginCopied}, {outcome.DeviceReplay})", outcome.DeviceOriginCopied == "Accepted" && outcome.DeviceReplay == "ProofInvalid");
+                because.ItsTrue($"a third origin with the nonce meets the limit as usual ({outcome.DeviceThird})", outcome.DeviceThird == "DeviceFull");
+                because.ItsTrue($"the same at the log limit ({outcome.LogFull}, {outcome.LogOriginCopied}, {outcome.LogReplay}, {outcome.LogThird})",
+                    outcome.LogFull == "LogFull" && outcome.LogOriginCopied == "Accepted" && outcome.LogReplay == "ProofInvalid" && outcome.LogThird == "LogFull");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepOnlyReceiptsThatMatchTheirUnbind()
+    {
+        When.A<KeyBindingPublisherShould>("reads four receipts naming the unbind under another account ahead of the real one, and one with an oversized signature",
+            () => this,
+            _ =>
+            {
+                using KeyBindingFamily family = new KeyBindingFamily();
+                using TestDevice branchOnly = new TestDevice("branch phone");
+                using TestPublisher publisher = new TestPublisher();
+                KeyBindingLog log = family.Log();
+                byte[] key = KeyBindingFamily.SshKey("a");
+                byte[] bind = family.Bind(family.Tablet, key);
+                byte[] unbind = family.Unbind(branchOnly, key);
+                UnbindReceipt real = publisher.Receipt(family, unbind);
+                List<UnbindReceipt> receipts = new List<UnbindReceipt>();
+                for (int index = 0; index < 4; index++)
+                {
+                    receipts.Add(real with { AccountId = Convert.ToHexStringLower(SHA256.HashData(new byte[] { (byte)index })) });
+                }
+
+                receipts.Add(real with { Signature = new byte[73] });
+                receipts.Add(real);
+                KeyBindingSet read = log.Read(new[] { bind, unbind }, receipts);
+                return new MatchOutcome(read.Unreadable.Count, read.ReceiptsFor(KeyBindingFamily.Hash(unbind)).Count, read.UnbindsWithoutReceipt.Count,
+                    log.Verify(read, family.State()).StatusOf(KeyBindingFamily.Hash(bind)).ToString()!);
+            })
+            .TheTest
+            .ShouldPass<MatchOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the four mismatched receipts and the oversized one are set aside ({outcome.Unreadable})", outcome.Unreadable == 5);
+                because.ItsTrue($"the real one is kept ({outcome.Kept}, {outcome.Owed})", outcome.Kept == 1 && outcome.Owed == 0);
+                because.ItsTrue($"so the unbind still revokes the key ({outcome.Status})", outcome.Status == "Revoked");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static ReplayAtLimit Replay(KeyBindingFamily family, KeyBindingLimits limits, TestDevice filler)
+    {
+        KeyBindingLog log = family.Log(limits);
+        KeyBindingSet whoiam = new KeyBindingSet();
+        KeyBindingSet repository = new KeyBindingSet();
+        byte[] key = KeyBindingFamily.SshKey("replayed");
+        string nonce = "limit-nonce-" + family.NextNonce();
+        byte[] origin = family.Bind(family.Phone, key, nonce: nonce);
+        log.Accept(whoiam, origin, family.State(), KeyBindingSource.Push);
+        byte[] unbind = family.Unbind(family.Laptop, key);
+        log.Accept(whoiam, unbind, family.State(), KeyBindingSource.Push);
+        byte[] replay = family.Bind(family.Phone, key, new[] { KeyBindingFamily.Hash(unbind) }, nonce);
+        log.Accept(repository, replay, family.State(), KeyBindingSource.Push);
+        string full = "None";
+        for (int index = 0; index < 8 && full == "None"; index++)
+        {
+            full = log.Accept(repository, family.Bind(filler, KeyBindingFamily.SshKey(filler.Fingerprint + index)), family.State(), KeyBindingSource.Push).Refusal.ToString();
+        }
+
+        string originCopied = log.Accept(repository, origin, family.State(), KeyBindingSource.Copy).Outcome.ToString();
+        log.Accept(repository, unbind, family.State(), KeyBindingSource.Copy);
+        string third = log.Accept(repository, family.Bind(family.Phone, KeyBindingFamily.SshKey("third"), nonce: nonce), family.State(), KeyBindingSource.Copy).Refusal.ToString();
+        return new ReplayAtLimit(full, originCopied, log.Verify(repository, family.State()).StatusOf(KeyBindingFamily.Hash(replay)).ToString()!, third);
+    }
+
+    private sealed record ReplayAtLimit(string Full, string OriginCopied, string ReplayStatus, string ThirdCopied);
+
+    private sealed record LimitReplayOutcome(string DeviceFull, string DeviceOriginCopied, string DeviceReplay, string DeviceThird, string LogFull, string LogOriginCopied, string LogReplay, string LogThird);
+
+    private sealed record MatchOutcome(int Unreadable, int Kept, int Owed, string Status);
+
     private sealed class ThrowingProof : IPossessionProofVerifier
     {
         public KeyBindingKind Kind => KeyBindingKind.Ssh;

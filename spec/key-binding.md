@@ -67,7 +67,8 @@ still honours its unbind, with a warning.
   Hardware (or StrongBox). Software keys can neither bind nor unbind.
 - Prod binds wait for device attestation (bam.maui#116).
 - An origin bind needs a proof that verifies. A **pushed** origin also needs a nonce no other origin
-  carries. A **copied** origin is stored even when its nonce is taken, so the publisher holds both
+  carries. A **copied** origin is stored even when its nonce is taken by exactly one held origin,
+  and even at a limit, so the publisher holds both
   and a reader voids both (rule 3); otherwise an old proof replayed at the publisher that lacked the
   original could stay live there. A re-signed bind must name a bind the publisher holds and carry
   exactly its key, proof and `acknowledges`.
@@ -88,8 +89,9 @@ still honours its unbind, with a warning.
   unbind; past that, a receipt that verifies replaces one that doesn't, and any other is dropped.
 - A publisher stores where each entry came from (`StoredKeyBindingEntry`) and reloads with it, so
   the copied-unbind cap holds across a restart.
-- A reader sets aside an envelope that doesn't open, or a receipt that isn't well formed, and judges
-  the rest. A possession proof verifier returns false for a bad proof; if one throws, the proof
+- A reader sets aside an envelope that doesn't open, a receipt that isn't well formed (including a
+  signature over 72 bytes), and a receipt that doesn't match a held unbind's account and level, and
+  judges the rest. A possession proof verifier returns false for a bad proof; if one throws, the proof
   counts as invalid.
 
 ## Which binds are live
