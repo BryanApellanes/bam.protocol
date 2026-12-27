@@ -21,7 +21,7 @@ public class BamServerStartShould : UnitTestMenuContainer
             () => new BamServer(options),
             (server) =>
             {
-                TcpListener blocker = new TcpListener(IPAddress.Any, options.TcpPort);
+                TcpListener blocker = new TcpListener(IPAddress.Loopback, options.TcpPort);
                 blocker.Start();
                 try
                 {
@@ -35,7 +35,7 @@ public class BamServerStartShould : UnitTestMenuContainer
         .TheTest
         .ShouldPass<StartOutcome>((because, outcome) =>
         {
-            AssertFailedStart(because, outcome, $"TCP {IPAddress.Any}:{options.TcpPort}");
+            AssertFailedStart(because, outcome, $"TCP {IPAddress.Loopback}:{options.TcpPort}");
             because.ItsTrue("the HTTP listener that had bound is closed", outcome.HttpPrefixFree);
             because.ItsTrue("and so is the UDP port, which was never bound", outcome.UdpPortFree);
         })
@@ -82,13 +82,13 @@ public class BamServerStartShould : UnitTestMenuContainer
             () => new BamServer(options),
             (server) =>
             {
-                using UdpClient blocker = new UdpClient(new IPEndPoint(IPAddress.Any, options.UdpPort));
+                using UdpClient blocker = new UdpClient(new IPEndPoint(IPAddress.Loopback, options.UdpPort));
                 return StartAndObserve(server, options);
             })
         .TheTest
         .ShouldPass<StartOutcome>((because, outcome) =>
         {
-            AssertFailedStart(because, outcome, $"UDP {IPAddress.Any}:{options.UdpPort}");
+            AssertFailedStart(because, outcome, $"UDP {IPAddress.Loopback}:{options.UdpPort}");
             because.ItsTrue("the TCP listener that had bound is closed", outcome.TcpPortFree);
             because.ItsTrue("and so is the HTTP listener", outcome.HttpPrefixFree);
         })
@@ -326,7 +326,7 @@ public class BamServerStartShould : UnitTestMenuContainer
     {
         try
         {
-            TcpListener probe = new TcpListener(IPAddress.Any, port);
+            TcpListener probe = new TcpListener(IPAddress.Loopback, port);
             probe.Start();
             probe.Stop();
             return true;
@@ -341,7 +341,7 @@ public class BamServerStartShould : UnitTestMenuContainer
     {
         try
         {
-            using UdpClient probe = new UdpClient(new IPEndPoint(IPAddress.Any, port));
+            using UdpClient probe = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
             return true;
         }
         catch (SocketException)
