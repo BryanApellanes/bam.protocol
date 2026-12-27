@@ -134,6 +134,14 @@ C# stories either keep it or change these files:
   first accepted case has one), unlike the account key chain, which requires a low S.
 - **Statement parsing**: exactly eight lines, no `\r`, no trailing newline; `signed at` has no
   leading zero; any other first line is refused as a wrong version.
+- **Where the verifying key comes from.** A client gets the public key for a pinned fingerprint
+  from `GET /actor/server-key` ([sealed-frames](../sealed-frames.md) §1): `publicKey` is base64url of
+  the named-curve, uncompressed SubjectPublicKeyInfo, and its fingerprint is the lower-case hex
+  SHA-256 of that SPKI. The client computes the fingerprint of the fetched key and checks it against
+  its pins before it verifies a statement, and never trusts the published `fingerprint` field. The
+  design reuses the endpoint but doesn't say the client fetches from it. No new vector: each key in
+  `client-statement.json` gives `spkiBase64url` (the `publicKey` form) with its `fingerprint`, and
+  `keys.json` pins the fingerprint rule across encodings.
 - **Limits**: "no more than five minutes ahead" is inclusive (`now + 300` is accepted); check 6's
   "not older than" accepts an equal time, even for another body.
 - **The remembered time is the newest accepted**, kept per audience, service, language and list.
