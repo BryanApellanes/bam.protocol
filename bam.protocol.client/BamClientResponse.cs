@@ -10,6 +10,17 @@ public class BamClientResponse : IBamClientResponse
         this.Body = this.Content;
     }
 
+    /// <summary>
+    /// Wraps an answer whose body is not used, giving <paramref name="content"/> as both content and body. The client
+    /// uses it for a refused redirect: the status and headers are the answer's, the content is the refusal.
+    /// </summary>
+    internal BamClientResponse(HttpResponseMessage responseMessage, string content)
+    {
+        this.ResponseMessage = responseMessage;
+        this.Content = content;
+        this.Body = content;
+    }
+
     public BamClientResponse(string content)
     {
         this.Content = content;

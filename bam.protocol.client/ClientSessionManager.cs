@@ -17,7 +17,10 @@ public class ClientSessionManager : IClientSessionManager
 
     public async Task<StartSessionResponse> StartSessionAsync(StartSessionRequest request)
     {
-        string url = $"http://{HostBinding.HostName}:{HostBinding.Port}{BamSessionPaths.Create}";
+        // The scheme follows HostBinding.Ssl, as the client's other HTTP calls do. HostBinding.ToString() isn't used:
+        // BamHostBinding overrides it with a bam:// address.
+        string scheme = HostBinding.Ssl ? "https" : "http";
+        string url = $"{scheme}://{HostBinding.HostName}:{HostBinding.Port}{BamSessionPaths.Create}";
         string json = System.Text.Json.JsonSerializer.Serialize(new
         {
             ClientPublicKey = request.ClientPublicKey?.Pem
@@ -25,6 +28,12 @@ public class ClientSessionManager : IClientSessionManager
         StringContent content = new StringContent(json, Encoding.UTF8, "application/json");
 
         HttpResponseMessage httpResponse = await HttpClient.PostAsync(url, content);
+        if (RedirectRefusal.IsRedirect(httpResponse))
+        {
+            // A client that doesn't follow redirects hands the 3xx back; it is refused, never parsed as a session.
+            throw new BamProtocolException(RedirectRefusal.Describe(httpResponse));
+        }
+
         string responseJson = await httpResponse.Content.ReadAsStringAsync();
 
         var doc = System.Text.Json.JsonDocument.Parse(responseJson);

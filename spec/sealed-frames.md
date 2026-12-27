@@ -57,6 +57,11 @@ No authentication.
 - `next` is present only while the host is about to change keys. The host signs tokens and
   transcripts with `current` only, never with `next`; once `next` has been published for a while it
   becomes `current`.
+- **One exception: unbind receipts** (`BAM-KEYBIND-RECEIPT-1`, bam.protocol#338). They are neither
+  tokens nor transcripts. Before `next` becomes `current`, a publisher re-issues a receipt for every
+  unbind it stores, its own and copied ones, signed with `next`, so receipts outlive the key change.
+  A reader that can't verify a receipt still honours its unbind, with a warning: a receipt can only
+  take access away.
 - The host key is the token-signing key, not a key of its own for sessions. Tokens and transcripts
   are signed through one signer that holds the private key; session code asks it to sign and never
   holds the key. Changing the host key ends every open session, and a client that pins re-pins.

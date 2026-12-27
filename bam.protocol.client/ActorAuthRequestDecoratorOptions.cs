@@ -59,7 +59,8 @@ public sealed class ActorAuthRequestDecoratorOptions
     /// A client given here must not follow redirects either (<c>HttpClientHandler.AllowAutoRedirect = false</c>):
     /// a 307 or 308 from the token endpoint would resend the signed client token to another origin. A redirect
     /// that reaches this class is refused. The same holds for the <c>HttpClient</c> of the <c>BamClient</c> the
-    /// decorator is attached to, whose requests carry the server token and the request proof.
+    /// decorator is attached to, whose requests carry the server token and the request proof: the one a
+    /// <c>BamClient</c> makes for itself doesn't follow redirects (bam.protocol#136), and one set on it is used as given.
     /// </remarks>
     public HttpClient? TokenClient { get; set; }
 }
