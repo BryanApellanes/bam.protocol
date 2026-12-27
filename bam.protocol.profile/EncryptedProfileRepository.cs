@@ -127,13 +127,20 @@ public class EncryptedProfileRepository : IProfileRepository
     /// <see cref="PersonData.Email"/>, clears the stored value. With more than one row for the handle, the row
     /// <see cref="FindPersonByHandle"/> chooses is the one written over.
     /// </para>
+    /// <para>
+    /// The stored person is looked up with a strict read, so a person row that can't be read in full is refused rather
+    /// than taken for no person, or for a person with no id; and a failed write throws rather than return an id that
+    /// wasn't stored (bam.data.objects#11, #39).
+    /// </para>
     /// </summary>
+    /// <exception cref="UnreadableObjectDataException">A stored person row can't be read in full; nothing is written.</exception>
+    /// <exception cref="ObjectDataWriteException">The write didn't complete.</exception>
     public PersonData SavePerson(PersonData personData)
     {
         ArgumentNullException.ThrowIfNull(personData);
         lock (AccountIdSync)
         {
-            PersonData? stored = string.IsNullOrEmpty(personData.Handle) ? null : FindPersonByHandle(personData.Handle);
+            PersonData? stored = string.IsNullOrEmpty(personData.Handle) ? null : FindPersonByHandleStrictly(personData.Handle);
             if (stored == null)
             {
                 personData.AccountId = NewUnusedAccountId();
@@ -167,7 +174,9 @@ public class EncryptedProfileRepository : IProfileRepository
 
         lock (AccountIdSync)
         {
-            PersonData? person = FindPersonByHandle(handle);
+            // Strict, so a stored id that can't be read is refused, not replaced by a new one (bam.data.objects#39); and
+            // Update throws when the write fails, so an id is returned only once it's stored (bam.data.objects#11).
+            PersonData? person = FindPersonByHandleStrictly(handle);
             if (person == null)
             {
                 return null;
@@ -208,6 +217,15 @@ public class EncryptedProfileRepository : IProfileRepository
     public PersonData FindPersonByHandle(string handle)
     {
         return ChoosePerson(Repository.Query<PersonData>(p => p.Handle == handle))!;
+    }
+
+    // The same choice as FindPersonByHandle over a strict scan, which throws when any stored person can't be read in
+    // full (bam.data.objects#39) instead of leaving it out or returning its unreadable property as null. A row that
+    // can't be read can't be told apart from one with this handle, so one damaged person row refuses every save and
+    // every first assignment until it's repaired: it fails closed, never with a second id.
+    private PersonData? FindPersonByHandleStrictly(string handle)
+    {
+        return ChoosePerson(Repository.QueryStrict<PersonData>(p => p.Handle == handle));
     }
 
     /// <summary>

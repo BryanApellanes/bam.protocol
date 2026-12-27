@@ -1,5 +1,5 @@
 using System.Text.RegularExpressions;
-using Bam.Data;
+using Bam.Data.Dynamic.Objects;
 using Bam.Data.Objects;
 using Bam.Protocol.Access;
 using Bam.Protocol.Data;
@@ -8,6 +8,7 @@ using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Data.Retired;
 using Bam.Protocol.Profile;
 using Bam.Protocol.Profile.Registration;
+using Bam.Storage;
 using Bam.Test;
 using Newtonsoft.Json;
 
@@ -357,14 +358,206 @@ public class AccountIdShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void ThrowAndStoreNoIdWhenAssigningOneFailsToWrite()
+    {
+        FailingWriter? writer = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(ThrowAndStoreNoIdWhenAssigningOneFailsToWrite), parts =>
+        {
+            writer = new FailingWriter(parts.Writer, typeof(PersonData));
+            return (parts with { Writer = writer }).Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<EncryptedProfileRepository>("plants carol with no account id, assigns one twice while person writes fail, then once they work",
+            () => profiles,
+            (repository) =>
+            {
+                store.Create(new PersonData { Handle = "carol", Name = "Carol", FirstName = "Carol", LastName = "Existing" });
+
+                writer!.Failing = true;
+                WriteAttempt first = TryEnsure(repository, "carol");
+                WriteAttempt second = TryEnsure(repository, "carol");
+                string? storedWhileFailing = store.Query<PersonData>(p => p.Handle == "carol").FirstOrDefault()?.AccountId;
+                int failedWrites = writer.Failed;
+
+                writer.Failing = false;
+                string? recovered = repository.EnsureAccountId("carol");
+                List<PersonData> rows = store.RetrieveAll<PersonData>().Where(p => p.Handle == "carol").ToList();
+                return new FailedAssignOutcome(first, second, failedWrites, storedWhileFailing, recovered, rows.Count, rows.FirstOrDefault()?.AccountId);
+            })
+        .TheTest
+        .ShouldPass<FailedAssignOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the fault fired on both attempts ({outcome.FailedWrites} failed writes)", outcome.FailedWrites == 2);
+            because.ItsTrue($"the first attempt threw and returned no id ({outcome.First.Returned})", outcome.First.Threw && outcome.First.Returned == null);
+            because.ItsTrue($"the second attempt threw and returned no id ({outcome.Second.Returned})", outcome.Second.Threw && outcome.Second.Returned == null);
+            because.ItsTrue($"no id was stored while writes failed ({outcome.StoredWhileFailing})", outcome.StoredWhileFailing == null);
+            because.ItsTrue($"once writes work, an id is assigned ({outcome.Recovered})", AccountIds.IsAccountId(outcome.Recovered));
+            because.ItsTrue($"the stored id is the one returned ({outcome.Stored})", outcome.Stored == outcome.Recovered);
+            because.ItsTrue($"carol is still one row ({outcome.Rows})", outcome.Rows == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepThePersonWhenRetiringTheirIdFailsToWrite()
+    {
+        FailingWriter? writer = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(KeepThePersonWhenRetiringTheirIdFailsToWrite), parts =>
+        {
+            writer = new FailingWriter(parts.Writer, typeof(RetiredAccountIdData));
+            return (parts with { Writer = writer }).Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<EncryptedProfileRepository>("saves dave, deletes him while retired-id writes fail, then deletes him once they work",
+            () => profiles,
+            (repository) =>
+            {
+                string? id = repository.SavePerson(new PersonData { Handle = "dave", Name = "Dave", FirstName = "Dave", LastName = "Kept" }).AccountId;
+
+                writer!.Failing = true;
+                bool threw = false;
+                try
+                {
+                    repository.DeletePerson("dave");
+                }
+                catch (ObjectDataWriteException)
+                {
+                    threw = true;
+                }
+                PersonData? keptPerson = repository.FindPersonByHandle("dave");
+                bool retiredWhileFailing = store.RetrieveAll<RetiredAccountIdData>().Any(r => r.AccountId == id);
+
+                writer.Failing = false;
+                int deleted = repository.DeletePerson("dave");
+                return new FailedRetireOutcome(id, threw, writer.Failed, keptPerson?.AccountId, retiredWhileFailing, deleted,
+                    repository.FindPersonByHandle("dave") == null, store.RetrieveAll<RetiredAccountIdData>().Any(r => r.AccountId == id));
+            })
+        .TheTest
+        .ShouldPass<FailedRetireOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"dave had an id ({outcome.Id})", AccountIds.IsAccountId(outcome.Id));
+            because.ItsTrue($"the fault fired ({outcome.FailedWrites} failed writes)", outcome.FailedWrites == 1);
+            because.ItsTrue("the delete threw", outcome.Threw);
+            because.ItsTrue($"dave is still there with his id ({outcome.KeptId})", outcome.KeptId == outcome.Id);
+            because.ItsTrue("his id wasn't recorded as retired", !outcome.RetiredWhileFailing);
+            because.ItsTrue($"once writes work, the delete removes him ({outcome.Deleted})", outcome.Deleted == 1 && outcome.GoneAfter);
+            because.ItsTrue("and retires his id", outcome.RetiredAfter);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAndOverwriteNothingWhileTheStoredIdIsLocked()
+    {
+        StoredIdShouldBeRefused(nameof(RefuseAndOverwriteNothingWhileTheStoredIdIsLocked), "locked", path => new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+    }
+
+    [UnitTest]
+    public void RefuseAndOverwriteNothingWhileTheStoredIdIsEmpty()
+    {
+        StoredIdShouldBeRefused(nameof(RefuseAndOverwriteNothingWhileTheStoredIdIsEmpty), "emptied", path => new EmptiedFile(path));
+    }
+
+    private static void StoredIdShouldBeRefused(string testName, string fault, Func<string, IDisposable> damage)
+    {
+        ObjectDataStoreParts? storeParts = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(testName, parts =>
+        {
+            storeParts = parts;
+            return parts.Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<EncryptedProfileRepository>($"saves alice, then calls EnsureAccountId and SavePerson while her stored account id is {fault}, then again once it's readable",
+            () => profiles,
+            (repository) =>
+            {
+                string? original = repository.SavePerson(new PersonData { Handle = "alice", Name = "Alice", FirstName = "Alice", LastName = "First" }).AccountId;
+                string valuePath = AccountIdValuePath(storeParts!, repository.FindPersonByHandle("alice"));
+
+                string? ensureRefusal;
+                string? saveRefusal;
+                using (damage(valuePath))
+                {
+                    ensureRefusal = Refusal(() => repository.EnsureAccountId("alice"));
+                    saveRefusal = Refusal(() => repository.SavePerson(new PersonData { Handle = "alice", Name = "Alice", FirstName = "Alice", LastName = "Overwritten" }));
+                }
+
+                List<PersonData> rows = store.RetrieveAll<PersonData>().Where(p => p.Handle == "alice").ToList();
+                return new UnreadableIdOutcome(original, ensureRefusal, saveRefusal, rows.Count, rows.FirstOrDefault()?.AccountId, rows.FirstOrDefault()?.LastName,
+                    repository.EnsureAccountId("alice"), store.RetrieveAll<RetiredAccountIdData>().Count());
+            })
+        .TheTest
+        .ShouldPass<UnreadableIdOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"alice was given an id ({outcome.Original})", AccountIds.IsAccountId(outcome.Original));
+            because.ItsTrue($"EnsureAccountId refused the {fault} id ({outcome.EnsureRefusal})", outcome.EnsureRefusal == nameof(UnreadableObjectDataException));
+            because.ItsTrue($"SavePerson refused the {fault} id ({outcome.SaveRefusal})", outcome.SaveRefusal == nameof(UnreadableObjectDataException));
+            because.ItsTrue($"alice is still one row ({outcome.Rows})", outcome.Rows == 1);
+            because.ItsTrue($"her stored id is unchanged ({outcome.StoredId})", outcome.StoredId == outcome.Original);
+            because.ItsTrue($"the refused save wrote nothing ({outcome.LastName})", outcome.LastName == "First");
+            because.ItsTrue($"once readable, EnsureAccountId returns the original id ({outcome.Readable})", outcome.Readable == outcome.Original);
+            because.ItsTrue($"no id was retired ({outcome.Retired})", outcome.Retired == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    // The file holding a person's stored AccountId value, found the way the store finds it: the property's latest
+    // revision pointer names the value's hash, and the raw storage slot for that hash holds it.
+    private static string AccountIdValuePath(ObjectDataStoreParts parts, PersonData person)
+    {
+        IPropertyDescriptor accountId = new PropertyDescriptor
+        {
+            ObjectDataKey = parts.Factory.GetObjectData(person).GetObjectKey(),
+            PropertyName = nameof(PersonData.AccountId),
+            PropertyType = typeof(string)
+        };
+        string pointer = parts.StorageManager.GetLatestPropertyStorageRevisionSlot(accountId).FullName!;
+        string hash = File.ReadAllText(pointer).Trim();
+        FsSlottedStorage raw = (FsSlottedStorage)parts.StorageManager.GetRawStorage();
+        return raw.GetHashHexStringStorageSlot(hash).FullName!;
+    }
+
+    // The name of the exception an action threw, or null when it threw none.
+    private static string? Refusal(Action action)
+    {
+        try
+        {
+            action();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name;
+        }
+    }
+
+    private static WriteAttempt TryEnsure(EncryptedProfileRepository repository, string handle)
+    {
+        try
+        {
+            return new WriteAttempt(false, repository.EnsureAccountId(handle));
+        }
+        catch (ObjectDataWriteException)
+        {
+            return new WriteAttempt(true, null);
+        }
+    }
+
     private static PickOutcome PickRows(PickConfiguration configuration)
     {
         // The store's own listing order comes from the file system and differs between platforms, so the test sets it:
-        // rows are listed by Uuid, ascending or descending, which puts each handle's other row first.
+        // the indexer lists keys in ascending or descending order, which puts each handle's other row first. Lenient and
+        // strict reads both list through it.
         string name = $"{nameof(ChooseTheSameRowForAHandleWhateverOrderTheRowsAreStoredOrListedIn)}-{(configuration.EarlyStoredFirst ? "early" : "late")}-{(configuration.ListedDescending ? "descending" : "ascending")}";
-        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(name, deleter => deleter,
-            (factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator) =>
-                new UuidOrderedListingRepository(configuration.ListedDescending, factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator));
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(name,
+            parts => (parts with { Indexer = new OrderedKeysIndexer(parts.Indexer, configuration.ListedDescending) }).Build());
         EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
         DateTime created = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         string heldId = AccountIds.New();
@@ -395,7 +588,7 @@ public class AccountIdShould : UnitTestMenuContainer
         bool savedOverEarly = afterSave.Any(p => p.Uuid == early.Uuid && p.LastName == "Saved" && p.AccountId == ensured);
         bool lateUntouched = afterSave.Any(p => p.Uuid == late.Uuid && p.LastName == "Late" && string.IsNullOrEmpty(p.AccountId));
 
-        string configurationName = $"stored {(configuration.EarlyStoredFirst ? "early first" : "late first")}, listed by uuid {(configuration.ListedDescending ? "descending" : "ascending")}";
+        string configurationName = $"stored {(configuration.EarlyStoredFirst ? "early first" : "late first")}, keys listed {(configuration.ListedDescending ? "descending" : "ascending")}";
         return new PickOutcome(configurationName, firstListed, afterEnsure.Count, dupFound, ensuredOnEarly, lateStillWithout, savedOverEarly, lateUntouched,
             profiles.FindPersonByHandle("tie")?.LastName, profiles.FindPersonByHandle("held")?.LastName, profiles.EnsureAccountId("held") == heldId);
     }
@@ -448,30 +641,112 @@ public class AccountIdShould : UnitTestMenuContainer
 
     private sealed record AgentHandleRefusalOutcome(bool LowerRefused, bool UpperRefused, bool NothingSaved, string OrdinaryHandle);
 
+    private sealed record WriteAttempt(bool Threw, string? Returned);
+
+    private sealed record FailedAssignOutcome(WriteAttempt First, WriteAttempt Second, int FailedWrites, string? StoredWhileFailing, string? Recovered, int Rows, string? Stored);
+
+    private sealed record FailedRetireOutcome(string? Id, bool Threw, int FailedWrites, string? KeptId, bool RetiredWhileFailing, int Deleted, bool GoneAfter, bool RetiredAfter);
+
+    private sealed record UnreadableIdOutcome(string? Original, string? EnsureRefusal, string? SaveRefusal, int Rows, string? StoredId, string? LastName, string? Readable, int Retired);
+
+    /// <summary>
+    /// Empties a file while held and puts its content back when disposed.
+    /// </summary>
+    private sealed class EmptiedFile : IDisposable
+    {
+        public EmptiedFile(string path)
+        {
+            this.Path = path;
+            this.Content = File.ReadAllBytes(path);
+            File.WriteAllBytes(path, Array.Empty<byte>());
+        }
+
+        private string Path { get; }
+
+        private byte[] Content { get; }
+
+        public void Dispose()
+        {
+            File.WriteAllBytes(Path, Content);
+        }
+    }
+
     private sealed record PickConfiguration(bool EarlyStoredFirst, bool ListedDescending);
 
     private sealed record PickOutcome(string Configuration, string? FirstListed, int DupRows, string? DupFound, bool EnsuredOnEarly, bool LateStillWithout, bool SavedOverEarly, bool LateUntouched, string? TieFound, string? HeldFound, bool HeldKeptId);
 
     /// <summary>
-    /// A store that lists query results in a set order, by Uuid ascending or descending, in place of the order the file
+    /// An indexer that lists a type's keys in a set order, ascending or descending, in place of the order the file
     /// system gives, to show a handle's row is chosen without regard to listing order.
     /// </summary>
-    private sealed class UuidOrderedListingRepository : ObjectDataRepository
+    private sealed class OrderedKeysIndexer : IObjectDataIndexer
     {
-        public UuidOrderedListingRepository(bool descending, IObjectDataFactory factory, IObjectDataWriter writer, IObjectDataIndexer indexer, IObjectDataDeleter deleter, IObjectDataArchiver archiver, IObjectDataReader reader, IObjectDataSearcher searcher, IObjectDataSearchIndexer searchIndexer, ICompositeKeyCalculator compositeKeyCalculator)
-            : base(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator)
+        public OrderedKeysIndexer(IObjectDataIndexer inner, bool descending)
         {
+            this.Inner = inner;
             this.Descending = descending;
         }
 
+        private IObjectDataIndexer Inner { get; }
+
         private bool Descending { get; }
 
-        public override IEnumerable<T> Query<T>(Func<T, bool> query)
+        public Task<IObjectDataIndexResult> IndexAsync(object data) => Inner.IndexAsync(data);
+
+        public Task<IObjectDataIndexResult> IndexAsync(IObjectData data) => Inner.IndexAsync(data);
+
+        public Task<IObjectDataKey?> LookupAsync<T>(ulong id) => Inner.LookupAsync<T>(id);
+
+        public Task<IObjectDataKey?> LookupAsync(Type type, ulong id) => Inner.LookupAsync(type, id);
+
+        public Task<IObjectDataKey?> LookupByUuidAsync<T>(string uuid) => Inner.LookupByUuidAsync<T>(uuid);
+
+        public Task<IObjectDataKey?> LookupByUuidAsync(Type type, string uuid) => Inner.LookupByUuidAsync(type, uuid);
+
+        public async Task<IEnumerable<IObjectDataKey>> GetAllKeysAsync(Type type) => Order(await Inner.GetAllKeysAsync(type));
+
+        public async Task<IEnumerable<IObjectDataKey>> GetAllKeysAsync<T>() => Order(await Inner.GetAllKeysAsync<T>());
+
+        private List<IObjectDataKey> Order(IEnumerable<IObjectDataKey> keys)
         {
-            List<T> rows = base.Query(query).ToList();
             return Descending
-                ? rows.OrderByDescending(row => (row as IHasUuid)?.Uuid, StringComparer.Ordinal).ToList()
-                : rows.OrderBy(row => (row as IHasUuid)?.Uuid, StringComparer.Ordinal).ToList();
+                ? keys.OrderByDescending(key => key.Key, StringComparer.Ordinal).ToList()
+                : keys.OrderBy(key => key.Key, StringComparer.Ordinal).ToList();
+        }
+    }
+
+    /// <summary>
+    /// A writer that fails the writes of one type, as a full disk would, without writing anything, while
+    /// <see cref="Failing"/> is set.
+    /// </summary>
+    private sealed class FailingWriter : IObjectDataWriter
+    {
+        public FailingWriter(IObjectDataWriter inner, Type failedType)
+        {
+            this.Inner = inner;
+            this.FailedType = failedType;
+        }
+
+        public bool Failing { get; set; }
+
+        public int Failed { get; private set; }
+
+        private IObjectDataWriter Inner { get; }
+
+        private Type FailedType { get; }
+
+        public Task<IObjectDataWriteResult> WriteAsync(object data) => Inner.WriteAsync(data);
+
+        public Task<IObjectDataWriteResult> WriteAsync(IObjectData data)
+        {
+            if (Failing && FailedType.IsInstanceOfType(data.Data))
+            {
+                Failed++;
+                IObjectDataWriteResult failed = new ObjectDataWriteResult(data) { Success = false, Message = "test fault: the disk is full" };
+                return Task.FromResult(failed);
+            }
+
+            return Inner.WriteAsync(data);
         }
     }
 }

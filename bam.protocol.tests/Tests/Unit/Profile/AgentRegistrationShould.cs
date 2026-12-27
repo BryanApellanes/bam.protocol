@@ -17,6 +17,12 @@ public class AgentRegistrationShould : UnitTestMenuContainer
     private static IProfileRepository CreateRepository(string testName)
     {
         string rootPath = $"./.bam/tests/{testName}";
+        // Start from a clean store: each run's AES key is new, so rows a previous run left can't be read, and a
+        // strict read refuses them (bam.data.objects#39).
+        if (Directory.Exists(rootPath))
+        {
+            Directory.Delete(rootPath, true);
+        }
         AesKey aesKey = new AesKey();
         ICompositeKeyCalculator compositeKeyCalculator = new CompositeKeyCalculator();
         IObjectDataIdentityCalculator identityCalculator = new ObjectDataIdentityCalculator();

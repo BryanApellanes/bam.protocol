@@ -43,6 +43,12 @@ public interface IProfileRepository
     /// <returns>The person's account id, or null when no person has the handle; an account with no person record has no
     /// account id.</returns>
     /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    /// <remarks>
+    /// An implementation must fail closed: when the stored person, or the id stored for them, can't be read, or when
+    /// storing a new id fails, it throws (the encrypted store throws <c>UnreadableObjectDataException</c> or
+    /// <c>ObjectDataWriteException</c>) rather than return null or an id that isn't stored. <see cref="SavePerson"/>
+    /// refuses an unreadable stored person the same way.
+    /// </remarks>
     string? EnsureAccountId(string handle);
 
     DeviceData SaveDevice(DeviceData deviceData);
@@ -176,7 +182,8 @@ public interface IProfileRepository
     /// <summary>
     /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
     /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>. The person's account id is retired, kept with only a
-    /// date, so it is never assigned again (bam.protocol#355).
+    /// date, so it is never assigned again (bam.protocol#355). When retiring the id fails, it throws before deleting, so
+    /// the person row stays; the memberships, deleted first, don't.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>

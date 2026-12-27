@@ -25,17 +25,19 @@ public class PublicKeySetRegistrarShould : UnitTestMenuContainer
     /// </summary>
     internal static ObjectDataRepository CreateObjectDataRepository(string testName, Func<IObjectDataDeleter, IObjectDataDeleter> wrapDeleter)
     {
-        return CreateObjectDataRepository(testName, wrapDeleter,
-            (factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator) =>
-                new ObjectDataRepository(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator));
+        return CreateObjectDataRepository(testName, wrapDeleter, parts => parts.Build());
     }
 
     /// <summary>
-    /// Builds the store from its parts with a given constructor, so a test can use a subclass of
-    /// <see cref="ObjectDataRepository"/>, for example one that lists rows in another order.
+    /// Builds the store from its parts with a given constructor, so a test can wrap a part (a writer that fails, an
+    /// indexer that lists keys in a set order) or reach the storage manager to damage a stored value.
     /// </summary>
-    internal static ObjectDataRepository CreateObjectDataRepository(string testName, Func<IObjectDataDeleter, IObjectDataDeleter> wrapDeleter,
-        Func<IObjectDataFactory, IObjectDataWriter, IObjectDataIndexer, IObjectDataDeleter, IObjectDataArchiver, IObjectDataReader, IObjectDataSearcher, IObjectDataSearchIndexer, ICompositeKeyCalculator, ObjectDataRepository> construct)
+    internal static ObjectDataRepository CreateObjectDataRepository(string testName, Func<ObjectDataStoreParts, ObjectDataRepository> construct)
+    {
+        return CreateObjectDataRepository(testName, deleter => deleter, construct);
+    }
+
+    private static ObjectDataRepository CreateObjectDataRepository(string testName, Func<IObjectDataDeleter, IObjectDataDeleter> wrapDeleter, Func<ObjectDataStoreParts, ObjectDataRepository> construct)
     {
         string rootPath = $"./.bam/tests/{testName}";
         // each run starts from a clean store so first-registration-wins tests are repeatable
@@ -58,7 +60,7 @@ public class PublicKeySetRegistrarShould : UnitTestMenuContainer
         IObjectDataSearcher searcher = new ObjectDataSearcher(searchIndexer, reader, indexer);
         IObjectDataDeleter deleter = wrapDeleter(new ObjectDataDeleter(factory, storageManager, compositeKeyCalculator));
         IObjectDataArchiver archiver = new ObjectDataArchiver(factory, storageManager, compositeKeyCalculator);
-        return construct(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator);
+        return construct(new ObjectDataStoreParts(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator, storageManager));
     }
 
     private static PublicKeySetRegistrar CreateRegistrar(ObjectDataRepository repository)
