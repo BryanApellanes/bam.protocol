@@ -8,9 +8,13 @@ using Bam.Protocol.Client.Oauth;
 namespace Bam.Protocol.Client.Mcp;
 
 /// <summary>
-/// A Model Context Protocol client over streamable HTTP: <c>initialize</c>, <c>tools/list</c> and <c>tools/call</c> as
-/// JSON-RPC posts, accepting a JSON or a server-sent-events answer, and carrying the server's <c>Mcp-Session-Id</c>
-/// once it hands one out.  Authentication is the <see cref="HttpClient"/>'s business: give it a
+/// A Model Context Protocol client over streamable HTTP: <c>tools/list</c> and <c>tools/call</c> as JSON-RPC posts,
+/// accepting a JSON or a server-sent-events answer.  It asks for MCP 2026-07-28 first (<c>server/discover</c>, then
+/// every request carries its protocol version and capabilities in <c>_meta</c>, with no session); a server that doesn't
+/// know that revision gets the 2025-11-25 <c>initialize</c> handshake, and its <c>Mcp-Session-Id</c> is carried once it
+/// hands one out.  Either way the client declares that it can show URL elicitations, so a tool call that needs an
+/// approval comes back as an "input required" round (<see cref="CallToolRoundAsync"/>) or, from an older server, as an
+/// <c>elicitation/create</c> request on the call's own event stream.  Authentication is the <see cref="HttpClient"/>'s business: give it a
 /// <see cref="DpopHttpHandler"/> for a server like bambot's that wants DPoP-bound tokens.  Dispose it (or call
 /// <see cref="CloseAsync"/>) when done, so the server can let go of the session: servers cap how many one caller holds.
 /// Redirects are refused, and each request, body included, has a time limit.
@@ -20,8 +24,23 @@ public sealed class McpHttpClient : IAsyncDisposable
     /// <summary>The most pages of tools read.</summary>
     public const int MaxToolPages = 100;
 
-    /// <summary>The protocol revision asked for.</summary>
-    public const string ProtocolVersion = "2025-11-25";
+    /// <summary>The protocol revision asked for first: the first with multi round-trip ("input required") requests.</summary>
+    public const string ProtocolVersion = "2026-07-28";
+
+    /// <summary>The revision asked for in <c>initialize</c> when the server doesn't take <see cref="ProtocolVersion"/>.</summary>
+    public const string FallbackProtocolVersion = "2025-11-25";
+
+    /// <summary>The per-request metadata key naming the protocol version (2026-07-28).</summary>
+    public const string ProtocolVersionMetaKey = "io.modelcontextprotocol/protocolVersion";
+
+    /// <summary>The per-request metadata key carrying the client's capabilities (2026-07-28).</summary>
+    public const string ClientCapabilitiesMetaKey = "io.modelcontextprotocol/clientCapabilities";
+
+    /// <summary>The per-request metadata key carrying the client's name and version (2026-07-28).</summary>
+    public const string ClientInfoMetaKey = "io.modelcontextprotocol/clientInfo";
+
+    /// <summary>The metadata key a <c>server/discover</c> answer names the server under.</summary>
+    public const string ServerInfoMetaKey = "io.modelcontextprotocol/serverInfo";
 
     /// <summary>The name the client gives itself in <c>initialize</c>.</summary>
     public const string ClientName = "bam";
@@ -32,6 +51,7 @@ public sealed class McpHttpClient : IAsyncDisposable
     private readonly SemaphoreSlim _starting = new SemaphoreSlim(1, 1);
     private string? _sessionId;
     private string? _negotiatedVersion;
+    private bool _stateless;
     private int _nextId;
 
     /// <summary>Makes the client.</summary>
@@ -67,13 +87,27 @@ public sealed class McpHttpClient : IAsyncDisposable
     /// <summary>How many events that aren't JSON an answer's event stream may carry before it's given up on.</summary>
     public const int MaxUnreadableEvents = 100;
 
+    /// <summary>The MCP endpoint this client talks to; an approval link must be on its host.</summary>
+    public Uri Endpoint => _endpoint;
+
+    /// <summary>Whether to ask for <see cref="ProtocolVersion"/> first.  Default true; false goes straight to the 2025-11-25 handshake.</summary>
+    public bool PreferLatestProtocol { get; init; } = true;
+
+    /// <summary>Whether the server answered in 2026-07-28 or later, so a tool call can come back "input required".</summary>
+    public bool TakesInputRounds => _negotiatedVersion is { Length: 10 } version && string.CompareOrdinal(version, ProtocolVersion) >= 0;
+
     /// <summary>The server's session id, once it has handed one out.</summary>
     public string? SessionId => _sessionId;
 
     /// <summary>The server's description of itself, once initialized.</summary>
     public McpServerInfo? Server { get; private set; }
 
-    /// <summary>Opens the session: <c>initialize</c>, then <c>notifications/initialized</c>.</summary>
+    /// <summary>
+    /// Opens the conversation: <c>server/discover</c> for 2026-07-28, which needs no session; a server that doesn't take
+    /// that revision (an error, or an answer that doesn't list it) gets <c>initialize</c> then
+    /// <c>notifications/initialized</c> for 2025-11-25.  A sign-in, permission or rate-limit refusal of the discovery isn't
+    /// taken as an older server: it's thrown.
+    /// </summary>
     /// <param name="cancellationToken">Cancels the calls.</param>
     /// <returns>The server's description of itself.</returns>
     /// <exception cref="McpClientException">The server refused or answered with something other than MCP.</exception>
@@ -81,19 +115,24 @@ public sealed class McpHttpClient : IAsyncDisposable
     {
         // A new session always starts without the old one's id and version.
         ForgetSession();
-        JsonObject parameters = new JsonObject
+        if (PreferLatestProtocol)
         {
-            ["protocolVersion"] = ProtocolVersion,
-            ["capabilities"] = new JsonObject(),
-            ["clientInfo"] = new JsonObject { ["name"] = ClientName, ["version"] = _clientVersion }
-        };
-        JsonElement result = await CallAsync("initialize", parameters, cancellationToken).ConfigureAwait(false);
-        string version = Text(result, "protocolVersion") ?? ProtocolVersion;
-        if (version.Length > 64 || !version.All(c => c >= '!' && c <= '~'))
-        {
-            throw new McpClientException($"The server named a protocol version that can't be sent back ({ServerText.Printable(version)}).");
+            McpServerInfo? discovered = await DiscoverAsync(cancellationToken).ConfigureAwait(false);
+            if (discovered is not null)
+            {
+                Server = discovered;
+                return discovered;
+            }
         }
 
+        JsonObject parameters = new JsonObject
+        {
+            ["protocolVersion"] = FallbackProtocolVersion,
+            ["capabilities"] = Capabilities(),
+            ["clientInfo"] = ClientInfo()
+        };
+        JsonElement result = await CallAsync("initialize", parameters, cancellationToken).ConfigureAwait(false);
+        string version = SendableVersion(Text(result, "protocolVersion") ?? FallbackProtocolVersion);
         JsonElement info = result.TryGetProperty("serverInfo", out JsonElement serverInfo) ? serverInfo : default;
         McpServerInfo server = new McpServerInfo(info.ValueKind == JsonValueKind.Object ? Text(info, "name") : null, info.ValueKind == JsonValueKind.Object ? Text(info, "version") : null, version);
         _negotiatedVersion = version;
@@ -102,6 +141,67 @@ public sealed class McpHttpClient : IAsyncDisposable
         Server = server;
         return Server;
     }
+
+    private async Task<McpServerInfo?> DiscoverAsync(CancellationToken cancellationToken)
+    {
+        _stateless = true;
+        _negotiatedVersion = ProtocolVersion;
+        JsonElement result;
+        try
+        {
+            result = await CallAsync("server/discover", new JsonObject(), cancellationToken).ConfigureAwait(false);
+        }
+        catch (McpClientException ex) when (OlderServer(ex))
+        {
+            ForgetSession();
+            return null;
+        }
+        catch
+        {
+            ForgetSession();
+            throw;
+        }
+
+        bool takesLatest = result.TryGetProperty("supportedVersions", out JsonElement versions) && versions.ValueKind == JsonValueKind.Array
+            && versions.EnumerateArray().Any(version => version.ValueKind == JsonValueKind.String && version.GetString() == ProtocolVersion);
+        if (!takesLatest)
+        {
+            ForgetSession();
+            return null;
+        }
+
+        JsonElement info = result.TryGetProperty("_meta", out JsonElement meta) && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty(ServerInfoMetaKey, out JsonElement named) ? named : default;
+        return new McpServerInfo(info.ValueKind == JsonValueKind.Object ? Text(info, "name") : null, info.ValueKind == JsonValueKind.Object ? Text(info, "version") : null, ProtocolVersion);
+    }
+
+    // A server that doesn't know server/discover answers with a JSON-RPC error, or refuses the request's shape (no
+    // session, an unknown version header). A sign-in, permission, rate-limit or availability refusal is about the caller
+    // or the moment, not the revision, and a server that couldn't be reached gives no answer at all.
+    private static bool OlderServer(McpClientException ex)
+    {
+        if (ex.RpcCode is not null)
+        {
+            return true;
+        }
+
+        return ex.Status is HttpStatusCode.BadRequest or HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotAcceptable
+            or HttpStatusCode.UnsupportedMediaType or HttpStatusCode.Accepted;
+    }
+
+    private static string SendableVersion(string version)
+    {
+        if (version.Length > 64 || !version.All(c => c >= '!' && c <= '~'))
+        {
+            throw new McpClientException($"The server named a protocol version that can't be sent back ({ServerText.Printable(version)}).");
+        }
+
+        return version;
+    }
+
+    // The client can show URL elicitations (an approval page); it declares no form elicitation, sampling or roots.
+    private static JsonObject Capabilities() => new JsonObject { ["elicitation"] = new JsonObject { ["url"] = new JsonObject() } };
+
+    private JsonObject ClientInfo() => new JsonObject { ["name"] = ClientName, ["version"] = _clientVersion };
 
     /// <summary>Lists the tools the server offers this caller.</summary>
     /// <param name="cancellationToken">Cancels the calls.</param>
@@ -147,18 +247,64 @@ public sealed class McpHttpClient : IAsyncDisposable
         return tools;
     }
 
-    /// <summary>Calls a tool.</summary>
+    /// <summary>
+    /// Calls a tool once, with no answer to give to an approval.  A call that comes back "input required" (it needs an
+    /// approval) is thrown as <see cref="McpClientException"/> with code <c>input_required</c>: use
+    /// <see cref="McpToolCallRunner"/>, or <see cref="CallToolRoundAsync"/>, to carry it through.
+    /// </summary>
     /// <param name="name">The tool's name.</param>
     /// <param name="arguments">The tool's arguments.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>What the tool answered; <see cref="McpToolResult.IsError"/> says whether the tool itself failed.</returns>
     public async Task<McpToolResult> CallToolAsync(string name, JsonObject arguments, CancellationToken cancellationToken = default)
     {
+        McpToolRound round = await CallToolRoundAsync(name, arguments, null, (link, token) => McpElicitationAction.Decline, cancellationToken).ConfigureAwait(false);
+        return round.Result ?? throw new McpClientException($"The server needs input before {ServerText.Printable(name)} can run, such as an approval.", null, "input_required");
+    }
+
+    /// <summary>
+    /// One round of a tool call: the call, or its retry with the server's request state exactly as received and the
+    /// client's answers.  An "input required" answer (MCP 2026-07-28) comes back as <see cref="McpToolRound.InputRequired"/>,
+    /// never as an error.  An older server that asks through <c>elicitation/create</c> on the call's event stream gets
+    /// <paramref name="elicitation"/>'s answer for a URL elicitation, and <c>decline</c> for anything else.
+    /// </summary>
+    /// <param name="name">The tool's name.</param>
+    /// <param name="arguments">The tool's arguments, the same on every round.</param>
+    /// <param name="retry">The retry's state and answers, or null for the first round.</param>
+    /// <param name="elicitation">Answers an older server's URL elicitation; null declines it.</param>
+    /// <param name="cancellationToken">Cancels the round.</param>
+    /// <returns>The tool's answer, or the "input required" answer.</returns>
+    public async Task<McpToolRound> CallToolRoundAsync(string name, JsonObject arguments, McpToolRetry? retry, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation, CancellationToken cancellationToken = default)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(arguments);
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         JsonObject parameters = new JsonObject { ["name"] = name, ["arguments"] = arguments.DeepClone() };
-        JsonElement result = await CallAsync("tools/call", parameters, cancellationToken, ToolCallTimeout).ConfigureAwait(false);
+        if (retry is not null)
+        {
+            if (retry.Answers.Count > 0)
+            {
+                JsonObject responses = new JsonObject();
+                foreach (KeyValuePair<string, McpElicitationAction> answer in retry.Answers)
+                {
+                    responses[answer.Key] = new JsonObject { ["action"] = Wire(answer.Value) };
+                }
+
+                parameters["inputResponses"] = responses;
+            }
+
+            if (retry.RequestState is not null)
+            {
+                parameters["requestState"] = retry.RequestState;
+            }
+        }
+
+        JsonElement result = await CallAsync("tools/call", parameters, cancellationToken, ToolCallTimeout, elicitation).ConfigureAwait(false);
+        if (string.Equals(Text(result, "resultType"), "input_required", StringComparison.Ordinal))
+        {
+            return new McpToolRound(null, InputRequired(result));
+        }
+
         List<McpContent> content = new List<McpContent>();
         if (result.TryGetProperty("content", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
         {
@@ -172,7 +318,61 @@ public sealed class McpHttpClient : IAsyncDisposable
         }
 
         bool isError = result.TryGetProperty("isError", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
-        return new McpToolResult(isError, content);
+        return new McpToolRound(new McpToolResult(isError, content), null);
+    }
+
+    /// <summary>The wire spelling of an elicitation answer.</summary>
+    /// <param name="action">The answer.</param>
+    /// <returns><c>accept</c>, <c>decline</c> or <c>cancel</c>.</returns>
+    public static string Wire(McpElicitationAction action) => action switch
+    {
+        McpElicitationAction.Accept => "accept",
+        McpElicitationAction.Decline => "decline",
+        _ => "cancel"
+    };
+
+    private static McpInputRequired InputRequired(JsonElement result)
+    {
+        // The state is opaque: kept exactly as sent, and only a string is a state.
+        string? state = result.TryGetProperty("requestState", out JsonElement stateValue) && stateValue.ValueKind == JsonValueKind.String ? stateValue.GetString() : null;
+        List<McpUrlElicitation> links = new List<McpUrlElicitation>();
+        List<string> others = new List<string>();
+        if (result.TryGetProperty("inputRequests", out JsonElement requests) && requests.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty request in requests.EnumerateObject())
+            {
+                McpUrlElicitation? link = request.Value.ValueKind == JsonValueKind.Object && Text(request.Value, "method") == "elicitation/create"
+                    && request.Value.TryGetProperty("params", out JsonElement linkParams)
+                    ? UrlElicitation(request.Name, linkParams)
+                    : null;
+                if (link is null)
+                {
+                    others.Add(request.Name);
+                }
+                else
+                {
+                    links.Add(link);
+                }
+            }
+        }
+
+        if (state is null && links.Count == 0 && others.Count == 0)
+        {
+            throw new McpClientException("The server answered \"input required\" with neither input requests nor a request state.");
+        }
+
+        return new McpInputRequired(state, links, others);
+    }
+
+    private static McpUrlElicitation? UrlElicitation(string key, JsonElement parameters)
+    {
+        if (parameters.ValueKind != JsonValueKind.Object || Text(parameters, "mode") != "url")
+        {
+            return null;
+        }
+
+        string? url = Text(parameters, "url");
+        return url is null ? null : new McpUrlElicitation(key, url, Text(parameters, "elicitationId"), Text(parameters, "message"));
     }
 
     /// <summary>
@@ -236,10 +436,10 @@ public sealed class McpHttpClient : IAsyncDisposable
             request.Headers.Add("MCP-Protocol-Version", version);
         }
 
-        OauthReply reply = await SendAsync(request, RequestTimeout, cancellationToken).ConfigureAwait(false);
+        OauthReply reply = (await SendAsync(request, RequestTimeout, cancellationToken).ConfigureAwait(false)).Reply;
         if (!reply.IsSuccess && reply.Status != HttpStatusCode.MethodNotAllowed && reply.Status != HttpStatusCode.NotFound)
         {
-            throw Refused(reply);
+            throw Refused(reply, null);
         }
     }
 
@@ -260,6 +460,7 @@ public sealed class McpHttpClient : IAsyncDisposable
     {
         _sessionId = null;
         _negotiatedVersion = null;
+        _stateless = false;
         Server = null;
     }
 
@@ -285,12 +486,24 @@ public sealed class McpHttpClient : IAsyncDisposable
         }
     }
 
-    private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken, TimeSpan? timeout = null)
+    private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken, TimeSpan? timeout = null, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation = null)
     {
         int id = Interlocked.Increment(ref _nextId);
+        if (_stateless)
+        {
+            // 2026-07-28 has no session: every request says which revision it speaks and what the client can do.
+            parameters["_meta"] = new JsonObject
+            {
+                [ProtocolVersionMetaKey] = ProtocolVersion,
+                [ClientCapabilitiesMetaKey] = Capabilities(),
+                [ClientInfoMetaKey] = ClientInfo()
+            };
+        }
+
         JsonObject message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters };
         int maxBytes = method == "tools/call" ? MaxToolAnswerBytes : OauthReply.MaxBytes;
-        McpReply reply = await PostAsync(message, timeout ?? RequestTimeout, cancellationToken, maxBytes).ConfigureAwait(false);
+        EventStreamReader reader = new EventStreamReader(this, id, method, elicitation);
+        McpReply reply = await PostAsync(message, timeout ?? RequestTimeout, cancellationToken, maxBytes, reader).ConfigureAwait(false);
         if (reply.Status == HttpStatusCode.Accepted)
         {
             throw new McpClientException($"The server accepted {method} without answering it.", reply.Status);
@@ -318,7 +531,7 @@ public sealed class McpHttpClient : IAsyncDisposable
         await PostAsync(message, RequestTimeout, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<McpReply> PostAsync(JsonObject message, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes)
+    private async Task<McpReply> PostAsync(JsonObject message, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes, EventStreamReader? reader = null)
     {
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
         {
@@ -336,8 +549,21 @@ public sealed class McpHttpClient : IAsyncDisposable
             request.Headers.Add("MCP-Protocol-Version", _negotiatedVersion);
         }
 
+        // 2026-07-28 servers route on these headers and refuse a request without Mcp-Method (-32020); older ones ignore them.
+        string? method = message["method"] is JsonValue methodValue && methodValue.TryGetValue(out string? named) ? named : null;
+        if (method is not null && HeaderSafe(method))
+        {
+            request.Headers.TryAddWithoutValidation("Mcp-Method", method);
+            string? name = method == "tools/call" && message["params"]?["name"] is JsonValue nameValue && nameValue.TryGetValue(out string? tool) ? tool : null;
+            if (name is not null && HeaderSafe(name))
+            {
+                request.Headers.TryAddWithoutValidation("Mcp-Name", name);
+            }
+        }
+
         string? sent = _sessionId;
-        OauthReply reply = await SendAsync(request, timeout, cancellationToken, maxBytes).ConfigureAwait(false);
+        Sent answer = await SendAsync(request, timeout, cancellationToken, maxBytes, reader).ConfigureAwait(false);
+        OauthReply reply = answer.Reply;
         if (!reply.IsSuccess)
         {
             if (reply.Status == HttpStatusCode.NotFound && sent is not null)
@@ -352,13 +578,13 @@ public sealed class McpHttpClient : IAsyncDisposable
                 throw new McpClientException("The server has ended this session (404). Call again to start a new one.", reply.Status, "session_ended");
             }
 
-            throw Refused(reply);
+            throw Refused(reply, answer.RetryAfter);
         }
 
         return new McpReply(reply.Status, reply.Body, reply.ContentType);
     }
 
-    private async Task<OauthReply> SendAsync(HttpRequestMessage request, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes)
+    private async Task<Sent> SendAsync(HttpRequestMessage request, TimeSpan timeout, CancellationToken cancellationToken, int maxBytes = OauthReply.MaxBytes, EventStreamReader? reader = null)
     {
         // bambot stops a request when its access token expires, so the token should outlast the call; a call with no
         // limit asks for as long as a token can last.
@@ -382,20 +608,39 @@ public sealed class McpHttpClient : IAsyncDisposable
                         throw new McpClientException($"{_endpoint.GetLeftPart(UriPartial.Authority)} {redirected}.", response.StatusCode);
                     }
 
-                    byte[]? body = await BoundedResponseReader.ReadAsync(response, maxBytes, deadline.Token).ConfigureAwait(false);
-                    if (body is null)
-                    {
-                        throw new McpClientException($"The server sent an answer longer than {maxBytes} bytes.", response.StatusCode);
-                    }
-
                     string? sessionId = response.Headers.TryGetValues("Mcp-Session-Id", out IEnumerable<string>? values) ? values.FirstOrDefault() : null;
                     if (response.IsSuccessStatusCode && sessionId is not null && sessionId.Length <= 256 && sessionId.All(c => c >= '!' && c <= '~'))
                     {
                         _sessionId = sessionId;
                     }
 
-                    return new OauthReply(response.StatusCode, Encoding.UTF8.GetString(body), response.Content.Headers.ContentType?.MediaType,
+                    string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                    string text;
+                    if (reader is not null && response.IsSuccessStatusCode && string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Read as it arrives: an older server asks for an elicitation on this stream and waits for the
+                        // answer before it sends the result, so the stream can't be read to its end first.
+                        using (Stream stream = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false))
+                        {
+                            text = await reader.ReadAsync(stream, maxBytes, response.StatusCode, deadline.Token).ConfigureAwait(false);
+                        }
+
+                        mediaType = "application/json";
+                    }
+                    else
+                    {
+                        byte[]? body = await BoundedResponseReader.ReadAsync(response, maxBytes, deadline.Token).ConfigureAwait(false);
+                        if (body is null)
+                        {
+                            throw new McpClientException($"The server sent an answer longer than {maxBytes} bytes.", response.StatusCode);
+                        }
+
+                        text = Encoding.UTF8.GetString(body);
+                    }
+
+                    OauthReply reply = new OauthReply(response.StatusCode, text, mediaType,
                         response.Headers.WwwAuthenticate.Count == 0 ? null : string.Join(", ", response.Headers.WwwAuthenticate.Select(challenge => challenge.ToString())), null);
+                    return new Sent(reply, RetryAfter(response));
                 }
             }
             catch (HttpRequestException ex)
@@ -420,7 +665,20 @@ public sealed class McpHttpClient : IAsyncDisposable
 
     private static string Describe(TimeSpan timeout) => timeout.TotalSeconds < 120 ? $"{timeout.TotalSeconds:0.#} seconds" : $"{timeout.TotalMinutes:0.#} minutes";
 
-    private static McpClientException Refused(OauthReply reply)
+    // Retry-After as seconds or a date, held to a day so a hostile value can't stall a client.
+    private TimeSpan? RetryAfter(HttpResponseMessage response)
+    {
+        RetryConditionHeaderValue? header = response.Headers.RetryAfter;
+        TimeSpan? delay = header?.Delta ?? (header?.Date is DateTimeOffset date ? date - DateTimeOffset.UtcNow : null);
+        if (delay is not TimeSpan value)
+        {
+            return null;
+        }
+
+        return value < TimeSpan.Zero ? TimeSpan.Zero : value > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : value;
+    }
+
+    private static McpClientException Refused(OauthReply reply, TimeSpan? retryAfter)
     {
         string? code = reply.ErrorCode;
         string? described = reply.ErrorDescription;
@@ -431,7 +689,7 @@ public sealed class McpHttpClient : IAsyncDisposable
             HttpStatusCode.NotFound => "The server has no MCP endpoint there (404), or the session it handed out has ended.",
             _ => $"The server answered {(int)reply.Status} ({code ?? "no error code"}): {described ?? "no reason given"}."
         };
-        return new McpClientException(message, reply.Status, code);
+        return new McpClientException(message, reply.Status, code) { RetryAfter = retryAfter };
     }
 
     private static JsonElement FindResponse(McpReply reply, int id, string method)
@@ -461,8 +719,7 @@ public sealed class McpHttpClient : IAsyncDisposable
             }
 
             // A server may send its own requests and notifications before the answer; those carry a method and are skipped.
-            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("method", out _)
-                && root.TryGetProperty("id", out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int number) && number == id)
+            if (IsResponse(root, id))
             {
                 return root;
             }
@@ -511,4 +768,186 @@ public sealed class McpHttpClient : IAsyncDisposable
     }
 
     private sealed record McpReply(HttpStatusCode Status, string Body, string? ContentType);
+
+    private sealed record Sent(OauthReply Reply, TimeSpan? RetryAfter);
+
+    private static bool HeaderSafe(string value) => value.Length is > 0 and <= 256 && value.All(c => c >= '!' && c <= '~');
+
+    // Reads a request's event stream as it arrives: returns the JSON-RPC response to the request, answers an older
+    // server's elicitation/create on the way, and refuses any other server request.  The bytes read are capped.
+    private sealed class EventStreamReader
+    {
+        private readonly McpHttpClient _owner;
+        private readonly int _id;
+        private readonly string _method;
+        private readonly Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? _elicitation;
+
+        public EventStreamReader(McpHttpClient owner, int id, string method, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation)
+        {
+            _owner = owner;
+            _id = id;
+            _method = method;
+            _elicitation = elicitation;
+        }
+
+        public async Task<string> ReadAsync(Stream stream, int maxBytes, HttpStatusCode status, CancellationToken cancellationToken)
+        {
+            using (StreamReader lines = new StreamReader(new CappedStream(stream, maxBytes), Encoding.UTF8))
+            {
+                StringBuilder data = new StringBuilder();
+                int unreadable = 0;
+                while (true)
+                {
+                    string? line;
+                    try
+                    {
+                        line = await lines.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (InvalidDataException)
+                    {
+                        throw new McpClientException($"The server sent an answer longer than {maxBytes} bytes.", status);
+                    }
+
+                    if (line is null || line.Length == 0)
+                    {
+                        if (data.Length > 0)
+                        {
+                            string text = data.ToString();
+                            data.Clear();
+                            JsonElement? root = Parse(text);
+                            if (root is null)
+                            {
+                                if (++unreadable > MaxUnreadableEvents)
+                                {
+                                    throw new McpClientException($"The server's answer to {_method} carried more than {MaxUnreadableEvents} events that weren't JSON, so it was given up on.", status);
+                                }
+                            }
+                            else if (IsResponse(root.Value, _id))
+                            {
+                                return text;
+                            }
+                            else if (root.Value.ValueKind == JsonValueKind.Object && root.Value.TryGetProperty("method", out JsonElement method)
+                                && root.Value.TryGetProperty("id", out JsonElement requestId))
+                            {
+                                await AnswerAsync(method.ValueKind == JsonValueKind.String ? method.GetString() : null, requestId, root.Value, cancellationToken).ConfigureAwait(false);
+                            }
+                        }
+
+                        if (line is null)
+                        {
+                            throw new McpClientException($"The server's answer to {_method} wasn't a JSON-RPC response to it.", status);
+                        }
+
+                        continue;
+                    }
+
+                    if (line.StartsWith("data:", StringComparison.Ordinal))
+                    {
+                        if (data.Length > 0)
+                        {
+                            data.Append('\n');
+                        }
+
+                        data.Append(line.Substring(5).TrimStart(' '));
+                    }
+                }
+            }
+        }
+
+        // Only an elicitation is answered: it's what an older server holds the call for. Other server requests (sampling,
+        // roots) are skipped, as before, since this client declares neither.
+        private async Task AnswerAsync(string? method, JsonElement requestId, JsonElement request, CancellationToken cancellationToken)
+        {
+            if (method != "elicitation/create")
+            {
+                return;
+            }
+
+            McpUrlElicitation? link = request.TryGetProperty("params", out JsonElement parameters) ? UrlElicitation(McpToolCallRunner.ApprovalKey, parameters) : null;
+            McpElicitationAction action = link is not null && _elicitation is not null ? _elicitation(link, cancellationToken) : McpElicitationAction.Decline;
+            JsonObject message = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = JsonNode.Parse(requestId.GetRawText()),
+                ["result"] = new JsonObject { ["action"] = Wire(action) }
+            };
+            await _owner.PostAsync(message, _owner.RequestTimeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        private static JsonElement? Parse(string text)
+        {
+            try
+            {
+                using (JsonDocument document = JsonDocument.Parse(text))
+                {
+                    return document.RootElement.Clone();
+                }
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+    }
+
+    private static bool IsResponse(JsonElement root, int id)
+    {
+        return root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("method", out _)
+            && root.TryGetProperty("id", out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int number) && number == id;
+    }
+
+    // Counts the bytes read through it and fails past the cap, so an endless event stream can't be buffered.
+    private sealed class CappedStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly int _cap;
+        private long _read;
+
+        public CappedStream(Stream inner, int cap)
+        {
+            _inner = inner;
+            _cap = cap;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => _read;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Count(_inner.Read(buffer, offset, count));
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => Count(await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false));
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Count(await _inner.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false));
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private int Count(int read)
+        {
+            _read += read;
+            if (_read > _cap)
+            {
+                throw new InvalidDataException("The answer ran past its cap.");
+            }
+
+            return read;
+        }
+    }
 }
