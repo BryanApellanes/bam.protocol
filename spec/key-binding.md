@@ -66,15 +66,31 @@ still honours its unbind, with a warning.
 - A pushed entry's signer must be a **current** device key at the publisher's chain head, and
   Hardware (or StrongBox). Software keys can neither bind nor unbind.
 - Prod binds wait for device attestation (bam.maui#116).
-- An origin bind needs a proof that verifies and a nonce no other origin carries. A re-signed bind
-  must name a bind the publisher holds and carry exactly its key, proof and `acknowledges`.
-- An unbind needs a bind of its fingerprint the publisher holds, at least one of them not already
-  revoked; otherwise it's refused as a duplicate. So each further unbind needs a new bind first.
+- An origin bind needs a proof that verifies. A **pushed** origin also needs a nonce no other origin
+  carries. A **copied** origin is stored even when its nonce is taken, so the publisher holds both
+  and a reader voids both (rule 3); otherwise an old proof replayed at the publisher that lacked the
+  original could stay live there. A re-signed bind must name a bind the publisher holds and carry
+  exactly its key, proof and `acknowledges`.
+- An unbind needs a bind of its fingerprint the publisher holds. A **pushed** unbind is refused as
+  a duplicate when every such bind is already revoked, so each further pushed unbind needs a new
+  bind first. A **copied** unbind is never a duplicate: two publishers that each took an unbind of
+  the same key store each other's and converge.
 - A copied entry (from the other publisher's sync) is stored even if its signer has since been
   removed. A copied unbind whose signer isn't listed needs its receipt.
+- **Receipts are owed.** The publisher must hold a receipt for every unbind it accepts, pushed or
+  copied. When an answer has `NeedsReceipt`, the publisher issues its own receipt and offers the
+  unbind again with it; `UnbindsWithoutReceipt` lists any still owed. Without one, an unbind whose
+  signer existed only on a branch that a settle later discards stops counting, and the key comes
+  back.
 - Limits: 512 entries per account and 32 origin binds per device. Binds that can never be live
   (signer compromised or not listed) don't count. Binds are refused before unbinds when the log is
-  nearly full, and copied unbinds have a cap of their own.
+  nearly full, and copied unbinds have a cap of their own (128). At most 4 receipts are kept per
+  unbind; past that, a receipt that verifies replaces one that doesn't, and any other is dropped.
+- A publisher stores where each entry came from (`StoredKeyBindingEntry`) and reloads with it, so
+  the copied-unbind cap holds across a restart.
+- A reader sets aside an envelope that doesn't open, or a receipt that isn't well formed, and judges
+  the rest. A possession proof verifier returns false for a bad proof; if one throws, the proof
+  counts as invalid.
 
 ## Which binds are live
 

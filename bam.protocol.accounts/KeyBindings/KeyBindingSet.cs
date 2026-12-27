@@ -15,7 +15,17 @@ public sealed record KeyBindingLimits
 
     /// <summary>The most unbinds a publisher stores from sync, on top of its own, before it refuses more and alerts.</summary>
     public int MaximumCopiedUnbinds { get; init; } = 128;
+
+    /// <summary>The most receipts kept for one unbind. Past it, a receipt that verifies replaces one that doesn't, and
+    /// any other is dropped, so a peer can't fill storage with receipts or crowd out a good one.</summary>
+    public int MaximumReceiptsPerUnbind { get; init; } = 4;
 }
+
+/// <summary>An entry as a publisher stores it: the envelope, and whether a device pushed it or the sync job copied it.
+/// A publisher reloads its log with these, so its limits on copied entries hold across a restart.</summary>
+/// <param name="Envelope">The entry's envelope.</param>
+/// <param name="Source">Where it came from.</param>
+public sealed record StoredKeyBindingEntry(byte[] Envelope, KeyBindingSource Source);
 
 /// <summary>Where an entry offered to a publisher came from.</summary>
 public enum KeyBindingSource
@@ -54,7 +64,8 @@ public enum KeyBindingRefusal
     /// <summary>A bind's possession proof doesn't verify, or there's no verifier for its kind.</summary>
     ProofInvalid,
 
-    /// <summary>Another origin bind already carries this nonce.</summary>
+    /// <summary>Another origin bind already carries this nonce. Only a pushed bind is refused for it; a copied one is
+    /// stored, so a reader sees both and voids both (rule 3).</summary>
     DuplicateNonce,
 
     /// <summary>A re-signed bind names a bind the publisher doesn't hold.</summary>
@@ -66,7 +77,8 @@ public enum KeyBindingRefusal
     /// <summary>The publisher doesn't hold a bind of the unbind's fingerprint yet.</summary>
     BindNotFound,
 
-    /// <summary>Every bind of the fingerprint is already revoked.</summary>
+    /// <summary>Every bind of the fingerprint is already revoked. Only a pushed unbind is refused for it; a copied one is
+    /// stored, so two publishers that each took an unbind of the same key converge.</summary>
     DuplicateUnbind,
 
     /// <summary>A copied unbind whose signer isn't a listed hardware key came without a receipt.</summary>
@@ -100,7 +112,15 @@ public enum KeyBindingAcceptanceOutcome
 /// <param name="Refusal">Why it was refused, when refused.</param>
 /// <param name="Hash">The entry's name, when it decoded.</param>
 /// <param name="Message">For people.</param>
-public sealed record KeyBindingAcceptance(KeyBindingAcceptanceOutcome Outcome, KeyBindingRefusal Refusal, string? Hash, string Message);
+public sealed record KeyBindingAcceptance(KeyBindingAcceptanceOutcome Outcome, KeyBindingRefusal Refusal, string? Hash, string Message)
+{
+    /// <summary>
+    /// True for an accepted or held unbind the publisher holds no receipt for. The publisher must then issue its own
+    /// receipt and store it (offer the unbind again with it): without one, the unbind stops counting if a settle later
+    /// discards its signer's branch, and the key comes back.
+    /// </summary>
+    public bool NeedsReceipt { get; init; }
+}
 
 /// <summary>Whether a bind counts at the reader's chain head, and if not, why.</summary>
 public enum KeyBindingStatus
@@ -137,6 +157,7 @@ public enum KeyBindingStatus
 public sealed class KeyBindingSet
 {
     private readonly Dictionary<string, SignedKeyBindingEntry> _entries = new Dictionary<string, SignedKeyBindingEntry>(StringComparer.Ordinal);
+    private readonly Dictionary<string, KeyBindingSource> _sources = new Dictionary<string, KeyBindingSource>(StringComparer.Ordinal);
     private readonly Dictionary<string, List<UnbindReceipt>> _receipts = new Dictionary<string, List<UnbindReceipt>>(StringComparer.Ordinal);
     private readonly List<KeyBindingAcceptance> _unreadable = new List<KeyBindingAcceptance>();
 
@@ -146,11 +167,23 @@ public sealed class KeyBindingSet
     /// <summary>Every receipt held, for every unbind.</summary>
     public IEnumerable<UnbindReceipt> Receipts => _receipts.Values.SelectMany(list => list);
 
-    /// <summary>Entries that were offered to <see cref="KeyBindingLog.Read"/> and couldn't be read, with why.</summary>
+    /// <summary>Entries and receipts that were offered to <see cref="KeyBindingLog.Read(IEnumerable{StoredKeyBindingEntry}, IEnumerable{UnbindReceipt})"/>
+    /// and couldn't be read, with why.</summary>
     public IReadOnlyList<KeyBindingAcceptance> Unreadable => _unreadable;
 
-    /// <summary>How many unbinds were stored from sync rather than pushed.</summary>
-    public int CopiedUnbinds { get; internal set; }
+    /// <summary>How many unbinds were stored from sync rather than pushed, counted from the stored entries.</summary>
+    public int CopiedUnbinds => _entries.Values.Count(entry => entry.Entry.Op == KeyBindingOp.Unbind && SourceOf(entry.Hash) == KeyBindingSource.Copy);
+
+    /// <summary>The names of the unbinds held with no receipt, ascending. A publisher issues and stores a receipt for
+    /// each (see <see cref="KeyBindingAcceptance.NeedsReceipt"/>).</summary>
+    public IReadOnlyList<string> UnbindsWithoutReceipt => _entries.Values
+        .Where(entry => entry.Entry.Op == KeyBindingOp.Unbind && ReceiptsFor(entry.Hash).Count == 0)
+        .Select(entry => entry.Hash).OrderBy(hash => hash, StringComparer.Ordinal).ToArray();
+
+    /// <summary>Where a held entry came from, or null for one the set doesn't hold.</summary>
+    /// <param name="hash">The entry's name.</param>
+    /// <returns>Pushed or copied.</returns>
+    public KeyBindingSource? SourceOf(string hash) => _sources.TryGetValue(hash, out KeyBindingSource source) ? source : null;
 
     /// <summary>The receipts held for an unbind.</summary>
     /// <param name="unbindHash">The unbind's name.</param>
@@ -168,7 +201,7 @@ public sealed class KeyBindingSet
         {
             foreach (SignedKeyBindingEntry entry in set._entries.Values)
             {
-                union.Add(entry);
+                union.Add(entry, set._sources[entry.Hash]);
             }
 
             foreach (UnbindReceipt receipt in set.Receipts)
@@ -177,7 +210,6 @@ public sealed class KeyBindingSet
             }
         }
 
-        union.CopiedUnbinds = Math.Max(CopiedUnbinds, other.CopiedUnbinds);
         return union;
     }
 
@@ -190,7 +222,19 @@ public sealed class KeyBindingSet
         return _entries.Keys.Where(hash => !other._entries.ContainsKey(hash)).OrderBy(hash => hash, StringComparer.Ordinal).ToArray();
     }
 
-    internal void Add(SignedKeyBindingEntry entry) => _entries.TryAdd(entry.Hash, entry);
+    internal void Add(SignedKeyBindingEntry entry, KeyBindingSource source)
+    {
+        if (_entries.TryAdd(entry.Hash, entry))
+        {
+            _sources[entry.Hash] = source;
+        }
+    }
+
+    internal void ReplaceReceipt(UnbindReceipt held, UnbindReceipt replacement)
+    {
+        List<UnbindReceipt> list = _receipts[held.UnbindHash];
+        list[list.IndexOf(held)] = replacement;
+    }
 
     internal void AddReceipt(UnbindReceipt receipt)
     {

@@ -33,8 +33,9 @@ public sealed class KeyBindingLog
     }
 
     /// <summary>
-    /// Reads a log as a publisher serves it. Envelopes that don't open are left out and listed in
-    /// <see cref="KeyBindingSet.Unreadable"/>; whether the rest count is <see cref="Verify"/>'s question.
+    /// Reads a log as a publisher serves it, for a reader: where each entry came from doesn't matter to
+    /// <see cref="Verify"/>, so every entry is taken as pushed. A publisher reloading its own log uses
+    /// <see cref="Read(IEnumerable{StoredKeyBindingEntry}, IEnumerable{UnbindReceipt})"/>, so its copied-unbind cap holds.
     /// </summary>
     /// <param name="envelopes">The entries' envelopes.</param>
     /// <param name="receipts">The publisher's receipts.</param>
@@ -42,16 +43,30 @@ public sealed class KeyBindingLog
     public KeyBindingSet Read(IEnumerable<byte[]> envelopes, IEnumerable<UnbindReceipt> receipts)
     {
         ArgumentNullException.ThrowIfNull(envelopes);
+        return Read(envelopes.Select(envelope => new StoredKeyBindingEntry(envelope, KeyBindingSource.Push)), receipts);
+    }
+
+    /// <summary>
+    /// Reads a stored log. Envelopes that don't open, and receipts that aren't well formed, are left out and listed in
+    /// <see cref="KeyBindingSet.Unreadable"/>; whether the rest count is <see cref="Verify"/>'s question. Receipts past
+    /// <see cref="KeyBindingLimits.MaximumReceiptsPerUnbind"/> for one unbind are kept as <see cref="Accept"/> keeps them.
+    /// </summary>
+    /// <param name="entries">The entries, with where each came from.</param>
+    /// <param name="receipts">The publisher's receipts.</param>
+    /// <returns>The set.</returns>
+    public KeyBindingSet Read(IEnumerable<StoredKeyBindingEntry> entries, IEnumerable<UnbindReceipt> receipts)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
         ArgumentNullException.ThrowIfNull(receipts);
         KeyBindingSet set = new KeyBindingSet();
-        foreach (byte[] envelope in envelopes)
+        foreach (StoredKeyBindingEntry stored in entries)
         {
-            AccountKeyCodecResult<SignedKeyBindingEntry> opened = envelope is null
+            AccountKeyCodecResult<SignedKeyBindingEntry> opened = stored?.Envelope is null
                 ? AccountKeyCodecResult<SignedKeyBindingEntry>.Failure("A null envelope.")
-                : KeyBindingEntryCodec.Open(envelope, _signatures);
+                : KeyBindingEntryCodec.Open(stored.Envelope, _signatures);
             if (opened.Succeeded)
             {
-                set.Add(opened.Value!);
+                set.Add(opened.Value!, stored!.Source == KeyBindingSource.Copy ? KeyBindingSource.Copy : KeyBindingSource.Push);
             }
             else
             {
@@ -61,9 +76,13 @@ public sealed class KeyBindingLog
 
         foreach (UnbindReceipt receipt in receipts)
         {
-            if (receipt is not null)
+            if (IsWellFormed(receipt))
             {
-                set.AddReceipt(receipt);
+                StoreReceipt(set, receipt);
+            }
+            else
+            {
+                set.Unread(Refused(KeyBindingRefusal.Malformed, null, "A receipt isn't well formed."));
             }
         }
 
@@ -72,7 +91,9 @@ public sealed class KeyBindingLog
 
     /// <summary>
     /// A publisher's decision on an offered entry, against its own chain head. An accepted entry, and its receipt if one
-    /// came with it, is added to <paramref name="set"/>.
+    /// came with it, is added to <paramref name="set"/>. The publisher must hold a receipt for every unbind it accepts,
+    /// pushed or copied: when <see cref="KeyBindingAcceptance.NeedsReceipt"/> is true, it issues its own and offers the
+    /// unbind again with it.
     /// </summary>
     /// <param name="set">The publisher's log.</param>
     /// <param name="envelope">The offered entry.</param>
@@ -98,15 +119,15 @@ public sealed class KeyBindingLog
             return Refused(KeyBindingRefusal.WrongAccount, signed.Hash, "The entry names another account or level.");
         }
 
-        bool receiptCovers = receipt is not null && receipt.UnbindHash == signed.Hash && receipt.AccountId == entry.AccountId && receipt.Level == entry.Level;
+        bool receiptCovers = IsWellFormed(receipt) && receipt!.UnbindHash == signed.Hash && receipt.AccountId == entry.AccountId && receipt.Level == entry.Level;
         if (set.Entries.ContainsKey(signed.Hash))
         {
             if (receiptCovers)
             {
-                set.AddReceipt(receipt!);
+                StoreReceipt(set, receipt!);
             }
 
-            return new KeyBindingAcceptance(KeyBindingAcceptanceOutcome.Held, KeyBindingRefusal.None, signed.Hash, "The publisher already holds this entry.");
+            return Answer(set, signed, KeyBindingAcceptanceOutcome.Held, "The publisher already holds this entry.");
         }
 
         if (source == KeyBindingSource.Push)
@@ -124,24 +145,19 @@ public sealed class KeyBindingLog
             }
         }
 
-        KeyBindingAcceptance? refusal = entry.Op == KeyBindingOp.Bind ? CheckBind(set, signed, chain) : CheckUnbind(set, signed, chain, source, receiptCovers);
+        KeyBindingAcceptance? refusal = entry.Op == KeyBindingOp.Bind ? CheckBind(set, signed, chain, source) : CheckUnbind(set, signed, chain, source, receiptCovers);
         if (refusal is not null)
         {
             return refusal;
         }
 
-        set.Add(signed);
-        if (entry.Op == KeyBindingOp.Unbind && source == KeyBindingSource.Copy)
-        {
-            set.CopiedUnbinds++;
-        }
-
+        set.Add(signed, source);
         if (receiptCovers)
         {
-            set.AddReceipt(receipt!);
+            StoreReceipt(set, receipt!);
         }
 
-        return new KeyBindingAcceptance(KeyBindingAcceptanceOutcome.Accepted, KeyBindingRefusal.None, signed.Hash, "Accepted.");
+        return Answer(set, signed, KeyBindingAcceptanceOutcome.Accepted, "Accepted.");
     }
 
     /// <summary>
@@ -240,7 +256,7 @@ public sealed class KeyBindingLog
             : KeyBindingStatus.Live;
     }
 
-    private KeyBindingAcceptance? CheckBind(KeyBindingSet set, SignedKeyBindingEntry signed, AccountKeyState chain)
+    private KeyBindingAcceptance? CheckBind(KeyBindingSet set, SignedKeyBindingEntry signed, AccountKeyState chain, KeyBindingSource source)
     {
         KeyBindingEntry entry = signed.Entry;
         if (chain.Level == ProcessModes.Prod)
@@ -267,7 +283,8 @@ public sealed class KeyBindingLog
                 return Refused(KeyBindingRefusal.ProofInvalid, signed.Hash, "The possession proof doesn't verify.");
             }
 
-            if (set.Entries.Values.Any(held => held.Entry.Op == KeyBindingOp.Bind && held.Entry.Replaces is null && held.Entry.Nonce == entry.Nonce))
+            // A copied origin is stored even when it shares a nonce, so a reader holding both voids both (rule 3).
+            if (source == KeyBindingSource.Push && set.Entries.Values.Any(held => held.Entry.Op == KeyBindingOp.Bind && held.Entry.Replaces is null && held.Entry.Nonce == entry.Nonce))
             {
                 return Refused(KeyBindingRefusal.DuplicateNonce, signed.Hash, "Another bind already carries this nonce.");
             }
@@ -295,14 +312,19 @@ public sealed class KeyBindingLog
             return Refused(KeyBindingRefusal.BindNotFound, signed.Hash, "The publisher doesn't hold a bind of this fingerprint yet.");
         }
 
-        List<string> warnings = new List<string>();
-        List<string> honoured = set.Entries.Values
-            .Where(held => held.Entry.Op == KeyBindingOp.Unbind && held.Entry.Fingerprint == entry.Fingerprint && IsHonoured(set, held, chain, warnings))
-            .Select(held => held.Hash)
-            .ToList();
-        if (binds.All(bind => honoured.Any(unbind => !bind.Entry.Acknowledges.Contains(unbind, StringComparer.Ordinal))))
+        if (source == KeyBindingSource.Push)
         {
-            return Refused(KeyBindingRefusal.DuplicateUnbind, signed.Hash, "Every bind of this fingerprint is already revoked.");
+            // Only a pushed unbind can be a duplicate. A copied one is stored, so two publishers that each took an unbind of
+            // the same key converge, and a later bind that acknowledges only one of them can't come back to life.
+            List<string> warnings = new List<string>();
+            List<string> honoured = set.Entries.Values
+                .Where(held => held.Entry.Op == KeyBindingOp.Unbind && held.Entry.Fingerprint == entry.Fingerprint && IsHonoured(set, held, chain, warnings))
+                .Select(held => held.Hash)
+                .ToList();
+            if (binds.All(bind => honoured.Any(unbind => !bind.Entry.Acknowledges.Contains(unbind, StringComparer.Ordinal))))
+            {
+                return Refused(KeyBindingRefusal.DuplicateUnbind, signed.Hash, "Every bind of this fingerprint is already revoked.");
+            }
         }
 
         if (source == KeyBindingSource.Copy)
@@ -340,6 +362,35 @@ public sealed class KeyBindingLog
         }
 
         return true;
+    }
+
+    private static KeyBindingAcceptance Answer(KeyBindingSet set, SignedKeyBindingEntry signed, KeyBindingAcceptanceOutcome outcome, string message)
+        => new KeyBindingAcceptance(outcome, KeyBindingRefusal.None, signed.Hash, message)
+        {
+            NeedsReceipt = signed.Entry.Op == KeyBindingOp.Unbind && set.ReceiptsFor(signed.Hash).Count == 0,
+        };
+
+    private static bool IsWellFormed(UnbindReceipt? receipt) => receipt is not null && receipt.Signature is not null && receipt.Payload().Succeeded;
+
+    private void StoreReceipt(KeyBindingSet set, UnbindReceipt receipt)
+    {
+        IReadOnlyList<UnbindReceipt> held = set.ReceiptsFor(receipt.UnbindHash);
+        if (held.Count < _limits.MaximumReceiptsPerUnbind)
+        {
+            set.AddReceipt(receipt);
+            return;
+        }
+
+        if (!UnbindReceiptCheck.Verifies(receipt, _receiptKeys, _signatures))
+        {
+            return;
+        }
+
+        UnbindReceipt? unverified = held.FirstOrDefault(existing => !UnbindReceiptCheck.Verifies(existing, _receiptKeys, _signatures));
+        if (unverified is not null && !held.Any(existing => existing.Signature.AsSpan().SequenceEqual(receipt.Signature)))
+        {
+            set.ReplaceReceipt(unverified, receipt);
+        }
     }
 
     private static int Counted(KeyBindingSet set, AccountKeyState chain) => set.Entries.Values.Count(held => held.Entry.Op == KeyBindingOp.Unbind || CanBeLive(held.Entry, chain));
@@ -396,8 +447,9 @@ public sealed class KeyBindingLog
         {
             return verifier.Verify(origin.PublicKey, statement, origin.PossessionProof);
         }
-        catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
+            // A verifier should return false, not throw; whatever it throws, the proof doesn't verify.
             return false;
         }
     }

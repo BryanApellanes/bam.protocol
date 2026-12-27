@@ -15,6 +15,8 @@ public interface IPossessionProofVerifier
     /// <param name="statement">The possession statement.</param>
     /// <param name="proof">The proof the entry carries.</param>
     /// <returns>True when the proof verifies.</returns>
+    /// <remarks>Return false for a proof that doesn't verify, malformed blobs included; don't throw. The log treats any
+    /// exception as an invalid proof, so one bad entry can't stop an account being judged.</remarks>
     bool Verify(byte[] publicKey, string statement, byte[] proof);
 }
 
