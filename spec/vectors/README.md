@@ -47,7 +47,7 @@ public sealed class Address { string Line1; string? Line2; string City; string P
 public sealed class OrderLine { string Sku; int Quantity; decimal UnitPrice; }
 public sealed class Order
 {
-    OrderId Id; long Number; OrderStatus Status; OrderFlags Flags; Address ShipTo; Address? BillTo;
+    OrderId Id; long Number; UInt128 LedgerKey; OrderStatus Status; OrderFlags Flags; Address ShipTo; Address? BillTo;
     List<OrderLine> Lines; DateTimeOffset PlacedAt; DateTimeOffset? ShippedAt;
     Dictionary<string, string> Tags; string? Note;
 }
@@ -71,11 +71,12 @@ What each part pins, by design section:
 |---|---|
 | `service-description.json` `documents` `served` | New Types (`ServiceDescription`, `OperationDescription`, `ParameterDescription` / `TypeReference` / `TypeDescription`); Where the builder lives (`access`, `proof`, `proofRequiredAtOrAbove`); Who sees the list (an Execute-level list leaves out `CancelOrder`); Data types (`bam-wire/1` names and kinds) |
 | `documents` `fromAssembly` | Where the builder lives: `proof` is `required` only from `[RequireRequestProof]`, else `unspecified`; no `proofRequiredAtOrAbove` |
-| `refused` (kind, format, wire format, operation id, identifier) | Peers (`peer` refused); Deferred to the stories (bam.js#35 and bam.py#7: unknown format, an operation id naming another service or method, `__proto__`) |
+| `documents` `servedSpaced` | Signing, check 4: the hash is over the bytes received, so other bytes for the same object carry their own statement |
+| `refused` (kind, format, wire format, operation id, identifier) | Peers (`peer` refused); Deferred to the stories (bam.js#35 and bam.py#7: unknown format, a description whose `name` isn't the service asked for (reason `name`), an operation id naming another service or method; bam.js only: `__proto__`, `then`, `constructor`). `languages` lists the clients and emitters that must refuse the document; any other accepts it |
 | `client-statement.json` `accepted`, first case | Signing: the eight lines, the header, ECDSA P-256 with SHA-256 in DER, the body and description hashes |
-| `accepted` source file, `all`, expected list, five minutes ahead, `next` | Signing: `language`, `list` and check 3, check 5, Keys and pins (a planned key change) |
-| `refused` | Signing, What a client checks: each of checks 1 to 5 failing alone; a tampered description (check 4); a wrong statement version; bad signatures (check 1); a missing statement (bam.js#35 and bam.py#7) |
-| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered, an older statement with the same body, an older one with another body, times kept per list |
+| `accepted` source file, `all`, expected list, five minutes ahead, round trip, `next` | Signing: `language`, `list` and check 3, check 5, check 4 over `servedSpaced`, Keys and pins (a planned key change) |
+| `refused` | Signing, What a client checks: each of checks 1 to 5 failing alone; a tampered description (check 4); a wrong statement version; bad signatures (check 1); a missing statement (bam.js#35 and bam.py#7); malformed headers and statements, padding included |
+| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered; an older statement with the same body; an older one with another body; the newest time kept; an equal time; a change of list (bam.protocol#237); times kept per list, language and service; statements refused for their signature or body hash not remembered |
 
 **Pinned by these vectors; design silent.** Each of these is a choice the design doesn't make. The
 C# stories either keep it or change these files:
@@ -84,27 +85,65 @@ C# stories either keep it or change these files:
   `access`, `proof` and `proofRequiredAtOrAbove`. A type reference is
   `{"kind", "type", "nullable"}`; an array has `element` and a map has `value` in place of `type`.
   `nullable` is always present. An object type has `members` (each `{"name", "type"}`, with the
-  `bam-wire/1` member name); an enum or flags type has `values`, its member names as declared,
-  zero-valued ones included.
+  `bam-wire/1` member name); an enum or flags type has `values`, its member names.
+- **Enum and flags values.** The design's Data types table settles the wire: an `enum` value is its
+  name as declared, and a `[Flags]` value is an array of names. So a description carries names only,
+  never numbers (design silent from here on):
+  - an `enum`'s `values` are its names in declaration order, a zero-valued name included;
+  - a `[Flags]` enum's `values` are its single-bit names in declaration order. The zero value is the
+    empty array `[]` and is not listed (`OrderFlags.None` above). A combined value goes on the wire as
+    the array of its single-bit names in declaration order (`["Gift","Express"]`);
+  - the builder refuses a `[Flags]` enum that declares a combined member (`ReadWrite = Read | Write`)
+    or a value with a bit no declared single-bit member names, and names the member. A name could
+    otherwise stand for two bits, which an emitter numbering names itself would get wrong;
+  - an emitter that writes a C# enum numbers a flags enum's names 1, 2, 4, … in order, and any enum's
+    numbers never reach the wire, because `WireFormat` writes names.
 - **Primitive names**: `string`, `bool`, `char`, `byte`, `sbyte`, `short`, `ushort`, `int`, `uint`,
   `long`, `ulong`, `int128`, `uint128`, `float`, `double`, `decimal`, `dateTime`, `dateTimeOffset`,
   `dateOnly`, `timeOnly`, `guid`, `uri`, `timeSpan`, `bytes`. A typed id is described as its primitive.
-  A client reads `long`, `ulong`, `int128`, `uint128` and `decimal` values as text (Data types).
-- **Type names** are the CLR simple name; `types` is sorted by name, and operations by method name.
+  `uint128` is its own name, so a client knows the range to check. A typed id is described as its
+  primitive.
+- **Large numbers are text on the wire, never JSON numbers** (the design's Data types table):
+  - `long`, `ulong`, `int128` and `uint128` values are a JSON string of decimal digits, as .NET's
+    invariant `ToString()` writes them: an optional `-` for the signed types, no `+`, no leading zeros
+    (`"0"` for zero), no exponent, no spaces. bam.js reads them as `bigint`, bam.py as `int`;
+  - `decimal` values are a JSON string, `decimal.ToString("G", CultureInfo.InvariantCulture)`: an
+    optional `-`, digits, `.` as the separator, no exponent, and the scale kept (`"12.50"` stays
+    `"12.50"`). bam.js keeps the string, bam.py reads `decimal.Decimal`;
+  - a host refuses a JSON number for a 64-bit member under `bam-wire/1` with 400 naming the member
+    (design). Treating the 128-bit types and `decimal` the same way is pinned here.
+
+  Value vectors for these come from the real handler in the `bam-wire/1` story, not from this file.
+- **Type names** are the CLR simple name. The builder refuses two described types with one simple name and
+  names both, so one shape never silently replaces another. `types` is sorted by name and `operations`
+  by method name, both ordinal (by UTF-16 code unit), never by culture.
 - **`returns`** is `null` for `void` and `Task`; `Task<T>` is described as `T`.
 - **`transports`** is `["http"]` for `kind: "web"`.
 - **Member order** follows the design's New Types row (`name`, `kind`, `transports`, `operations`,
-  `types`, `format`, `wireFormat`, then `proofRequiredAtOrAbove` from a host). Readers must not
-  depend on order.
+  `types`, `format`, `wireFormat`, then `proofRequiredAtOrAbove` from a host). Inside an operation
+  the vectors write `name`, `operationIdentifier`, `access`, `proof`, `parameters`, `returns`, which
+  differs from the design's row. Readers must not depend on order.
 - **No canonical form.** The statement signs the hash of the bytes served, so a description is
   never canonicalized: a client hashes the bytes it received and must not re-serialize them. The
-  vectors serve compact JSON (Newtonsoft's `Formatting.None`), UTF-8 with no byte-order mark.
+  vectors serve compact JSON (Newtonsoft's `Formatting.None`), UTF-8 with no byte-order mark, and
+  `servedSpaced` is the same object as other bytes (indented, reordered, a `\u` escape). A client
+  that parses and re-serializes before hashing refuses its good statement.
 - **Statement encodings**: base64url without padding (as everywhere on this wire); the header splits
-  at its one `.`; the signature is verified over the decoded statement bytes before they are parsed.
+  at its one `.`, and a padded header is refused; the signature is verified over the decoded
+  statement bytes before they are parsed. Signatures are not normalized: a high S is accepted (the
+  first accepted case has one), unlike the account key chain, which requires a low S.
 - **Statement parsing**: exactly eight lines, no `\r`, no trailing newline; `signed at` has no
   leading zero; any other first line is refused as a wrong version.
 - **Limits**: "no more than five minutes ahead" is inclusive (`now + 300` is accepted); check 6's
-  "not older than" accepts an equal time.
+  "not older than" accepts an equal time, even for another body.
+- **The remembered time is the newest accepted**, kept per audience, service, language and list.
+  Accepting an older statement with the same body doesn't lower it, and a refused statement, for
+  any reason, is never remembered.
+- **A change of list** is accepted and reported, never refused (bam.protocol#237: an access level
+  can really change). An accepted step's `listChange` names the list last accepted for the same
+  audience, service and language and the new one when they differ, else `null`; check 6 starts fresh
+  for a list the client hasn't seen. The design itself is silent; "last accepted" as the comparison
+  is pinned here.
 - **For `json`, a description hash that differs from the body hash is refused.** The design says the
   two are the same, but lists no check for it.
 - **`list` values** are `BamAccess` names (`Read`, `Execute`, `Write`) or `all`. The owner's answer

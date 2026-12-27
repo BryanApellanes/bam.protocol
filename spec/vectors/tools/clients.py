@@ -75,6 +75,7 @@ TYPES = [
     {'name': 'Order', 'kind': 'object', 'members': [
         member('id', primitive('string')),
         member('number', primitive('long')),
+        member('ledgerKey', primitive('uint128')),
         member('status', named('enum', 'OrderStatus')),
         member('flags', named('flags', 'OrderFlags')),
         member('shipTo', named('object', 'Address')),
@@ -85,7 +86,7 @@ TYPES = [
         member('tags', dictionary(primitive('string'))),
         member('note', primitive('string', nullable=True)),
     ]},
-    {'name': 'OrderFlags', 'kind': 'flags', 'values': ['None', 'Gift', 'Express']},
+    {'name': 'OrderFlags', 'kind': 'flags', 'values': ['Gift', 'Express']},
     {'name': 'OrderLine', 'kind': 'object', 'members': [
         member('sku', primitive('string')),
         member('quantity', primitive('int')),
@@ -281,7 +282,13 @@ def check(header, body, expected, pins, now, remembered):
             return 'refused', 'older', None
     if key not in remembered or signed_at >= remembered[key][0]:
         remembered[key] = (signed_at, body_hash)
-    return 'accepted', None, list_name
+    # A change of list is accepted and reported with both names (bam.protocol#237): compared with the list last
+    # accepted for the same audience, service and language.
+    last_list = remembered.get(('last list', audience, service, language))
+    remembered[('last list', audience, service, language)] = list_name
+    if last_list is not None and last_list != list_name:
+        return 'accepted', None, list_name, {'from': last_list, 'to': list_name}
+    return 'accepted', None, list_name, None
 
 
 def write_all():
@@ -292,9 +299,26 @@ def write_all():
     older_body = body_of(older)
     older_hash = sha256_hex(older_body)
 
+    # The served description as another serializer might write it: indented, format first, and one name written with
+    # a \u escape. Parsing it gives the same object as served; re-serializing it gives other bytes, so a client that
+    # hashes anything but the bytes it received refuses this good statement.
+    reordered = {'format': current['format']}
+    reordered.update((key, value) for key, value in current.items() if key != 'format')
+    spaced_body = json.dumps(reordered, indent=2, ensure_ascii=False).replace('"name": "Echo"', '"name": "\\u0045cho"', 1)
+    assert '\\u0045cho' in spaced_body
+    spaced_body = (spaced_body + '\n').encode('utf-8')
+    assert json.loads(spaced_body) == current and spaced_body != current_body
+    spaced_entry = {'name': 'servedSpaced', 'why': 'The served description as other bytes: indented, format first, '
+                    'a trailing newline and "\\u0045cho" for "Echo". It parses to the same object as served, and its '
+                    'own hash is what its statement signs.', 'bodyBase64': g.b64(spaced_body),
+                    'sha256': sha256_hex(spaced_body)}
+
     refused_descriptions = [
         ('a peer description', 'kind is "peer". Every emitter and createServiceClient refuse it (design: Peers).',
          'kind', description(current['operations'], 'Execute', kind='peer', transports=['tcp', 'udp'])),
+        ('a description for another service', 'name is AdminService; the client asked for SampleService. The '
+         'statement names SampleService, so only the description check refuses it.', 'name',
+         description(current['operations'], 'Execute', name='AdminService')),
         ('an unknown description format', 'format is not bam-service-description/1.', 'format',
          description(current['operations'], 'Execute', format_='bam-service-description/2')),
         ('an unknown wire format', 'wireFormat is not bam-wire/1, the only value format a generated client speaks.',
@@ -312,12 +336,26 @@ def write_all():
                                                     operationIdentifier='Bam.Sample.SampleService+__proto__, Bam.Sample')],
                      'Execute')),
     ]
+    refused_descriptions += [
+        ('an operation named then', 'An object with a then method is treated as a promise when awaited, so bam.js '
+         'refuses it (design: Deferred to the stories).', 'identifier',
+         description(current['operations'] + [dict(current['operations'][0], name='then',
+                                                    operationIdentifier='Bam.Sample.SampleService+then, Bam.Sample')],
+                     'Execute')),
+        ('an operation named constructor', 'bam.js refuses it (design: Deferred to the stories).', 'identifier',
+         description(current['operations'] + [dict(current['operations'][0], name='constructor',
+                                                    operationIdentifier='Bam.Sample.SampleService+constructor, Bam.Sample')],
+                     'Execute')),
+    ]
     refused_entries = []
     for name, why, reason, document in refused_descriptions:
         entry = document_entry(name, why, document)
         # The object is left out to keep the file small; each differs from "served" only as why says.
         del entry['description']
         entry['reason'] = reason
+        # Who must refuse it. The reserved JavaScript names are bam.js's only: bam.py and the C# emitter apply their own
+        # IdentifierPolicy, which these names pass.
+        entry['languages'] = ['js'] if reason == 'identifier' else ['cs', 'js', 'py']
         body = body_of(document)
         # Signed like a good one, so only the description check refuses it, never the statement.
         entry['statement'] = header_value(statement_text(AUDIENCE, SERVICE, 'json', 'Execute', entry['sha256'],
@@ -334,7 +372,7 @@ def write_all():
                        'client-statement.json signs it. "fromAssembly" is what bam gen builds from the assembly. '
                        '"previous" is an older build of the served list. Every refused document comes with a valid '
                        'statement (checked as refusedStatementClient says), so a client accepts the statement and then refuses '
-                       'the description for reason.',
+                       'the description for reason when its language is in languages; any other accepts it.',
         'format': DESCRIPTION_FORMAT,
         'wireFormat': WIRE_FORMAT,
         'refusedStatementClient': {'configuredAudience': AUDIENCE, 'askedService': SERVICE, 'askedLanguage': 'json',
@@ -347,6 +385,7 @@ def write_all():
                            'where [RequireRequestProof] is declared (CancelOrder), else "unspecified"; no '
                            'proofRequiredAtOrAbove.', from_assembly()),
             document_entry('previous', 'An older build of the served list, without PlaceOrder.', older),
+            spaced_entry,
         ],
         'refused': refused_entries,
     })
@@ -412,6 +451,10 @@ def write_all():
                        'accepted', list_name='all', list_reported='all'),
         statement_case('signed at exactly five minutes ahead', 'The limit is inclusive: now + 300 is accepted.',
                        'accepted', signed_at=NOW + FUTURE_LIMIT),
+        statement_case('a body a JSON round trip would change', 'servedSpaced: indented, reordered and escaped. Hash '
+                       'the bytes received; never parse and re-serialize before hashing.', 'accepted', body=spaced_body,
+                       body_name='servedSpaced', body_sha256=sha256_hex(spaced_body),
+                       description_sha256=sha256_hex(spaced_body)),
         statement_case('signed by next, with both keys pinned', 'During a planned key change the operator pins current '
                        'and next; a statement signed after next became current verifies.', 'accepted', signer=HOST_NEXT,
                        pin_set=[HOST.fingerprint(), HOST_NEXT.fingerprint()]),
@@ -445,8 +488,9 @@ def write_all():
                        signed_at=NOW + FUTURE_LIMIT + 1),
         statement_case('a trailing newline', 'Nine lines: the statement has no trailing newline. Signed over this text.',
                        'refused', 'malformed', audience=AUDIENCE, signed_at=str(NOW) + '\n'),
-        statement_case('a CRLF line ending', 'Lines are joined by \\n only. Signed over this text.', 'refused',
-                       'malformed', audience=AUDIENCE + '\r'),
+        statement_case('a CRLF line ending', 'Lines are joined by \\n only: the list line ends in \\r and the caller '
+                       'names no list, so nothing but the line ending refuses it. Signed over this text.', 'refused',
+                       'malformed', list_name='Execute\r'),
         statement_case('signed at with a leading zero', 'signed at is plain decimal. Signed over this text.', 'refused',
                        'malformed', signed_at='0' + str(NOW)),
     ]
@@ -466,14 +510,24 @@ def write_all():
     no_dot_case = {'name': 'a header without the dot', 'why': 'The header is <statement>.<signature>.',
                    'client': dict(first['client']), 'body': 'served',
                    'header': no_dot, 'expect': 'refused', 'reason': 'malformed'}
-    refused = [missing] + refused + [seven_case, no_dot_case]
+    statement_part, signature_part = first['header'].split('.')
+    padded = statement_part + '=' * (-len(statement_part) % 4) + '.' + signature_part + '=' * (-len(signature_part) % 4)
+    assert '=' in padded
+    assert check(padded, current_body, expected, pins, NOW, {})[:2] == ('refused', 'malformed')
+    padded_case = {'name': 'a padded header', 'why': 'The first case\'s header with = padding added. base64url here has '
+                   'no padding.', 'client': dict(first['client']), 'body': 'served', 'header': padded,
+                   'expect': 'refused', 'reason': 'malformed'}
+    refused = [missing] + refused + [seven_case, no_dot_case, padded_case]
 
-    def step(signed_at, now, body, body_name, outcome, reason=None, list_name='Execute', client_list=None):
+    def step(signed_at, now, body, body_name, outcome, reason=None, list_name='Execute', client_list=None,
+             language='json', service=SERVICE, signer=HOST, signed_body=None):
         assert BODIES.setdefault(body_name, body) == body
-        body_hash = sha256_hex(body)
-        text = statement_text(AUDIENCE, SERVICE, 'json', list_name, body_hash, body_hash, signed_at)
-        return {'nowUnixSeconds': now, 'expectedList': client_list, 'body': body_name,
-                'statement': text, 'header': header_value(text, HOST), 'expect': outcome, 'reason': reason}
+        body_hash = sha256_hex(body if signed_body is None else signed_body)
+        description_hash = body_hash if language == 'json' else current_hash
+        text = statement_text(AUDIENCE, service, language, list_name, body_hash, description_hash, signed_at)
+        return {'nowUnixSeconds': now, 'askedService': service, 'askedLanguage': language, 'expectedList': client_list,
+                'body': body_name, 'statement': text, 'signingKey': signer.name, 'header': header_value(text, signer),
+                'expect': outcome, 'reason': reason}
 
     sequences = [
         ('a time too far ahead is refused and not remembered', 'Had the first time been remembered, the second '
@@ -489,22 +543,54 @@ def write_all():
         ('a newer statement is accepted', 'A restart or rollback signs with a newer time.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),
           step(NOW + 60, NOW + 60, older_body, 'previous', 'accepted')]),
-        ('times are remembered per list', 'An older statement for another list is judged against that list only.',
+        ('a change of list is accepted, reported, and remembered per list', 'The caller named no list. The second '
+         'statement names Read after Execute was accepted for the same audience, service and language: it is '
+         'accepted, the result names both lists (listChange), and check 6 starts fresh for Read, so its older time '
+         'is not refused.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),
           step(NOW - 10, NOW, older_body, 'previous', 'accepted', list_name='Read')]),
+        ('the newest time is kept', 'Accepting an older statement with the same body does not lower the remembered '
+         'time: it stays at the newest. A client that keeps the last accepted time instead accepts the replay of '
+         'previous at NOW - 10. Check 6.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 20, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 10, NOW, older_body, 'previous', 'refused', 'older')]),
+        ('an equal time with another body is accepted', '"Not older than" accepts an equal time: two copies of a host '
+         'may sign different bodies in one second.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW, NOW, older_body, 'previous', 'accepted')]),
+        ('times are remembered per language', 'json and js are kept apart: an older js statement is judged against '
+         'js only.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 10, NOW, js_body, 'illustrative js source', 'accepted', language='js')]),
+        ('times are remembered per service', 'An older statement for another service is judged against that service '
+         'only.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 10, NOW, older_body, 'previous', 'accepted', service='OtherService')]),
+        ('a statement refused for its signature is not remembered', 'Its time (NOW + 60) must not be kept, or the good '
+         'statement after it, for another body, would be refused as older.',
+         [step(NOW + 60, NOW, older_body, 'previous', 'refused', 'signature', signer=STRANGER),
+          step(NOW, NOW, current_body, 'served', 'accepted')]),
+        ('a statement refused for its body hash is not remembered', 'It signs previous\'s hash at NOW + 60 but the '
+         'body received is served. Its time must not be kept, or the good statement after it, for another body, would '
+         'be refused as older.',
+         [step(NOW + 60, NOW, current_body, 'served', 'refused', 'body-hash', signed_body=older_body),
+          step(NOW, NOW, older_body, 'previous', 'accepted')]),
     ]
     sequence_entries = []
     for name, why, steps in sequences:
         remembered = {}
         for entry in steps:
             got = check(entry['header'], BODIES[entry['body']],
-                        dict(expected, list=entry['expectedList']), pins, entry['nowUnixSeconds'], remembered)
+                        dict(expected, list=entry['expectedList'], service=entry['askedService'],
+                             language=entry['askedLanguage']), pins, entry['nowUnixSeconds'], remembered)
             assert got[:2] == (entry['expect'], entry['reason']), (name, got)
             if entry['reason'] is None:
                 del entry['reason']
+                entry['reportedList'] = got[2]
+                entry['listChange'] = got[3]
         sequence_entries.append({'name': name, 'why': why,
-                                 'client': {'configuredAudience': AUDIENCE, 'askedService': SERVICE, 'askedLanguage': 'json',
-                                            'pinnedFingerprints': pins, 'signingKey': HOST.name},
+                                 'client': {'configuredAudience': AUDIENCE, 'pinnedFingerprints': pins},
                                  'steps': steps})
 
     g.write('client-statement.json', {
@@ -515,7 +601,10 @@ def write_all():
                        'by the host key; a pin is the key fingerprint (keys.json). Each case gives what the client was '
                        'configured with and asked for, the body it received, the header, and the outcome. reason labels '
                        'which check refuses; the labels are these vectors\' names, not wire values. Each sequence starts '
-                       'with nothing remembered and runs its steps in order on one client. body names an entry of bodies (base64); '
+                       'with nothing remembered and runs its steps in order on one client; each step says what was asked for and '
+                       'which key signed it. A refused statement is never remembered. An accepted step gives reportedList and '
+                       'listChange (null, or the list last accepted for that audience, service and language and the new '
+                       'one, when they differ). body names an entry of bodies (base64); '
                        '"served" and "previous" are the documents of the same names in service-description.json.',
         'statementTag': STATEMENT_TAG,
         'futureLimitSeconds': FUTURE_LIMIT,
