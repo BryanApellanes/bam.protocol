@@ -53,6 +53,7 @@ public sealed class McpHttpClient : IAsyncDisposable
     private string? _negotiatedVersion;
     private bool _stateless;
     private int _nextId;
+    private int _lastToolCallId;
 
     /// <summary>Makes the client.</summary>
     /// <param name="http">The client to post with, carrying whatever authentication the server needs.</param>
@@ -95,6 +96,12 @@ public sealed class McpHttpClient : IAsyncDisposable
 
     /// <summary>Whether the server answered in 2026-07-28 or later, so a tool call can come back "input required".</summary>
     public bool TakesInputRounds => _negotiatedVersion is { Length: 10 } version && string.CompareOrdinal(version, ProtocolVersion) >= 0;
+
+    /// <summary>
+    /// The JSON-RPC id of the <c>tools/call</c> this client sent most recently, or null before the first.  A caller that
+    /// stops a held call on a 2025-11-25 session names it in <see cref="NotifyCancelledAsync"/>.
+    /// </summary>
+    public int? LastToolCallId => Volatile.Read(ref _lastToolCallId) > 0 ? Volatile.Read(ref _lastToolCallId) : null;
 
     /// <summary>The server's session id, once it has handed one out.</summary>
     public string? SessionId => _sessionId;
@@ -181,7 +188,8 @@ public sealed class McpHttpClient : IAsyncDisposable
     {
         if (ex.RpcCode is not null)
         {
-            return true;
+            // An internal error is the server failing, not a server that doesn't know the method.
+            return ex.RpcCode != -32603;
         }
 
         return ex.Status is HttpStatusCode.BadRequest or HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotAcceptable
@@ -489,6 +497,10 @@ public sealed class McpHttpClient : IAsyncDisposable
     private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken, TimeSpan? timeout = null, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation = null)
     {
         int id = Interlocked.Increment(ref _nextId);
+        if (method == "tools/call")
+        {
+            Volatile.Write(ref _lastToolCallId, id);
+        }
         if (_stateless)
         {
             // 2026-07-28 has no session: every request says which revision it speaks and what the client can do.
@@ -525,9 +537,34 @@ public sealed class McpHttpClient : IAsyncDisposable
         return result.Clone();
     }
 
-    private async Task NotifyAsync(string method, CancellationToken cancellationToken)
+    /// <summary>
+    /// Tells the server the client has stopped waiting for a request (<c>notifications/cancelled</c>).  Stopping a held
+    /// tool call on a 2025-11-25 session uses this: that revision has no request state, so a second <c>tools/call</c>
+    /// would be a new call.
+    /// </summary>
+    /// <param name="requestId">The JSON-RPC id of the stopped request, such as <see cref="LastToolCallId"/>.</param>
+    /// <param name="reason">Why, for the server's log.</param>
+    /// <param name="cancellationToken">Cancels the notification.</param>
+    /// <returns>A task that completes when the server has taken the notification.</returns>
+    public async Task NotifyCancelledAsync(int requestId, string? reason, CancellationToken cancellationToken = default)
+    {
+        JsonObject parameters = new JsonObject { ["requestId"] = requestId };
+        if (reason is not null)
+        {
+            parameters["reason"] = reason;
+        }
+
+        await NotifyAsync("notifications/cancelled", cancellationToken, parameters).ConfigureAwait(false);
+    }
+
+    private async Task NotifyAsync(string method, CancellationToken cancellationToken, JsonObject? parameters = null)
     {
         JsonObject message = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
+        if (parameters is not null)
+        {
+            message["params"] = parameters;
+        }
+
         await PostAsync(message, RequestTimeout, cancellationToken).ConfigureAwait(false);
     }
 

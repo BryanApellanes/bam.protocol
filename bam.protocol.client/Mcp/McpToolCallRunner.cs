@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Bam.Protocol.Client.Mcp;
 
@@ -10,7 +11,10 @@ namespace Bam.Protocol.Client.Mcp;
 /// </summary>
 public interface IMcpApprovalPresenter
 {
-    /// <summary>The server sent a link for the person to open; called at most once per call.</summary>
+    /// <summary>
+    /// The server sent a link for the person to open: called once for each different link, up to
+    /// <see cref="McpToolCallRunner.MaxLinks"/> per call.  Only a link shown here is ever answered <c>accept</c>.
+    /// </summary>
     /// <param name="link">The checked link: https, on the MCP server's own host.</param>
     /// <param name="message">The server's message for the person, unsanitised, or null.</param>
     void ShowLink(Uri link, string? message);
@@ -40,10 +44,13 @@ public enum McpCallEnding
     /// <summary>The tool ran and answered.</summary>
     Ran,
 
-    /// <summary>The tool ran, or was refused for a reason that isn't an approval's ending, and reported an error.</summary>
+    /// <summary>
+    /// The tool reported an error: it ran and failed, it was refused for a reason that isn't an approval's ending, or the
+    /// answer doesn't have the shape of an approval's ending.  It may have had effects.
+    /// </summary>
     Failed,
 
-    /// <summary>The approval was denied.</summary>
+    /// <summary>The approval was denied, or the call was refused before it could be put to anyone; it didn't run.</summary>
     Denied,
 
     /// <summary>The approval was declined or cancelled in the client.</summary>
@@ -77,13 +84,28 @@ public enum McpCallEnding
 /// <param name="Rounds">How many requests the call took, retries included.</param>
 public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Ending, int Rounds)
 {
+    private static readonly TimeSpan MatchLimit = TimeSpan.FromSeconds(1);
+
+    // bambot's approval endings (McpToolBridge): each is the whole answer, one line, naming the tool in quotes.
+    private static readonly Regex DidntRun = new Regex(@"\A'[^'\r\n]{1,256}' didn't run: (?<how>[^\r\n]+)\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex AlreadyRanSentence = new Regex(@"\AThis approved call to '[^'\r\n]{1,256}' already ran\. Call again to ask for a new approval\.\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex SignInEndedSentence = new Regex(@"\AYour sign-in ended before '[^'\r\n]{1,256}' ran\. Nothing ran; sign in again and call with the same arguments\.\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex StillWaitingSentence = new Regex(@"\A'[^'\r\n]{1,256}' (is still waiting for your approval at [^\r\n]{1,2048}|is waiting for the owner's approval)\. Nothing has run; call again (later )?with the same arguments\.\z", RegexOptions.CultureInvariant, MatchLimit);
+    private const string NotWaitingSentence = "That approval isn't waiting any more: it ended (bambot may have restarted), or it isn't for this call. Call again to ask for a new approval.";
+
     /// <summary>Whether the call ended without the tool running and answering.</summary>
     public bool IsRefused => Ending != McpCallEnding.Ran;
 
-    /// <summary>Reads how a call ended from the server's answer: by its kind, not its exact wording.</summary>
+    /// <summary>
+    /// Reads how a call ended from the server's answer.  An answer is read as an approval's ending only when the call waited
+    /// for an approval and the answer has the server's refusal shape (<c>'tool' didn't run: ...</c>, or one of the fixed
+    /// already-ran, sign-in-ended, not-waiting and still-waiting sentences).  Any other error is <see cref="McpCallEnding.Failed"/>:
+    /// a tool's own "access denied" or "timed out" is the tool's error, not an approval's.
+    /// </summary>
     /// <param name="result">The answer.</param>
+    /// <param name="waitedForApproval">Whether the call waited for an approval (it was sent a link or an "input required" answer).</param>
     /// <returns>The ending.</returns>
-    public static McpCallEnding EndingOf(McpToolResult result)
+    public static McpCallEnding EndingOf(McpToolResult result, bool waitedForApproval)
     {
         ArgumentNullException.ThrowIfNull(result);
         if (!result.IsError)
@@ -91,63 +113,105 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
             return McpCallEnding.Ran;
         }
 
-        string text = string.Join("\n", result.Content.Select(content => content.Text ?? string.Empty));
-        if (Has(text, "already ran"))
+        if (!waitedForApproval || result.Content.Count != 1)
         {
-            return McpCallEnding.AlreadyRan;
+            return McpCallEnding.Failed;
         }
 
-        if (Has(text, "sign-in ended") || Has(text, "sign in again"))
+        string text = (result.Content[0].Text ?? string.Empty).Trim();
+        try
         {
-            return McpCallEnding.SignInEnded;
-        }
+            Match refused = DidntRun.Match(text);
+            if (refused.Success)
+            {
+                return How(refused.Groups["how"].Value);
+            }
 
-        if (Has(text, "isn't waiting any more") || Has(text, "is not waiting any more"))
-        {
-            return McpCallEnding.NotWaiting;
-        }
+            if (AlreadyRanSentence.IsMatch(text))
+            {
+                return McpCallEnding.AlreadyRan;
+            }
 
-        if (Has(text, "still waiting") || Has(text, "waiting for the owner"))
-        {
-            return McpCallEnding.StillWaiting;
-        }
+            if (SignInEndedSentence.IsMatch(text))
+            {
+                return McpCallEnding.SignInEnded;
+            }
 
-        if (Has(text, "not called again in time"))
-        {
-            return McpCallEnding.Lapsed;
-        }
+            if (string.Equals(text, NotWaitingSentence, StringComparison.Ordinal))
+            {
+                return McpCallEnding.NotWaiting;
+            }
 
-        if (Has(text, "answered in time") || Has(text, "timed out"))
-        {
-            return McpCallEnding.TimedOut;
+            if (StillWaitingSentence.IsMatch(text))
+            {
+                return McpCallEnding.StillWaiting;
+            }
         }
-
-        if (Has(text, "stopped before") || Has(text, "restart"))
+        catch (RegexMatchTimeoutException)
         {
-            return McpCallEnding.Restarted;
-        }
-
-        if (Has(text, "declined") || Has(text, "cancelled"))
-        {
-            return McpCallEnding.Declined;
-        }
-
-        if (Has(text, "denied"))
-        {
-            return McpCallEnding.Denied;
         }
 
         return McpCallEnding.Failed;
     }
 
-    private static bool Has(string text, string part) => text.Contains(part, StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// Whether the answer is one of the server's fixed sentences for a call still held for an approval ("is still waiting
+    /// for your approval at ...", "is waiting for the owner's approval").  A 2025-11-25 production call is held without a
+    /// link, so the client only learns it waited from this answer.
+    /// </summary>
+    /// <param name="result">The answer.</param>
+    /// <returns>True for an error answer that is exactly one of those sentences.</returns>
+    internal static bool IsWaitingSentence(McpToolResult result)
+    {
+        if (!result.IsError || result.Content.Count != 1)
+        {
+            return false;
+        }
+
+        try
+        {
+            return StillWaitingSentence.IsMatch((result.Content[0].Text ?? string.Empty).Trim());
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+    }
+
+    // The reason after "didn't run:"; every one of them means nothing ran.
+    private static McpCallEnding How(string how)
+    {
+        if (how.StartsWith("nobody answered in time", StringComparison.Ordinal))
+        {
+            return McpCallEnding.TimedOut;
+        }
+
+        if (how.StartsWith("it was declined in your client", StringComparison.Ordinal))
+        {
+            return McpCallEnding.Declined;
+        }
+
+        if (how.StartsWith("it was approved, but not called again in time", StringComparison.Ordinal))
+        {
+            return McpCallEnding.Lapsed;
+        }
+
+        if (how.Contains("stopped before it was answered", StringComparison.Ordinal))
+        {
+            return McpCallEnding.Restarted;
+        }
+
+        // "it was denied", refused by the approval policy, or couldn't be put to anyone.
+        return McpCallEnding.Denied;
+    }
 }
 
 /// <summary>
 /// Carries a tool call through an approval (MCP 2026-07-28 "input required" rounds, or the 2025-11-25
-/// <c>elicitation/create</c> form): shows the approval link once, retries with the server's request state exactly as
-/// received until the call ends, backs off when the server says 429, and when the person stops the command sends
-/// <c>cancel</c> once so the approval ends.  A call that has ended is never sent again.
+/// <c>elicitation/create</c> form): shows each approval link once, retries with the server's request state exactly as
+/// received until the call ends, backs off when the server says 429, and when the person stops the command tells the
+/// server once so the approval ends.  A call that has ended is never sent again, and on a 2025-11-25 session the tool
+/// call is never sent a second time: that revision has no request state, so a second <c>tools/call</c> is a new call.
 /// </summary>
 public sealed class McpToolCallRunner
 {
@@ -176,12 +240,12 @@ public sealed class McpToolCallRunner
         Delay = (delay, cancellationToken) => Task.Delay(delay, _clock, cancellationToken);
     }
 
-    /// <summary>The most requests one call may take; at least 10.</summary>
+    /// <summary>The most requests one call may take.</summary>
     public int MaxRounds { get; init; } = DefaultMaxRounds;
 
     /// <summary>
-    /// How long a call may wait for an approval before the runner stops: past the server's own approval time (bambot's is
-    /// 5 minutes), so the server ends the approval first.
+    /// How long a call may wait for an approval before the runner stops, back-offs included: past the server's own approval
+    /// time (bambot's is 5 minutes), so the server ends the approval first.
     /// </summary>
     public TimeSpan MaxWait { get; init; } = TimeSpan.FromMinutes(6);
 
@@ -197,6 +261,12 @@ public sealed class McpToolCallRunner
     /// <summary>The most 429s in a row a call backs off from before it gives up.</summary>
     public int MaxBackOffs { get; init; } = 20;
 
+    /// <summary>
+    /// The most different links one call shows.  A link past it is declined and the call stops, so a server can't keep
+    /// the person opening pages.
+    /// </summary>
+    public int MaxLinks { get; init; } = 3;
+
     /// <summary>How long the cancel sent when the person stops the command may take.</summary>
     public TimeSpan CancelTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
@@ -206,7 +276,10 @@ public sealed class McpToolCallRunner
     /// <summary>Calls a tool and carries it through any approval to its end.</summary>
     /// <param name="name">The tool's name.</param>
     /// <param name="arguments">Its arguments.</param>
-    /// <param name="cancellationToken">Stops the wait; a call waiting for an approval then sends <c>cancel</c> once.</param>
+    /// <param name="cancellationToken">
+    /// Stops the wait.  A call waiting for an approval then tells the server once: on 2026-07-28 a retry answering
+    /// <c>cancel</c>, on 2025-11-25 <c>notifications/cancelled</c> for the held request.
+    /// </param>
     /// <returns>How the call ended.</returns>
     /// <exception cref="McpClientException">The server refused, sent a link this client won't open, or the wait ran past its bounds.</exception>
     /// <exception cref="OperationCanceledException">The person stopped the command.</exception>
@@ -221,42 +294,64 @@ public sealed class McpToolCallRunner
             while (true)
             {
                 DateTimeOffset sent = _clock.GetUtcNow();
-                McpToolRound round;
+                McpToolRound? round = null;
+                McpClientException? slowDown = null;
                 try
                 {
                     round = await _client.CallToolRoundAsync(name, arguments, retry, (link, token) => AnswerElicitation(state, link), cancellationToken).ConfigureAwait(false);
                 }
-                catch (McpClientException ex) when (state.Waiting && SlowDown(ex) && state.BackOffs < MaxBackOffs && !state.LinkRefused)
+                catch (McpClientException ex) when (_client.TakesInputRounds && state.Waiting && SlowDown(ex) && !state.LinkRefused && !state.TooManyLinks)
                 {
-                    // Held retries count against the per-person rate limit: the approval keeps waiting, so wait and retry.
-                    state.BackOffs++;
-                    TimeSpan delay = ex.RetryAfter ?? TimeSpan.FromSeconds(5);
-                    delay = delay < MinimumRoundInterval ? MinimumRoundInterval : delay > MaxBackOff ? MaxBackOff : delay;
-                    _presenter.BackOff(delay);
-                    await Delay(delay, cancellationToken).ConfigureAwait(false);
+                    // Only a 2026-07-28 retry carries the state; on 2025-11-25 a second call would be a new call, so the 429 is thrown.
+                    slowDown = ex;
+                }
+
+                if (slowDown is not null)
+                {
+                    await BackOffAsync(name, arguments, state, slowDown, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
                 state.Rounds++;
                 if (state.LinkRefused)
                 {
-                    throw RefusedLink(state);
+                    throw RefusedLink();
                 }
 
-                if (round.IsComplete)
+                if (state.TooManyLinks)
+                {
+                    throw TooManyLinks();
+                }
+
+                if (round!.IsComplete)
                 {
                     McpToolResult result = round.Result!;
-                    return new McpToolCallOutcome(result, McpToolCallOutcome.EndingOf(result), state.Rounds);
+
+                    // It waited when a link was shown or an "input required" answer came (Waiting), or, on 2025-11-25,
+                    // when a call held without a link (a production call, waiting for the owner) ends with one of the
+                    // server's fixed waiting sentences.  Nothing else turns a tool's error into an approval's ending.
+                    bool heldForApproval = state.Waiting || (!_client.TakesInputRounds && McpToolCallOutcome.IsWaitingSentence(result));
+                    return new McpToolCallOutcome(result, McpToolCallOutcome.EndingOf(result, heldForApproval), state.Rounds);
+                }
+
+                if (!_client.TakesInputRounds)
+                {
+                    throw new McpClientException("The server asked for another round on a 2025-11-25 session, where a second call would be a new call, so bam didn't send one.");
                 }
 
                 state.BackOffs = 0;
                 state.Waiting = true;
                 McpInputRequired input = round.InputRequired!;
                 state.RequestState = input.RequestState;
+                if (input.Links.Count > 0 || input.OtherRequests.Count > 0)
+                {
+                    state.Keys = input.Links.Select(link => link.Key).Concat(input.OtherRequests).Distinct(StringComparer.Ordinal).ToList();
+                }
+
                 if (input.OtherRequests.Count > 0)
                 {
                     await CancelAsync(name, arguments, state, McpElicitationAction.Decline).ConfigureAwait(false);
-                    throw new McpClientException("The server asked for input bam can't give (only an approval link is supported), so the call was declined. Nothing ran here.");
+                    throw new McpClientException("The server asked for input bam can't give (only an approval link is supported), so the call was declined.");
                 }
 
                 Dictionary<string, McpElicitationAction> answers = new Dictionary<string, McpElicitationAction>(StringComparer.Ordinal);
@@ -265,9 +360,10 @@ public sealed class McpToolCallRunner
                     if (AnswerElicitation(state, link) == McpElicitationAction.Decline)
                     {
                         await CancelAsync(name, arguments, state, McpElicitationAction.Decline).ConfigureAwait(false);
-                        throw RefusedLink(state);
+                        throw state.LinkRefused ? RefusedLink() : TooManyLinks();
                     }
 
+                    // Accept only for a link that has been shown (AnswerElicitation shows it or declines).
                     answers[link.Key] = McpElicitationAction.Accept;
                 }
 
@@ -282,8 +378,7 @@ public sealed class McpToolCallRunner
                 TimeSpan waited = now - state.Started;
                 if (state.Rounds >= MaxRounds || waited >= MaxWait)
                 {
-                    await CancelAsync(name, arguments, state, McpElicitationAction.Cancel).ConfigureAwait(false);
-                    throw new McpClientException($"Stopped waiting for approval after {Describe(waited)} and {state.Rounds} requests, and asked the server to cancel it. Nothing ran.");
+                    throw await StopWaitingAsync(name, arguments, state, null).ConfigureAwait(false);
                 }
 
                 if (now - state.LastNotice >= StillWaitingEvery)
@@ -310,10 +405,40 @@ public sealed class McpToolCallRunner
         }
     }
 
+    // A 429 during the wait: back off for Retry-After, capped to the wait that's left, and stop (with the one cancel) when
+    // the wait or the back-offs run out.
+    private async Task BackOffAsync(string name, JsonObject arguments, CallState state, McpClientException slowDown, CancellationToken cancellationToken)
+    {
+        TimeSpan left = MaxWait - (_clock.GetUtcNow() - state.Started);
+        if (state.BackOffs >= MaxBackOffs || left <= TimeSpan.Zero)
+        {
+            throw await StopWaitingAsync(name, arguments, state, slowDown).ConfigureAwait(false);
+        }
+
+        state.BackOffs++;
+        TimeSpan delay = slowDown.RetryAfter ?? TimeSpan.FromSeconds(5);
+        delay = delay < MinimumRoundInterval ? MinimumRoundInterval : delay > MaxBackOff ? MaxBackOff : delay;
+        delay = delay > left ? left : delay;
+        _presenter.BackOff(delay);
+        await Delay(delay, cancellationToken).ConfigureAwait(false);
+        if (_clock.GetUtcNow() - state.Started >= MaxWait)
+        {
+            throw await StopWaitingAsync(name, arguments, state, slowDown).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<McpClientException> StopWaitingAsync(string name, JsonObject arguments, CallState state, McpClientException? slowDown)
+    {
+        await CancelAsync(name, arguments, state, McpElicitationAction.Cancel).ConfigureAwait(false);
+        TimeSpan waited = _clock.GetUtcNow() - state.Started;
+        string why = slowDown is null ? string.Empty : $" (the server kept asking bam to slow down: {state.BackOffs} back-offs)";
+        string message = $"Stopped waiting for approval after {Describe(waited)} and {state.Rounds} requests{why}, and asked the server to cancel the approval.";
+        return slowDown is null ? new McpClientException(message) : new McpClientException(message, slowDown);
+    }
+
     private McpElicitationAction AnswerElicitation(CallState state, McpUrlElicitation link)
     {
         state.Waiting = true;
-        state.Key = link.Key;
         Uri? checkedLink = McpApprovalLink.Check(_client.Endpoint, link.Url);
         if (checkedLink is null)
         {
@@ -326,17 +451,27 @@ public sealed class McpToolCallRunner
             return McpElicitationAction.Decline;
         }
 
-        if (!state.LinkShown)
+        if (state.Shown.Contains(checkedLink.AbsoluteUri))
         {
-            state.LinkShown = true;
-            _presenter.ShowLink(checkedLink, link.Message);
+            return McpElicitationAction.Accept;
         }
 
+        if (state.Shown.Count >= MaxLinks)
+        {
+            // Never accept a link the person wasn't shown.
+            state.TooManyLinks = true;
+            return McpElicitationAction.Decline;
+        }
+
+        state.Shown.Add(checkedLink.AbsoluteUri);
+        _presenter.ShowLink(checkedLink, link.Message);
         return McpElicitationAction.Accept;
     }
 
-    // Sent once: a retry with the state as received and the answer, so the approval ends rather than lingering. Its own
-    // time limit, never the cancelled token; a failure is ignored (the approval still ends by its own time).
+    // Sent once, under its own time limit, never the cancelled token; a failure is ignored (the approval still ends by its
+    // own time).  On 2026-07-28: a retry with the state as received, answering each input request the server last made.  On
+    // 2025-11-25 the held request was already stopped; the server is told with notifications/cancelled, never a second
+    // tools/call.
     private async Task CancelAsync(string name, JsonObject arguments, CallState state, McpElicitationAction action)
     {
         if (state.CancelSent)
@@ -349,7 +484,16 @@ public sealed class McpToolCallRunner
         {
             try
             {
-                await _client.CallToolRoundAsync(name, arguments, McpToolRetry.Answering(state.RequestState, state.Key ?? ApprovalKey, action), (link, token) => McpElicitationAction.Cancel, limit.Token).ConfigureAwait(false);
+                if (_client.TakesInputRounds)
+                {
+                    IReadOnlyList<string> keys = state.Keys.Count > 0 ? state.Keys : new[] { ApprovalKey };
+                    Dictionary<string, McpElicitationAction> answers = keys.ToDictionary(key => key, key => action, StringComparer.Ordinal);
+                    await _client.CallToolRoundAsync(name, arguments, new McpToolRetry(state.RequestState, answers), (link, token) => McpElicitationAction.Cancel, limit.Token).ConfigureAwait(false);
+                }
+                else if (_client.LastToolCallId is int requestId)
+                {
+                    await _client.NotifyCancelledAsync(requestId, "The person stopped the command.", limit.Token).ConfigureAwait(false);
+                }
             }
             catch (McpClientException)
             {
@@ -360,9 +504,14 @@ public sealed class McpToolCallRunner
         }
     }
 
-    private static McpClientException RefusedLink(CallState state)
+    private static McpClientException RefusedLink()
     {
         return new McpClientException("The server sent an approval address that isn't an https link on its own host, so it wasn't opened and the call was declined. Nothing ran.");
+    }
+
+    private McpClientException TooManyLinks()
+    {
+        return new McpClientException($"The server sent more than {MaxLinks} different approval links for one call, so the call was declined rather than open another page.");
     }
 
     private static bool SlowDown(McpClientException ex)
@@ -386,7 +535,9 @@ public sealed class McpToolCallRunner
 
         public string? RequestState { get; set; }
 
-        public string? Key { get; set; }
+        public IReadOnlyList<string> Keys { get; set; } = Array.Empty<string>();
+
+        public List<string> Shown { get; } = new List<string>();
 
         public int Rounds { get; set; }
 
@@ -394,9 +545,11 @@ public sealed class McpToolCallRunner
 
         public bool Waiting { get; set; }
 
-        public bool LinkShown { get; set; }
+        public bool LinkShown => Shown.Count > 0;
 
         public bool LinkRefused { get; set; }
+
+        public bool TooManyLinks { get; set; }
 
         public bool OwnerNoticeGiven { get; set; }
 

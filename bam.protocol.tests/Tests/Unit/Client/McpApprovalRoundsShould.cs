@@ -9,7 +9,9 @@ namespace Bam.Protocol.Tests;
 /// <summary>
 /// The MCP client carries a tool call through an approval (bam.protocol#363): MCP 2026-07-28 "input required" rounds, the
 /// 2025-11-25 <c>elicitation/create</c> form, the link shown once and only when it's on the server's own host, the state
-/// sent back unchanged, 429 back-off, Ctrl+C sending cancel once, and each ending read once.
+/// sent back unchanged, 429 back-off within the longest wait, Ctrl+C telling the server once (a retry on 2026-07-28,
+/// <c>notifications/cancelled</c> on 2025-11-25, never a second call there), each different link shown up to a limit, and
+/// each ending read once, only in the server's refusal shape.
 /// </summary>
 [UnitTestMenu("MCP approval rounds should", "mcpa")]
 public class McpApprovalRoundsShould : UnitTestMenuContainer
@@ -73,7 +75,10 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
                     [StandInApprovalServer.Restarted] = nameof(McpCallEnding.Restarted),
                     [StandInApprovalServer.AlreadyRanText] = nameof(McpCallEnding.AlreadyRan),
                     [StandInApprovalServer.SignInEnded] = nameof(McpCallEnding.SignInEnded),
-                    [StandInApprovalServer.NotWaiting] = nameof(McpCallEnding.NotWaiting)
+                    [StandInApprovalServer.NotWaiting] = nameof(McpCallEnding.NotWaiting),
+                    ["'t' didn't run: it was approved, but not called again in time. Nothing ran."] = nameof(McpCallEnding.Lapsed),
+                    ["'t' is still waiting for your approval at https://mcp.test/approvals/a-1. Nothing has run; call again with the same arguments."] = nameof(McpCallEnding.StillWaiting),
+                    ["'t' is waiting for the owner's approval. Nothing has run; call again later with the same arguments."] = nameof(McpCallEnding.StillWaiting)
                 };
                 List<EndingRow> rows = new List<EndingRow>();
                 foreach (KeyValuePair<string, string> ending in endings)
@@ -166,8 +171,8 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
                         }
 
                         string? lastState = server.ToolCalls.Last()["requestState"]?.GetValue<string>();
-                        rows.Add(new CancelRow(latest ? "2026-07-28" : "2025-11-25", thrown, presenter.Cancellings, server.RetryAnswers.Count(answer => answer == "cancel"),
-                            latest ? lastState == server.State : lastState is null, server.Runs));
+                        rows.Add(new CancelRow(latest ? "2026-07-28" : "2025-11-25", latest, thrown, presenter.Cancellings, server.RetryAnswers.Count(answer => answer == "cancel"),
+                            server.Cancelled.ToList(), server.ToolCallIds.ToList(), latest ? lastState == server.State : lastState is null, server.Runs));
                     }
                 }
 
@@ -180,9 +185,19 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
                 {
                     because.ItsTrue($"{row.Version}: the wait ends as cancelled ({row.Thrown})", row.Thrown.Contains("Cancel", StringComparison.Ordinal));
                     because.ItsTrue($"{row.Version}: the person is told once ({row.Notices})", row.Notices == 1);
-                    because.ItsTrue($"{row.Version}: cancel is sent once ({row.CancelsSent})", row.CancelsSent == 1);
                     because.ItsTrue($"{row.Version}: with the state as received (or none, for a call held without one)", row.StateKept);
                     because.ItsTrue($"{row.Version}: nothing ran", row.Runs == 0);
+                    if (row.Latest)
+                    {
+                        because.ItsTrue($"{row.Version}: cancel is sent once, as a retry with the state ({row.CancelRetries})", row.CancelRetries == 1);
+                        because.ItsTrue($"{row.Version}: and no notifications/cancelled ({row.Cancelled.Count})", row.Cancelled.Count == 0);
+                    }
+                    else
+                    {
+                        because.ItsTrue($"{row.Version}: the tool is called exactly once, never again to cancel ({row.ToolCallIds.Count} calls)", row.ToolCallIds.Count == 1 && row.CancelRetries == 0);
+                        because.ItsTrue($"{row.Version}: the held request is named once by notifications/cancelled ({string.Join(",", row.Cancelled)} for {string.Join(",", row.ToolCallIds)})",
+                            row.Cancelled.Count == 1 && row.Cancelled[0] == row.ToolCallIds[0]);
+                    }
                 }
             })
             .SoBeHappy()
@@ -322,6 +337,182 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void ReadOnlyTheServersRefusalsAsAnApprovalsEnding()
+    {
+        When.A<RoundsScenario>("reads a tool's own error as Failed, with or without an approval, and an approval's ending only in the server's refusal shape", (scenario) =>
+            {
+                List<EndingRow> rows = new List<EndingRow>();
+                string[] toolErrors = { "Access to the path is denied.", "Permission denied", "access denied", "Service restart failed", "The operation timed out.", "The tool timed out or was cancelled from inside",
+                    "Request cancelled by the user; it was declined upstream.", "'t' didn't run: it was denied. Nothing ran.\nand then some" };
+                foreach (string text in toolErrors)
+                {
+                    // No approval: the tool answered at once.
+                    StandInApprovalServer plain = new StandInApprovalServer { NeedsApproval = false, Ending = text };
+                    McpToolCallOutcome direct = Runner(plain, new RecordingPresenter()).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+                    rows.Add(new EndingRow("no approval: " + text, direct.Ending.ToString(), direct.IsRefused, plain.ToolCalls.Count, plain.Runs));
+
+                    // Approved, then the tool ran and failed.
+                    StandInApprovalServer approved = new StandInApprovalServer { StateOnlyRounds = 1, Ending = text };
+                    McpToolCallOutcome afterApproval = Runner(approved, new RecordingPresenter()).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+                    rows.Add(new EndingRow("after approval: " + text, afterApproval.Ending.ToString(), afterApproval.IsRefused, approved.ToolCalls.Count, approved.Runs));
+                }
+
+                StandInApprovalServer refusalWithoutWait = new StandInApprovalServer { NeedsApproval = false, Ending = StandInApprovalServer.Denied };
+                McpToolCallOutcome unwaited = Runner(refusalWithoutWait, new RecordingPresenter()).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+
+                // A 2025-11-25 production call is held with no link: the server's fixed waiting sentence is still an owner wait.
+                StandInApprovalServer ownerHeld = new StandInApprovalServer { Latest = false, Production = true, Ending = "'t' is waiting for the owner's approval. Nothing has run; call again later with the same arguments." };
+                McpToolCallOutcome owner = Runner(ownerHeld, new RecordingPresenter()).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+                StandInApprovalServer ownerDenied = new StandInApprovalServer { Latest = false, Production = true, Ending = "Access to the path is denied." };
+                McpToolCallOutcome ownerError = Runner(ownerDenied, new RecordingPresenter()).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+                StandInApprovalServer plainWaiting = new StandInApprovalServer { Latest = false, NeedsApproval = false, Ending = StandInApprovalServer.Denied };
+                McpToolCallOutcome olderRefusal = Runner(plainWaiting, new RecordingPresenter()).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+                return new ToolErrorsOutcome(rows, unwaited.Ending.ToString(), owner.Ending.ToString(), ownerHeld.ToolCalls.Count, ownerError.Ending.ToString(), olderRefusal.Ending.ToString());
+            })
+            .TheTest
+            .ShouldPass<ToolErrorsOutcome>((because, outcome) =>
+            {
+                foreach (EndingRow row in outcome.Rows)
+                {
+                    because.ItsTrue($"{row.Expected} is the tool's error, Failed ({row.Read})", row.Read == nameof(McpCallEnding.Failed));
+                    because.ItsTrue($"{row.Expected} is sent once and not again ({row.Posts} posts)", row.Posts == (row.Expected.StartsWith("no approval", StringComparison.Ordinal) ? 1 : 3));
+                }
+
+                because.ItsTrue($"even a refusal's words, on a call that never waited for an approval, are Failed ({outcome.Unwaited})", outcome.Unwaited == nameof(McpCallEnding.Failed));
+                because.ItsTrue($"a 2025-11-25 production call held for the owner ends as still waiting, not as the tool's error ({outcome.OlderOwner}, {outcome.OlderOwnerCalls} call)",
+                    outcome.OlderOwner == nameof(McpCallEnding.StillWaiting) && outcome.OlderOwnerCalls == 1);
+                because.ItsTrue($"an access-denied error on the same server is still Failed ({outcome.OlderOwnerError})", outcome.OlderOwnerError == nameof(McpCallEnding.Failed));
+                because.ItsTrue($"and so is a refusal's other wording there, with no wait ({outcome.OlderRefusal})", outcome.OlderRefusal == nameof(McpCallEnding.Failed));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NeverCallAgainOnAnOlderServer()
+    {
+        When.A<RoundsScenario>("never sends a second tools/call on a 2025-11-25 session: a 429 on the elicitation's answer is thrown, not retried", (scenario) =>
+            {
+                StandInApprovalServer server = new StandInApprovalServer { Latest = false, TooManyOnElicitationAnswer = true };
+                RecordingPresenter presenter = new RecordingPresenter();
+                string error = Message(() => Runner(server, presenter).CallAsync("t", new JsonObject()).GetAwaiter().GetResult());
+                return new OlderOnceOutcome(error, server.ToolCalls.Count, presenter.BackOffs.Count, server.Runs, server.RetryAnswers.Count);
+            })
+            .TheTest
+            .ShouldPass<OlderOnceOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the 429 is thrown ({outcome.Error})", outcome.Error.Contains("429", StringComparison.Ordinal) || outcome.Error.Contains("many requests", StringComparison.OrdinalIgnoreCase));
+                because.ItsTrue($"the tool is called exactly once ({outcome.ToolCalls})", outcome.ToolCalls == 1);
+                because.ItsTrue($"with no back-off and no retry answer ({outcome.BackOffs}, {outcome.RetryAnswers})", outcome.BackOffs == 0 && outcome.RetryAnswers == 0);
+                because.ItsTrue($"and at most one run ({outcome.Runs})", outcome.Runs <= 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepBackOffsWithinTheLongestWait()
+    {
+        When.A<RoundsScenario>("caps each back-off to the wait that's left, stops at the longest wait or the last back-off, and sends the one cancel", (scenario) =>
+            {
+                HashSet<int> always = new HashSet<int>(Enumerable.Range(3, 100));
+                StandInApprovalServer slow = new StandInApprovalServer { StateOnlyRounds = -1, TooManyOn = always, RetryAfterSeconds = 60 };
+                ManualClock clock = new ManualClock(Start);
+                RecordingPresenter slowPresenter = new RecordingPresenter();
+                List<TimeSpan> delays = new List<TimeSpan>();
+                McpToolCallRunner byTime = new McpToolCallRunner(new McpHttpClient(new HttpClient(slow), StandInApprovalServer.Endpoint), slowPresenter, clock)
+                {
+                    Delay = (delay, token) => { delays.Add(delay); clock.Advance(delay); return Task.CompletedTask; }
+                };
+                string timeError = Message(() => byTime.CallAsync("t", new JsonObject()).GetAwaiter().GetResult());
+                TimeSpan waited = clock.GetUtcNow() - Start;
+
+                StandInApprovalServer few = new StandInApprovalServer { StateOnlyRounds = -1, TooManyOn = always };
+                RecordingPresenter fewPresenter = new RecordingPresenter();
+                McpToolCallRunner byCount = new McpToolCallRunner(new McpHttpClient(new HttpClient(few), StandInApprovalServer.Endpoint), fewPresenter, new ManualClock(Start))
+                {
+                    MaxBackOffs = 3,
+                    Delay = (delay, token) => Task.CompletedTask
+                };
+                string countError = Message(() => byCount.CallAsync("t", new JsonObject()).GetAwaiter().GetResult());
+                return new BackOffBoundsOutcome(timeError, slowPresenter.BackOffs, waited, slow.RetryAnswers.Count(answer => answer == "cancel"), slow.Runs,
+                    countError, fewPresenter.BackOffs.Count, few.RetryAnswers.Count(answer => answer == "cancel"), few.ToolCalls.Count);
+            })
+            .TheTest
+            .ShouldPass<BackOffBoundsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the longest wait stops the back-offs ({outcome.TimeError})", outcome.TimeError.Contains("Stopped waiting for approval after 6 minutes", StringComparison.Ordinal));
+                because.ItsTrue($"at six minutes, not later ({outcome.Waited})", outcome.Waited == TimeSpan.FromMinutes(6));
+                because.ItsTrue($"the last back-off is cut to the time left ({string.Join(",", outcome.BackOffs.Select(delay => (int)delay.TotalSeconds))})",
+                    outcome.BackOffs.Select(delay => (int)delay.TotalSeconds).SequenceEqual(new[] { 60, 60, 60, 60, 60, 58 }));
+                because.ItsTrue($"and one cancel is sent ({outcome.TimeCancels})", outcome.TimeCancels == 1 && outcome.TimeRuns == 0);
+                because.ItsTrue($"running out of back-offs stops it too ({outcome.CountError})", outcome.CountError.Contains("Stopped waiting for approval", StringComparison.Ordinal) && outcome.CountError.Contains("slow down", StringComparison.Ordinal));
+                because.ItsTrue($"after three back-offs ({outcome.CountBackOffs})", outcome.CountBackOffs == 3);
+                because.ItsTrue($"with one cancel ({outcome.CountCancels} of {outcome.CountPosts} posts)", outcome.CountCancels == 1 && outcome.CountPosts == 2 + 4 + 1);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ShowEachDifferentLinkUpToALimitAndAcceptOnlyWhatWasShown()
+    {
+        When.A<RoundsScenario>("shows a second, different link (same round or later), declines past the limit, and never answers accept for a link it didn't show", (scenario) =>
+            {
+                StandInApprovalServer twoAtOnce = new StandInApprovalServer { StateOnlyRounds = 1, RoundLinks = new List<List<string>> { new List<string> { "https://mcp.test/a/1", "https://mcp.test/a/2" } } };
+                RecordingPresenter twoAtOncePresenter = new RecordingPresenter();
+                McpToolCallOutcome twoAtOnceOutcome = Runner(twoAtOnce, twoAtOncePresenter).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+
+                StandInApprovalServer changed = new StandInApprovalServer
+                {
+                    StateOnlyRounds = 2,
+                    RoundLinks = new List<List<string>> { new List<string> { "https://mcp.test/a/1" }, new List<string> { "https://mcp.test/a/1" }, new List<string> { "https://mcp.test/a/2" } }
+                };
+                RecordingPresenter changedPresenter = new RecordingPresenter();
+                McpToolCallOutcome changedOutcome = Runner(changed, changedPresenter).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+
+                StandInApprovalServer many = new StandInApprovalServer
+                {
+                    StateOnlyRounds = -1,
+                    RoundLinks = Enumerable.Range(1, 6).Select(n => new List<string> { "https://mcp.test/a/" + n }).ToList()
+                };
+                RecordingPresenter manyPresenter = new RecordingPresenter();
+                string manyError = Message(() => Runner(many, manyPresenter).CallAsync("t", new JsonObject()).GetAwaiter().GetResult());
+
+                StandInApprovalServer older = new StandInApprovalServer { Latest = false, RoundLinks = new List<List<string>> { new List<string> { "https://mcp.test/a/1", "https://mcp.test/a/2" } } };
+                RecordingPresenter olderPresenter = new RecordingPresenter();
+                McpToolCallOutcome olderOutcome = Runner(older, olderPresenter).CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+
+                return new LinksOutcome(twoAtOncePresenter.Links, twoAtOnce.RetryAnswersByKey[1], twoAtOnceOutcome.Ending.ToString(),
+                    changedPresenter.Links, changed.RetryAnswersByKey.Select(answers => string.Join(",", answers.Select(answer => answer.Key + "=" + answer.Value))).ToList(), changedOutcome.Ending.ToString(),
+                    manyPresenter.Links, manyError, many.RetryAnswersByKey.Last(), many.ToolCalls.Count, many.Runs,
+                    olderPresenter.Links, older.ElicitationAnswers.ToList(), olderOutcome.Ending.ToString(), older.ToolCalls.Count);
+            })
+            .TheTest
+            .ShouldPass<LinksOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"two links in one round are both shown ({string.Join(",", outcome.TwoAtOnceShown)})", outcome.TwoAtOnceShown.SequenceEqual(new[] { "https://mcp.test/a/1", "https://mcp.test/a/2" }));
+                because.ItsTrue($"and both answered accept ({string.Join(",", outcome.TwoAtOnceAnswers.Select(answer => answer.Key + "=" + answer.Value))})",
+                    outcome.TwoAtOnceAnswers.Count == 2 && outcome.TwoAtOnceAnswers["approval"] == "accept" && outcome.TwoAtOnceAnswers["approval-2"] == "accept");
+                because.ItsTrue($"and the call runs ({outcome.TwoAtOnceEnding})", outcome.TwoAtOnceEnding == nameof(McpCallEnding.Ran));
+                because.ItsTrue($"a link that changes in a later round is shown too, the repeat isn't ({string.Join(",", outcome.ChangedShown)})", outcome.ChangedShown.SequenceEqual(new[] { "https://mcp.test/a/1", "https://mcp.test/a/2" }));
+                because.ItsTrue($"each round's link is answered accept only after it was shown ({string.Join(" | ", outcome.ChangedAnswers)})",
+                    outcome.ChangedAnswers.Count == 4 && outcome.ChangedAnswers[1] == "approval=accept" && outcome.ChangedAnswers[2] == "approval=accept" && outcome.ChangedAnswers[3] == "approval=accept");
+                because.ItsTrue($"and the call runs ({outcome.ChangedEnding})", outcome.ChangedEnding == nameof(McpCallEnding.Ran));
+                because.ItsTrue($"no more than three different links are shown ({outcome.ManyShown.Count})", outcome.ManyShown.Count == 3);
+                because.ItsTrue($"the fourth is declined, never accepted ({string.Join(",", outcome.ManyLastAnswers.Select(answer => answer.Key + "=" + answer.Value))})",
+                    outcome.ManyLastAnswers.Values.All(answer => answer == "decline") && outcome.ManyLastAnswers.Count == 1);
+                because.ItsTrue($"and the call stops with a reason ({outcome.ManyError})", outcome.ManyError.Contains("more than 3 different approval links", StringComparison.Ordinal));
+                because.ItsTrue($"after the four link rounds and the decline ({outcome.ManyPosts} posts), nothing ran", outcome.ManyPosts == 5 && outcome.ManyRuns == 0);
+                because.ItsTrue($"a 2025-11-25 server's two elicitations are both shown ({string.Join(",", outcome.OlderShown)})", outcome.OlderShown.Count == 2);
+                because.ItsTrue($"and accepted on the one call ({string.Join(",", outcome.OlderAnswers)}, {outcome.OlderPosts} call)", outcome.OlderAnswers.SequenceEqual(new[] { "accept", "accept" }) && outcome.OlderPosts == 1);
+                because.ItsTrue($"and the call runs ({outcome.OlderEnding})", outcome.OlderEnding == nameof(McpCallEnding.Ran));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private static McpToolCallRunner Runner(StandInApprovalServer server, RecordingPresenter presenter)
     {
         McpHttpClient client = new McpHttpClient(new HttpClient(server), StandInApprovalServer.Endpoint) ;
@@ -413,7 +604,7 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
 
     private sealed record RefusedOutcome(List<RefusedRow> Rows, bool GoodAccepted);
 
-    private sealed record CancelRow(string Version, string Thrown, int Notices, int CancelsSent, bool StateKept, int Runs);
+    private sealed record CancelRow(string Version, bool Latest, string Thrown, int Notices, int CancelRetries, List<int> Cancelled, List<int> ToolCallIds, bool StateKept, int Runs);
 
     private sealed record CancelOutcome(List<CancelRow> Rows);
 
@@ -424,6 +615,15 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
     private sealed record OlderOutcome(List<OlderRow> Rows);
 
     private sealed record BackOffOutcome(string Ending, List<TimeSpan> BackOffs, int TwoSecondDelays, bool StateKept, int Runs, string FirstError, int FirstBackOffs);
+
+    private sealed record ToolErrorsOutcome(List<EndingRow> Rows, string Unwaited, string OlderOwner, int OlderOwnerCalls, string OlderOwnerError, string OlderRefusal);
+
+    private sealed record OlderOnceOutcome(string Error, int ToolCalls, int BackOffs, int Runs, int RetryAnswers);
+
+    private sealed record BackOffBoundsOutcome(string TimeError, List<TimeSpan> BackOffs, TimeSpan Waited, int TimeCancels, int TimeRuns, string CountError, int CountBackOffs, int CountCancels, int CountPosts);
+
+    private sealed record LinksOutcome(List<string> TwoAtOnceShown, Dictionary<string, string> TwoAtOnceAnswers, string TwoAtOnceEnding, List<string> ChangedShown, List<string> ChangedAnswers, string ChangedEnding,
+        List<string> ManyShown, string ManyError, Dictionary<string, string> ManyLastAnswers, int ManyPosts, int ManyRuns, List<string> OlderShown, List<string> OlderAnswers, string OlderEnding, int OlderPosts);
 
     private sealed record BoundsOutcome(string RoundsError, int RoundsPosts, int RoundsCancels, string TimeError, int TimePosts, int TimeCancels, List<TimeSpan> Notices);
 }
