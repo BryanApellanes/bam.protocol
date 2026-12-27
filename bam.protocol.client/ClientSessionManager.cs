@@ -17,7 +17,10 @@ public class ClientSessionManager : IClientSessionManager
 
     public async Task<StartSessionResponse> StartSessionAsync(StartSessionRequest request)
     {
-        string url = $"http://{HostBinding.HostName}:{HostBinding.Port}{BamSessionPaths.Create}";
+        // The scheme follows HostBinding.Ssl, as the client's other HTTP calls do. HostBinding.ToString() isn't used:
+        // BamHostBinding overrides it with a bam:// address.
+        string scheme = HostBinding.Ssl ? "https" : "http";
+        string url = $"{scheme}://{HostBinding.HostName}:{HostBinding.Port}{BamSessionPaths.Create}";
         string json = System.Text.Json.JsonSerializer.Serialize(new
         {
             ClientPublicKey = request.ClientPublicKey?.Pem

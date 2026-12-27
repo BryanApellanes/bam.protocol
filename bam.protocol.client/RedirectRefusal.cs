@@ -7,32 +7,46 @@ namespace Bam.Protocol.Client;
 /// </summary>
 internal static class RedirectRefusal
 {
-    /// <summary>Gets whether the answer is a 3xx.</summary>
+    /// <summary>
+    /// Gets whether the answer is a redirect: a 3xx other than 304 Not Modified, which names no other address.
+    /// </summary>
     public static bool IsRedirect(HttpResponseMessage response)
     {
         int status = (int)response.StatusCode;
-        return status >= 300 && status <= 399;
+        return status >= 300 && status <= 399 && status != 304;
     }
 
     /// <summary>
-    /// Describes the refusal of a 3xx answer. It names the status and the origin (scheme, host and port) of the
+    /// Describes the refusal of a redirect. It names the status and the origin (scheme, host and port) of the
     /// <c>Location</c> header only: never its userinfo, path or query, and never the answer's body.
     /// </summary>
     public static string Describe(HttpResponseMessage response)
     {
-        return $"The host answered {(int)response.StatusCode} naming {Named(response.Headers.Location)}, and redirects aren't followed. Configure the client with the address that answers the call (for example the www address rather than the bare domain).";
+        return $"The host answered {(int)response.StatusCode} naming {Named(response.Headers.Location, response.RequestMessage?.RequestUri)}, and redirects aren't followed. Configure the client with the address that answers the call (for example the www address rather than the bare domain).";
     }
 
-    private static string Named(Uri? location)
+    private static string Named(Uri? location, Uri? requested)
     {
         if (location is null)
         {
             return "no location";
         }
 
+        Uri resolved = location;
+        if (!location.IsAbsoluteUri)
+        {
+            // A relative Location is resolved against the address asked, so a scheme-relative one (//other.test/p)
+            // is named by the host it points at rather than described as a path on this host.
+            if (requested is null || !requested.IsAbsoluteUri || !Uri.TryCreate(requested, location, out Uri? against)
+                || Uri.Compare(against, requested, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0)
+            {
+                return "a path on the host";
+            }
+
+            resolved = against;
+        }
+
         // Scheme, host and port only: GetLeftPart(Authority) would keep any user:password@ the header carried.
-        return location.IsAbsoluteUri
-            ? $"'{location.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)}'"
-            : "a path on the host";
+        return $"'{resolved.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)}'";
     }
 }

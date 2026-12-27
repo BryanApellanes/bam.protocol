@@ -226,7 +226,7 @@ public class BamClient : IBamClient
     private static IBamClientResponse Refuse(HttpResponseMessage responseMessage)
     {
         string refusal = RedirectRefusal.Describe(responseMessage);
-        // The redirect's body is not read: it is neither the reply asked for nor part of the refusal.
+        // The redirect's body is never surfaced: it is neither the reply asked for nor part of the refusal.
         responseMessage.Content.Dispose();
         return new BamClientResponse(responseMessage, refusal);
     }
