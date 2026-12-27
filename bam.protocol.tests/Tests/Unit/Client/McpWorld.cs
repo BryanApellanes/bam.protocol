@@ -23,6 +23,7 @@ internal sealed class McpWorld : HttpMessageHandler
     internal static readonly Uri TokenEndpoint = new Uri("https://as.test/token");
     internal static readonly Uri AuthorizeEndpoint = new Uri("https://as.test/authorize");
     internal static readonly Uri RegisterEndpoint = new Uri("https://as.test/register");
+    internal static readonly Uri RevokeEndpoint = new Uri("https://as.test/revoke");
 
     private readonly DpopProofVerifier _verifier;
     private readonly Dictionary<string, IssuedCode> _codes = new Dictionary<string, IssuedCode>(StringComparer.Ordinal);
@@ -51,6 +52,18 @@ internal sealed class McpWorld : HttpMessageHandler
     internal bool AnswerWithEvents { get; set; }
 
     internal bool AllowRegistration { get; set; } = true;
+
+    /// <summary>Whether the server's metadata names a revocation endpoint (RFC 7009).</summary>
+    internal bool AllowRevocation { get; set; } = true;
+
+    /// <summary>What the revocation endpoint answers; RFC 7009 says 200 whether or not the token was known.</summary>
+    internal HttpStatusCode RevokeAnswer { get; set; } = HttpStatusCode.OK;
+
+    /// <summary>The revocation endpoint to advertise instead of <see cref="RevokeEndpoint"/>.</summary>
+    internal string? RevokeEndpointOverride { get; set; }
+
+    /// <summary>Every revocation request's form.</summary>
+    internal List<IReadOnlyDictionary<string, string>> Revocations { get; } = new List<IReadOnlyDictionary<string, string>>();
 
     internal string? MetadataResource { get; set; }
 
@@ -158,11 +171,13 @@ internal sealed class McpWorld : HttpMessageHandler
                 ["authorization_endpoint"] = AuthorizeEndpoint.ToString(),
                 ["token_endpoint"] = TokenEndpointOverride ?? TokenEndpoint.ToString(),
                 ["registration_endpoint"] = AllowRegistration ? RegisterEndpoint.ToString() : null,
+                ["revocation_endpoint"] = AllowRevocation ? RevokeEndpointOverride ?? RevokeEndpoint.ToString() : null,
                 ["code_challenge_methods_supported"] = OmitPkceMethods ? null : new JsonArray("S256"),
                 ["authorization_response_iss_parameter_supported"] = AdvertiseIss
             }),
             "https://as.test/register" => Register(body),
             "https://as.test/token" => await TokenAsync(request, body),
+            "https://as.test/revoke" => Revoke(body),
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         };
     }
@@ -184,6 +199,30 @@ internal sealed class McpWorld : HttpMessageHandler
         }
 
         return Json(HttpStatusCode.Created, new JsonObject { ["client_id"] = "dyn_" + Interlocked.Increment(ref _serial), ["scope"] = request["scope"]?.GetValue<string>() });
+    }
+
+    private HttpResponseMessage Revoke(string body)
+    {
+        Dictionary<string, string> form = Form(body);
+        Revocations.Add(form);
+        if (RevokeAnswer != HttpStatusCode.OK)
+        {
+            return Json(RevokeAnswer, new JsonObject { ["error"] = "temporarily_unavailable", ["error_description"] = "Try again shortly." });
+        }
+
+        // Revoking a refresh token ends its grant, access tokens included, as whoiam.is does.
+        string token = form.GetValueOrDefault("token") ?? string.Empty;
+        if (_refreshTokens.Remove(token, out string? bound))
+        {
+            string jkt = bound.Substring(0, bound.IndexOf(' '));
+            foreach (string access in _tokens.Where(pair => pair.Value.Jkt == jkt).Select(pair => pair.Key).ToList())
+            {
+                _tokens.Remove(access);
+            }
+        }
+
+        _tokens.Remove(token);
+        return new HttpResponseMessage(HttpStatusCode.OK);
     }
 
     private async Task<HttpResponseMessage> TokenAsync(HttpRequestMessage request, string body)

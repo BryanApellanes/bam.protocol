@@ -44,6 +44,9 @@ public sealed record AuthorizationServerMetadata
     /// <summary>Where a client registers itself (RFC 7591), when the server allows it.</summary>
     [JsonPropertyName("registration_endpoint")] public string? RegistrationEndpoint { get; init; }
 
+    /// <summary>Where a client revokes a token (RFC 7009), when the server offers it.</summary>
+    [JsonPropertyName("revocation_endpoint")] public string? RevocationEndpoint { get; init; }
+
     /// <summary>Whether the server sends <c>iss</c> back with the authorization response (RFC 9207).</summary>
     [JsonPropertyName("authorization_response_iss_parameter_supported")] public bool AuthorizationResponseIssParameterSupported { get; init; }
 
@@ -77,4 +80,7 @@ public sealed record OauthServerProfile(Uri Resource, ProtectedResourceMetadata 
 
     /// <summary>The registration endpoint, or null when the server doesn't let clients register themselves.</summary>
     public Uri? RegistrationEndpoint => string.IsNullOrEmpty(Server.RegistrationEndpoint) ? null : new Uri(Server.RegistrationEndpoint);
+
+    /// <summary>The revocation endpoint (RFC 7009), or null when the server doesn't offer one.</summary>
+    public Uri? RevocationEndpoint => string.IsNullOrEmpty(Server.RevocationEndpoint) ? null : new Uri(Server.RevocationEndpoint);
 }

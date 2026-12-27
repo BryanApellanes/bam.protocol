@@ -21,7 +21,7 @@ public sealed class DpopTokenSession
     /// <param name="current">The tokens from the sign-in, or from storage.</param>
     /// <param name="key">The key the tokens are bound to; requests are proved with it.</param>
     /// <param name="clock">The clock expiries are checked against.</param>
-    public DpopTokenSession(DpopTokenClient tokens, OauthTokens current, DpopProofSigner key, TimeProvider clock)
+    public DpopTokenSession(DpopTokenClient tokens, OauthTokens current, IDpopProofSigner key, TimeProvider clock)
     {
         ArgumentNullException.ThrowIfNull(tokens);
         ArgumentNullException.ThrowIfNull(current);
@@ -37,7 +37,7 @@ public sealed class DpopTokenSession
     public event EventHandler<OauthTokensChangedEventArgs>? TokensChanged;
 
     /// <summary>The key the tokens are bound to.</summary>
-    public DpopProofSigner Key { get; }
+    public IDpopProofSigner Key { get; }
 
     /// <summary>The clock proofs are stamped with.</summary>
     public TimeProvider Clock => _clock;
@@ -110,6 +110,27 @@ public sealed class DpopTokenSession
             // The refresh failed, but the token held is still good beyond the margin: use it rather than refuse the call.
             return held.AccessToken;
         }
+    }
+
+    /// <summary>
+    /// Revokes the sign-in at the authorization server (RFC 7009), as signing out does: the refresh token when there is
+    /// one, since that ends the grant and its access tokens with it, and otherwise the access token.  The caller still
+    /// forgets the tokens and deletes the key itself, even when this fails (offline, say).
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <returns>A task that completes when the server has taken the request.</returns>
+    /// <exception cref="OauthClientException">The server offers no revocation endpoint, couldn't be reached, or refused.</exception>
+    public Task RevokeAsync(CancellationToken cancellationToken = default)
+    {
+        OauthTokens held;
+        lock (_gate)
+        {
+            held = _current;
+        }
+
+        return held.RefreshToken is not null
+            ? _tokens.RevokeAsync(held.RefreshToken, DpopTokenClient.RefreshTokenHint, cancellationToken)
+            : _tokens.RevokeAsync(held.AccessToken, DpopTokenClient.AccessTokenHint, cancellationToken);
     }
 
     private async Task<OauthTokens> RefreshAsync(string refreshToken)

@@ -10,10 +10,16 @@ namespace Bam.Protocol.Client.Oauth;
 /// </summary>
 public sealed class DpopTokenClient
 {
+    /// <summary>The RFC 7009 <c>token_type_hint</c> for a refresh token.</summary>
+    public const string RefreshTokenHint = "refresh_token";
+
+    /// <summary>The RFC 7009 <c>token_type_hint</c> for an access token.</summary>
+    public const string AccessTokenHint = "access_token";
+
     private readonly HttpClient _http;
     private readonly OauthServerProfile _server;
     private readonly string _clientId;
-    private readonly DpopProofSigner _key;
+    private readonly IDpopProofSigner _key;
     private readonly TimeProvider _clock;
     private string? _nonce;
 
@@ -21,9 +27,10 @@ public sealed class DpopTokenClient
     /// <param name="http">The client to call with.</param>
     /// <param name="server">The authorization server and resource, from <see cref="OauthDiscovery"/>.</param>
     /// <param name="clientId">The client id.</param>
-    /// <param name="key">The key tokens are bound to.</param>
+    /// <param name="key">The key tokens are bound to: an in-memory <see cref="DpopProofSigner"/> or a device key's
+    /// <see cref="DeviceKeyDpopProofSigner"/>.</param>
     /// <param name="clock">The clock proofs and expiries are stamped with.</param>
-    public DpopTokenClient(HttpClient http, OauthServerProfile server, string clientId, DpopProofSigner key, TimeProvider clock)
+    public DpopTokenClient(HttpClient http, OauthServerProfile server, string clientId, IDpopProofSigner key, TimeProvider clock)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(server);
@@ -79,11 +86,11 @@ public sealed class DpopTokenClient
 
     private async Task<OauthTokens> RequestAsync(Dictionary<string, string> form, string? refreshToken, CancellationToken cancellationToken)
     {
-        OauthReply reply = await OauthReply.SendAsync(_http, Build(form), cancellationToken).ConfigureAwait(false);
+        OauthReply reply = await OauthReply.SendAsync(_http, await BuildAsync(form, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
         if (reply.AsksForNonce)
         {
             _nonce = reply.DpopNonce;
-            reply = await OauthReply.SendAsync(_http, Build(form), cancellationToken).ConfigureAwait(false);
+            reply = await OauthReply.SendAsync(_http, await BuildAsync(form, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
         }
 
         if (reply.DpopNonce is not null)
@@ -112,14 +119,51 @@ public sealed class DpopTokenClient
         return new OauthTokens(token.AccessToken, token.RefreshToken ?? refreshToken, _clock.GetUtcNow().AddSeconds(token.ExpiresIn), scope);
     }
 
-    private HttpRequestMessage Build(Dictionary<string, string> form)
+    /// <summary>
+    /// Asks the authorization server to revoke a token (RFC 7009), as signing out does.  Revoking the refresh token ends
+    /// the sign-in's grant, so its access tokens stop working too.  The server answers the same whether or not it knew
+    /// the token, so success says only that the request was taken.
+    /// </summary>
+    /// <param name="token">The refresh or access token to revoke.</param>
+    /// <param name="tokenTypeHint">The token's type, <c>refresh_token</c> or <c>access_token</c>, or null to leave it to the server.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <returns>A task that completes when the server has taken the request.</returns>
+    /// <exception cref="ArgumentException"><paramref name="tokenTypeHint"/> is neither of the two RFC 7009 types.</exception>
+    /// <exception cref="OauthClientException">The server offers no revocation endpoint, couldn't be reached, or refused.</exception>
+    public async Task RevokeAsync(string token, string? tokenTypeHint = null, CancellationToken cancellationToken = default)
     {
+        ArgumentException.ThrowIfNullOrEmpty(token);
+        if (tokenTypeHint is not null && tokenTypeHint != RefreshTokenHint && tokenTypeHint != AccessTokenHint)
+        {
+            throw new ArgumentException($"A token type hint is {RefreshTokenHint} or {AccessTokenHint}.", nameof(tokenTypeHint));
+        }
+
+        Uri endpoint = _server.RevocationEndpoint ?? throw new OauthClientException($"{ServerText.Printable(_server.Server.Issuer)} doesn't offer a revocation endpoint, so the token can't be revoked there.");
+        Dictionary<string, string> form = new Dictionary<string, string> { ["token"] = token };
+        if (tokenTypeHint is not null)
+        {
+            form["token_type_hint"] = tokenTypeHint;
+        }
+
+        form["client_id"] = _clientId;
+        HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new FormUrlEncodedContent(form) };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        OauthReply reply = await OauthReply.SendAsync(_http, request, cancellationToken).ConfigureAwait(false);
+        if (!reply.IsSuccess)
+        {
+            throw new OauthClientException($"The revocation endpoint refused ({(int)reply.Status} {reply.ErrorCode ?? "no error code"}): {reply.ErrorDescription ?? "no reason given"}.", reply.Status, reply.ErrorCode);
+        }
+    }
+
+    private async Task<HttpRequestMessage> BuildAsync(Dictionary<string, string> form, CancellationToken cancellationToken)
+    {
+        string proof = await _key.ProofAsync("POST", _server.TokenEndpoint, _clock.GetUtcNow(), null, _nonce, cancellationToken).ConfigureAwait(false);
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, _server.TokenEndpoint)
         {
             Content = new FormUrlEncodedContent(form)
         };
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        request.Headers.Add("DPoP", _key.Proof("POST", _server.TokenEndpoint, _clock.GetUtcNow(), null, _nonce));
+        request.Headers.Add("DPoP", proof);
         return request;
     }
 

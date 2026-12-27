@@ -38,7 +38,7 @@ public sealed class DpopHttpHandler : DelegatingHandler
 
         TimeSpan minimumLifetime = request.Options.TryGetValue(MinimumTokenLifetime, out TimeSpan wanted) ? wanted : TimeSpan.Zero;
         string accessToken = await _session.GetAccessTokenAsync(minimumLifetime, cancellationToken).ConfigureAwait(false);
-        Prove(request, target, accessToken);
+        await ProveAsync(request, target, accessToken, cancellationToken).ConfigureAwait(false);
         HttpResponseMessage response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         string? nonce = Nonce(response);
         if (nonce is null || response.StatusCode != HttpStatusCode.Unauthorized || !AsksForNonce(response))
@@ -69,7 +69,7 @@ public sealed class DpopHttpHandler : DelegatingHandler
                 again.Content.Headers.ContentType = contentType;
             }
 
-            Prove(again, target, accessToken);
+            await ProveAsync(again, target, accessToken, cancellationToken).ConfigureAwait(false);
             HttpResponseMessage second = await base.SendAsync(again, cancellationToken).ConfigureAwait(false);
             string? later = Nonce(second);
             if (later is not null)
@@ -81,11 +81,12 @@ public sealed class DpopHttpHandler : DelegatingHandler
         }
     }
 
-    private void Prove(HttpRequestMessage request, Uri target, string accessToken)
+    private async Task ProveAsync(HttpRequestMessage request, Uri target, string accessToken, CancellationToken cancellationToken)
     {
+        string proof = await _session.Key.ProofAsync(request.Method.Method, target, _session.Clock.GetUtcNow(), accessToken, _nonce, cancellationToken).ConfigureAwait(false);
         request.Headers.Remove("DPoP");
         request.Headers.Authorization = new AuthenticationHeaderValue("DPoP", accessToken);
-        request.Headers.Add("DPoP", _session.Key.Proof(request.Method.Method, target, _session.Clock.GetUtcNow(), accessToken, _nonce));
+        request.Headers.Add("DPoP", proof);
     }
 
     private static bool AsksForNonce(HttpResponseMessage response)

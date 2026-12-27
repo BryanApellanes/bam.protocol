@@ -43,13 +43,37 @@ public static class Es256CompactJws
             throw new ArgumentException("ES256 needs a P-256 private key.", nameof(privateKey));
         }
 
-        string encodedHeader = AccountKeyText.Base64Url(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(header)));
-        string encodedPayload = AccountKeyText.Base64Url(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(claims)));
-        byte[] input = Encoding.ASCII.GetBytes($"{encodedHeader}.{encodedPayload}");
+        string signingInput = SigningInput(header, claims);
+        byte[] input = Encoding.ASCII.GetBytes(signingInput);
         ISigner signer = SignerUtilities.GetSigner(SignerName(encoding));
         signer.Init(true, privateKey);
         signer.BlockUpdate(input, 0, input.Length);
-        return $"{encodedHeader}.{encodedPayload}.{AccountKeyText.Base64Url(signer.GenerateSignature())}";
+        return Compact(signingInput, signer.GenerateSignature());
+    }
+
+    /// <summary>
+    /// Gets the text a JWS signature covers: the base64url header, a dot and the base64url payload, each serialized in
+    /// the dictionary's order.  A signer that holds its key elsewhere (a device key, bam.protocol#344) signs these bytes.
+    /// </summary>
+    /// <param name="header">The protected header members.</param>
+    /// <param name="claims">The payload members.</param>
+    /// <returns>The signing input.</returns>
+    internal static string SigningInput(IReadOnlyDictionary<string, object> header, IReadOnlyDictionary<string, object> claims)
+    {
+        string encodedHeader = AccountKeyText.Base64Url(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(header)));
+        string encodedPayload = AccountKeyText.Base64Url(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(claims)));
+        return $"{encodedHeader}.{encodedPayload}";
+    }
+
+    /// <summary>
+    /// Joins a signing input and its signature into a compact JWS.
+    /// </summary>
+    /// <param name="signingInput">The text from <see cref="SigningInput"/>.</param>
+    /// <param name="signature">The signature bytes.</param>
+    /// <returns>The compact JWS.</returns>
+    internal static string Compact(string signingInput, byte[] signature)
+    {
+        return $"{signingInput}.{AccountKeyText.Base64Url(signature)}";
     }
 
     /// <summary>

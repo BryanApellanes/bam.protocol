@@ -71,6 +71,11 @@ public sealed class OauthDiscovery
             RequireEndpoint(server.RegistrationEndpoint, "registration_endpoint", resource);
         }
 
+        if (!string.IsNullOrEmpty(server.RevocationEndpoint))
+        {
+            RequireEndpoint(server.RevocationEndpoint, "revocation_endpoint", resource);
+        }
+
         // MCP clients must refuse to go on when the server doesn't say it offers PKCE S256, absent included.
         if (server.CodeChallengeMethodsSupported is null || !server.CodeChallengeMethodsSupported.Contains(PkceChallenge.Method, StringComparer.Ordinal))
         {
