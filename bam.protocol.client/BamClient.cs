@@ -40,7 +40,7 @@ public class BamClient : IBamClient
 
     private void Initialize()
     {
-        this.HttpClient = new HttpClient();
+        this.HttpClient = CreateDefaultHttpClient();
         HttpMethods = new Dictionary<HttpMethods, HttpMethod>()
         {
             { Protocol.HttpMethods.GET, HttpMethod.Get },
@@ -66,6 +66,22 @@ public class BamClient : IBamClient
         };
     }
 
+    /// <summary>
+    /// Makes the <see cref="System.Net.Http.HttpClient"/> a client uses when none is given: one that doesn't follow
+    /// redirects, so a call's body is never resent to, and a reply never accepted from, an address the call wasn't
+    /// sent to (bam.protocol#136).
+    /// </summary>
+    public static HttpClient CreateDefaultHttpClient()
+    {
+        return new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+    }
+
+    /// <summary>
+    /// Gets or sets the client HTTP calls go through. The default comes from <see cref="CreateDefaultHttpClient"/> and
+    /// doesn't follow redirects: a 3xx answer comes back as a refusal carrying its status (see
+    /// <see cref="ReceiveHttpResponseAsync"/>). A client set here is used as given, so its redirect handling is its
+    /// owner's choice; give it <c>HttpClientHandler.AllowAutoRedirect = false</c> to keep the same guarantee.
+    /// </summary>
     public HttpClient HttpClient // content
     {
         get;
@@ -176,21 +192,43 @@ public class BamClient : IBamClient
         throw new UnsupportedRequestTypeException(requestType);
     }
 
+    /// <summary>
+    /// Sends an HTTP request and returns the answer. A 3xx answer is refused rather than followed: the response
+    /// carries the 3xx status, and its content is a refusal naming that status and the origin of the
+    /// <c>Location</c> header only, never the answer's body.
+    /// </summary>
     public async Task<IBamClientResponse> ReceiveHttpResponseAsync(IBamClientRequest request)
     {
-        HttpClient client = this.HttpClient ?? new HttpClient();
+        HttpClient client = this.HttpClient ?? CreateDefaultHttpClient();
         IBamClientRequestDecorator? decorator = RequestDecorator;
         HttpRequestMessage requestMessage = await CreateDecoratedHttpRequestMessageAsync(request, decorator);
         HttpResponseMessage responseMessage = await client.SendAsync(requestMessage);
+        if (RedirectRefusal.IsRedirect(responseMessage))
+        {
+            return Refuse(responseMessage);
+        }
+
         if (decorator is not null && await decorator.ShouldResendAsync(requestMessage, responseMessage))
         {
             // A sent message cannot be sent again, so the request is built and decorated afresh. Once only.
             responseMessage.Dispose();
             requestMessage = await CreateDecoratedHttpRequestMessageAsync(request, decorator);
             responseMessage = await client.SendAsync(requestMessage);
+            if (RedirectRefusal.IsRedirect(responseMessage))
+            {
+                return Refuse(responseMessage);
+            }
         }
 
         return new BamClientResponse(responseMessage);
+    }
+
+    private static IBamClientResponse Refuse(HttpResponseMessage responseMessage)
+    {
+        string refusal = RedirectRefusal.Describe(responseMessage);
+        // The redirect's body is never surfaced: it is neither the reply asked for nor part of the refusal.
+        responseMessage.Content.Dispose();
+        return new BamClientResponse(responseMessage, refusal);
     }
 
     private async Task<HttpRequestMessage> CreateDecoratedHttpRequestMessageAsync(IBamClientRequest request, IBamClientRequestDecorator? decorator)

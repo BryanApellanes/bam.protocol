@@ -106,6 +106,27 @@ IBamClientRequest request = client.CreateRequestBuilder(BamClientProtocols.Http)
     .Build();
 ```
 
+### Redirects and the address a client is given
+
+A client doesn't resend a call's body to, or accept a reply from, an address it wasn't sent to.
+
+- The `HttpClient` that `BamClient`, `BamClient<T>` and `BamServiceClient` make for themselves
+  (`BamClient.CreateDefaultHttpClient()`) doesn't follow redirects.
+- A redirect (any 3xx except 304 Not Modified) is refused, never followed and never a success.
+  `ReceiveResponseAsync` returns it with its 3xx status and a refusal as its content; `InvokeAsync` throws
+  `BamInvocationException` with that status; `EstablishSessionAsync` throws `BamProtocolException`, and
+  `BamServiceClient.StartSession`, which blocks on the call, throws an `AggregateException` wrapping it. The
+  refusal names the status and the origin (scheme, host and port) of the `Location` header only, resolved
+  against the address asked, never the answer's body.
+- Give the client the address that answers the call. For a public site that's the `www` address
+  (`www.example.test`), not the bare domain, which only redirects to `www`.
+- For an HTTPS host set `Ssl = true` on the `HostBinding`: starting a session and every other HTTP call use
+  `https` then. `BamServiceClient.StartSession(host, port)` uses plain HTTP; call
+  `StartSession(host, port, ssl: true)` for an HTTPS host.
+- An `HttpClient` you set on `BamClient.HttpClient` is used as given, and its redirect handling is your
+  responsibility. To keep the same guarantee, build it with
+  `new HttpClientHandler { AllowAutoRedirect = false }`, or start from `BamClient.CreateDefaultHttpClient()`.
+
 ## Known Gaps / Not Yet Implemented
 
 - **TODO in `BamClient.ReceiveResponseAsync`** -- Contains a comment referencing legacy streaming client/server implementations from `Bam.Net` for improved request type dispatch. The current implementation dispatches by concrete request type, which works but could be more extensible.
