@@ -25,6 +25,18 @@ public class PublicKeySetRegistrarShould : UnitTestMenuContainer
     /// </summary>
     internal static ObjectDataRepository CreateObjectDataRepository(string testName, Func<IObjectDataDeleter, IObjectDataDeleter> wrapDeleter)
     {
+        return CreateObjectDataRepository(testName, wrapDeleter,
+            (factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator) =>
+                new ObjectDataRepository(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator));
+    }
+
+    /// <summary>
+    /// Builds the store from its parts with a given constructor, so a test can use a subclass of
+    /// <see cref="ObjectDataRepository"/>, for example one that lists rows in another order.
+    /// </summary>
+    internal static ObjectDataRepository CreateObjectDataRepository(string testName, Func<IObjectDataDeleter, IObjectDataDeleter> wrapDeleter,
+        Func<IObjectDataFactory, IObjectDataWriter, IObjectDataIndexer, IObjectDataDeleter, IObjectDataArchiver, IObjectDataReader, IObjectDataSearcher, IObjectDataSearchIndexer, ICompositeKeyCalculator, ObjectDataRepository> construct)
+    {
         string rootPath = $"./.bam/tests/{testName}";
         // each run starts from a clean store so first-registration-wins tests are repeatable
         if (Directory.Exists(rootPath))
@@ -46,7 +58,7 @@ public class PublicKeySetRegistrarShould : UnitTestMenuContainer
         IObjectDataSearcher searcher = new ObjectDataSearcher(searchIndexer, reader, indexer);
         IObjectDataDeleter deleter = wrapDeleter(new ObjectDataDeleter(factory, storageManager, compositeKeyCalculator));
         IObjectDataArchiver archiver = new ObjectDataArchiver(factory, storageManager, compositeKeyCalculator);
-        return new ObjectDataRepository(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator);
+        return construct(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator);
     }
 
     private static PublicKeySetRegistrar CreateRegistrar(ObjectDataRepository repository)

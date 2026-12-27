@@ -121,6 +121,12 @@ public class EncryptedProfileRepository : IProfileRepository
     /// Saves a person, keeping the account id stored for them or, for a person stored without one or saved for the
     /// first time, assigning a new one (bam.protocol#355). Whatever <see cref="PersonData.AccountId"/> the caller set is
     /// replaced.
+    /// <para>
+    /// A stored person is recognized by handle, so a rename isn't supported: a changed handle stores a second person
+    /// with a new id. The stored row is written over field by field, so a field the caller leaves null, such as
+    /// <see cref="PersonData.Email"/>, clears the stored value. With more than one row for the handle, the row
+    /// <see cref="FindPersonByHandle"/> chooses is the one written over.
+    /// </para>
     /// </summary>
     public PersonData SavePerson(PersonData personData)
     {
@@ -150,6 +156,15 @@ public class EncryptedProfileRepository : IProfileRepository
     public string? EnsureAccountId(string handle)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+
+        // An id once stored doesn't change, and the chosen row prefers one with an id, so an id seen here is the one the
+        // locked path would return. Only a person with no id yet takes the lock.
+        string? existing = FindPersonByHandle(handle)?.AccountId;
+        if (!string.IsNullOrEmpty(existing))
+        {
+            return existing;
+        }
+
         lock (AccountIdSync)
         {
             PersonData? person = FindPersonByHandle(handle);
@@ -189,9 +204,24 @@ public class EncryptedProfileRepository : IProfileRepository
         }
     }
 
+    /// <inheritdoc />
     public PersonData FindPersonByHandle(string handle)
     {
-        return Repository.Query<PersonData>(p => p.Handle == handle).FirstOrDefault()!;
+        return ChoosePerson(Repository.Query<PersonData>(p => p.Handle == handle))!;
+    }
+
+    /// <summary>
+    /// Chooses one row from a handle's person rows without regard to the order the store lists them in, which comes from
+    /// the file system and promises none: a row that has an account id first, so a handle's id never changes once one of
+    /// its rows holds it, then the earliest <c>Created</c>, then the lowest <c>Uuid</c> by ordinal comparison.
+    /// </summary>
+    internal static PersonData? ChoosePerson(IEnumerable<PersonData> rows)
+    {
+        return rows
+            .OrderBy(person => string.IsNullOrEmpty(person.AccountId) ? 1 : 0)
+            .ThenBy(person => person.Created ?? DateTime.MaxValue)
+            .ThenBy(person => person.Uuid, StringComparer.Ordinal)
+            .FirstOrDefault();
     }
 
     public DeviceData SaveDevice(DeviceData deviceData)

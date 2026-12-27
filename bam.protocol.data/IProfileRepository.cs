@@ -13,10 +13,25 @@ public interface IProfileRepository
     /// Saves a person. The repository owns <see cref="PersonData.AccountId"/> (bam.protocol#355): a person saved for the
     /// first time gets a new account id, one no live or deleted person has had; a person already stored keeps the id
     /// stored for them, whatever <paramref name="personData"/> carries. A stored person with no id yet gets one here.
+    /// <para>
+    /// A stored person is recognized by handle, so a rename isn't supported: saving a person under a changed handle
+    /// stores a second person with a new id and leaves the first. The save writes every field: a field the caller leaves
+    /// null, such as <see cref="PersonData.Email"/>, clears the stored value. When a handle has more than one stored row,
+    /// the one <see cref="FindPersonByHandle"/> chooses is the one written over.
+    /// </para>
     /// </summary>
     /// <param name="personData">The person to save.</param>
     /// <returns>The saved person, carrying its account id.</returns>
     PersonData SavePerson(PersonData personData);
+
+    /// <summary>
+    /// Finds the person with a handle. One row per handle is expected, but a store can hold more (a row written before
+    /// saves overwrote, or two processes signing up one handle). The choice among them never depends on the order the
+    /// store lists rows in: a row that has an account id first, then the earliest <c>Created</c>, then the lowest
+    /// <c>Uuid</c> by ordinal comparison. <see cref="SavePerson"/> and <see cref="EnsureAccountId"/> choose the same row.
+    /// </summary>
+    /// <param name="handle">The person's handle.</param>
+    /// <returns>The chosen person, or null when no person has the handle.</returns>
     PersonData FindPersonByHandle(string handle);
 
     /// <summary>

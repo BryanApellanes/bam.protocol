@@ -36,7 +36,8 @@ public static class AccountIds
 
     /// <summary>
     /// Whether a value has the form of an account id: <see cref="Prefix"/> followed by exactly 32 lowercase hex
-    /// characters. Sign-up refuses a handle in this form, so a handle and an account id can never be the same text.
+    /// characters. Person and agent registration refuse a handle in this form, so a handle and an account id can never be
+    /// the same text.
     /// </summary>
     /// <param name="text">The value to check.</param>
     /// <returns>True when the value has the account id form.</returns>

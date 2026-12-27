@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using Bam.Data.Objects;
 using Bam.Protocol.Access;
 using Bam.Protocol.Data;
+using Bam.Protocol.Data.Common;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Data.Retired;
 using Bam.Protocol.Profile;
@@ -292,6 +293,131 @@ public class AccountIdShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseAnAgentHandleInTheFormOfAnAccountId()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseAnAgentHandleInTheFormOfAnAccountId));
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<ProfileManager>("registers an agent whose handle is an account id, in lower and upper case, then one with an ordinary handle",
+            () => new ProfileManager(profiles),
+            (manager) =>
+            {
+                string id = AccountIds.New();
+                bool lowerRefused = AgentRefused(manager, id);
+                bool upperRefused = AgentRefused(manager, " " + id.ToUpperInvariant());
+                AgentData ordinary = manager.RegisterAgent(new AgentRegistrationData { Handle = "laptop", Name = "laptop" });
+                return new AgentHandleRefusalOutcome(lowerRefused, upperRefused, profiles.FindAgentByHandle(id) == null, ordinary.Handle);
+            })
+        .TheTest
+        .ShouldPass<AgentHandleRefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("an account id is refused as an agent handle", outcome.LowerRefused);
+            because.ItsTrue("an account id in upper case with a space is refused as an agent handle", outcome.UpperRefused);
+            because.ItsTrue("no agent was saved under it", outcome.NothingSaved);
+            because.ItsTrue($"an ordinary agent handle is still accepted ({outcome.OrdinaryHandle})", outcome.OrdinaryHandle == "laptop");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ChooseTheSameRowForAHandleWhateverOrderTheRowsAreStoredOrListedIn()
+    {
+        List<PickConfiguration> configurations = new List<PickConfiguration>
+        {
+            new PickConfiguration(EarlyStoredFirst: true, ListingReversed: false),
+            new PickConfiguration(EarlyStoredFirst: false, ListingReversed: false),
+            new PickConfiguration(EarlyStoredFirst: true, ListingReversed: true),
+            new PickConfiguration(EarlyStoredFirst: false, ListingReversed: true),
+        };
+
+        When.A<List<PickConfiguration>>("plants two rows for each of three handles, in both insertion orders and both listing orders, then finds, ensures and saves each",
+            () => configurations,
+            (configs) => configs.Select(PickRows).ToList())
+        .TheTest
+        .ShouldPass<List<PickOutcome>>((because, outcomes) =>
+        {
+            because.ItsTrue($"the store's first-listed row differed between listing orders ({string.Join(", ", outcomes.Select(o => o.FirstListed).Distinct())})", outcomes.Select(o => o.FirstListed).Distinct().Count() == 2);
+            foreach (PickOutcome outcome in outcomes)
+            {
+                because.ItsTrue($"{outcome.Configuration}: two rows were planted for dup ({outcome.DupRows})", outcome.DupRows == 2);
+                because.ItsTrue($"{outcome.Configuration}: with no ids, the earliest created row is found ({outcome.DupFound})", outcome.DupFound == "Early");
+                because.ItsTrue($"{outcome.Configuration}: EnsureAccountId gave its id to the earliest row", outcome.EnsuredOnEarly);
+                because.ItsTrue($"{outcome.Configuration}: the later row still has no id", outcome.LateStillWithout);
+                because.ItsTrue($"{outcome.Configuration}: SavePerson wrote over the earliest row and kept its id", outcome.SavedOverEarly);
+                because.ItsTrue($"{outcome.Configuration}: SavePerson left the later row alone", outcome.LateUntouched);
+                because.ItsTrue($"{outcome.Configuration}: with equal created times, the lower uuid is found ({outcome.TieFound})", outcome.TieFound == "Low");
+                because.ItsTrue($"{outcome.Configuration}: a row that has an id is found over an earlier one without ({outcome.HeldFound})", outcome.HeldFound == "Holder");
+                because.ItsTrue($"{outcome.Configuration}: EnsureAccountId returns that row's id", outcome.HeldKeptId);
+            }
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static PickOutcome PickRows(PickConfiguration configuration)
+    {
+        string name = $"{nameof(ChooseTheSameRowForAHandleWhateverOrderTheRowsAreStoredOrListedIn)}-{(configuration.EarlyStoredFirst ? "early" : "late")}-{(configuration.ListingReversed ? "reversed" : "natural")}";
+        ObjectDataRepository store = configuration.ListingReversed
+            ? PublicKeySetRegistrarShould.CreateObjectDataRepository(name, deleter => deleter,
+                (factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator) =>
+                    new ReversedListingRepository(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator))
+            : PublicKeySetRegistrarShould.CreateObjectDataRepository(name);
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+        DateTime created = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        string heldId = AccountIds.New();
+
+        PersonData early = PlantedPerson("dup", "Early", "00000000-0000-0000-0000-00000000000b", created, null);
+        PersonData late = PlantedPerson("dup", "Late", "00000000-0000-0000-0000-00000000000a", created.AddHours(1), null);
+        PersonData tieLow = PlantedPerson("tie", "Low", "00000000-0000-0000-0000-000000000001", created, null);
+        PersonData tieHigh = PlantedPerson("tie", "High", "00000000-0000-0000-0000-000000000002", created, null);
+        PersonData heldEarly = PlantedPerson("held", "Earlier", "00000000-0000-0000-0000-000000000003", created, null);
+        PersonData holder = PlantedPerson("held", "Holder", "00000000-0000-0000-0000-000000000004", created.AddHours(1), heldId);
+        List<PersonData> planted = configuration.EarlyStoredFirst
+            ? new List<PersonData> { early, late, tieLow, tieHigh, heldEarly, holder }
+            : new List<PersonData> { late, early, tieHigh, tieLow, holder, heldEarly };
+        foreach (PersonData person in planted)
+        {
+            store.Create(person);
+        }
+
+        string? firstListed = store.Query<PersonData>(p => p.Handle == "dup").FirstOrDefault()?.LastName;
+        string? dupFound = profiles.FindPersonByHandle("dup")?.LastName;
+        string? ensured = profiles.EnsureAccountId("dup");
+        List<PersonData> afterEnsure = store.RetrieveAll<PersonData>().Where(p => p.Handle == "dup").ToList();
+        bool ensuredOnEarly = AccountIds.IsAccountId(ensured) && afterEnsure.Any(p => p.Uuid == early.Uuid && p.AccountId == ensured);
+        bool lateStillWithout = afterEnsure.Any(p => p.Uuid == late.Uuid && string.IsNullOrEmpty(p.AccountId));
+
+        profiles.SavePerson(new PersonData { Handle = "dup", Name = "Dup", FirstName = "Dup", LastName = "Saved" });
+        List<PersonData> afterSave = store.RetrieveAll<PersonData>().Where(p => p.Handle == "dup").ToList();
+        bool savedOverEarly = afterSave.Any(p => p.Uuid == early.Uuid && p.LastName == "Saved" && p.AccountId == ensured);
+        bool lateUntouched = afterSave.Any(p => p.Uuid == late.Uuid && p.LastName == "Late" && string.IsNullOrEmpty(p.AccountId));
+
+        string configurationName = $"stored {(configuration.EarlyStoredFirst ? "early first" : "late first")}, listed {(configuration.ListingReversed ? "reversed" : "naturally")}";
+        return new PickOutcome(configurationName, firstListed, afterEnsure.Count, dupFound, ensuredOnEarly, lateStillWithout, savedOverEarly, lateUntouched,
+            profiles.FindPersonByHandle("tie")?.LastName, profiles.FindPersonByHandle("held")?.LastName, profiles.EnsureAccountId("held") == heldId);
+    }
+
+    // A person row written straight to the store, as a row from before saves overwrote would be.
+    private static PersonData PlantedPerson(string handle, string lastName, string uuid, DateTime created, string? accountId)
+    {
+        return new PersonData { Handle = handle, Name = handle, FirstName = handle, LastName = lastName, Uuid = uuid, Created = created, AccountId = accountId };
+    }
+
+    private static bool AgentRefused(ProfileManager manager, string handle)
+    {
+        try
+        {
+            manager.RegisterAgent(new AgentRegistrationData { Handle = handle, Name = "account-shaped" });
+            return false;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+    }
+
     private static bool Refused(ProfileManager manager, string handle)
     {
         try
@@ -318,4 +444,27 @@ public class AccountIdShould : UnitTestMenuContainer
     private sealed record ClashOutcome(string? Assigned, string? Live, int CandidatesLeft);
 
     private sealed record HandleRefusalOutcome(bool LowerRefused, bool UpperRefused, bool NothingSaved);
+
+    private sealed record AgentHandleRefusalOutcome(bool LowerRefused, bool UpperRefused, bool NothingSaved, string OrdinaryHandle);
+
+    private sealed record PickConfiguration(bool EarlyStoredFirst, bool ListingReversed);
+
+    private sealed record PickOutcome(string Configuration, string? FirstListed, int DupRows, string? DupFound, bool EnsuredOnEarly, bool LateStillWithout, bool SavedOverEarly, bool LateUntouched, string? TieFound, string? HeldFound, bool HeldKeptId);
+
+    /// <summary>
+    /// A store that lists rows in reverse, as another file system's listing order could, to show a handle's row is
+    /// chosen without regard to listing order.
+    /// </summary>
+    private sealed class ReversedListingRepository : ObjectDataRepository
+    {
+        public ReversedListingRepository(IObjectDataFactory factory, IObjectDataWriter writer, IObjectDataIndexer indexer, IObjectDataDeleter deleter, IObjectDataArchiver archiver, IObjectDataReader reader, IObjectDataSearcher searcher, IObjectDataSearchIndexer searchIndexer, ICompositeKeyCalculator compositeKeyCalculator)
+            : base(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator)
+        {
+        }
+
+        public override IEnumerable<T> Query<T>(Func<T, bool> query)
+        {
+            return base.Query(query).Reverse();
+        }
+    }
 }
