@@ -153,12 +153,12 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
                     using (CancellationTokenSource stop = new CancellationTokenSource())
                     {
                         RecordingPresenter presenter = new RecordingPresenter { OnLink = () => stop.CancelAfter(TimeSpan.FromMilliseconds(300)) };
-                        McpHttpClient client = new McpHttpClient(new HttpClient(server), StandInApprovalServer.Endpoint) { PreferLatestProtocol = latest };
-                        McpToolCallRunner runner = new McpToolCallRunner(client, presenter, TimeProvider.System) { Delay = (delay, token) => Task.CompletedTask };
+                        McpHttpClient client = new McpHttpClient(new HttpClient(server), StandInApprovalServer.Endpoint) { PreferLatestProtocol = latest, ToolCallTimeout = TimeSpan.FromSeconds(20) };
+                        McpToolCallRunner runner = new McpToolCallRunner(client, presenter, TimeProvider.System) { Delay = (delay, token) => Task.CompletedTask, MaxWait = TimeSpan.FromSeconds(20) };
                         string thrown = "nothing";
                         try
                         {
-                            runner.CallAsync("t", new JsonObject()).GetAwaiter().GetResult();
+                            runner.CallAsync("t", new JsonObject(), stop.Token).GetAwaiter().GetResult();
                         }
                         catch (Exception ex)
                         {
