@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Bam.Data;
 using Bam.Data.Objects;
 using Bam.Protocol.Access;
 using Bam.Protocol.Data;
@@ -326,10 +327,10 @@ public class AccountIdShould : UnitTestMenuContainer
     {
         List<PickConfiguration> configurations = new List<PickConfiguration>
         {
-            new PickConfiguration(EarlyStoredFirst: true, ListingReversed: false),
-            new PickConfiguration(EarlyStoredFirst: false, ListingReversed: false),
-            new PickConfiguration(EarlyStoredFirst: true, ListingReversed: true),
-            new PickConfiguration(EarlyStoredFirst: false, ListingReversed: true),
+            new PickConfiguration(EarlyStoredFirst: true, ListedDescending: false),
+            new PickConfiguration(EarlyStoredFirst: false, ListedDescending: false),
+            new PickConfiguration(EarlyStoredFirst: true, ListedDescending: true),
+            new PickConfiguration(EarlyStoredFirst: false, ListedDescending: true),
         };
 
         When.A<List<PickConfiguration>>("plants two rows for each of three handles, in both insertion orders and both listing orders, then finds, ensures and saves each",
@@ -358,12 +359,12 @@ public class AccountIdShould : UnitTestMenuContainer
 
     private static PickOutcome PickRows(PickConfiguration configuration)
     {
-        string name = $"{nameof(ChooseTheSameRowForAHandleWhateverOrderTheRowsAreStoredOrListedIn)}-{(configuration.EarlyStoredFirst ? "early" : "late")}-{(configuration.ListingReversed ? "reversed" : "natural")}";
-        ObjectDataRepository store = configuration.ListingReversed
-            ? PublicKeySetRegistrarShould.CreateObjectDataRepository(name, deleter => deleter,
-                (factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator) =>
-                    new ReversedListingRepository(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator))
-            : PublicKeySetRegistrarShould.CreateObjectDataRepository(name);
+        // The store's own listing order comes from the file system and differs between platforms, so the test sets it:
+        // rows are listed by Uuid, ascending or descending, which puts each handle's other row first.
+        string name = $"{nameof(ChooseTheSameRowForAHandleWhateverOrderTheRowsAreStoredOrListedIn)}-{(configuration.EarlyStoredFirst ? "early" : "late")}-{(configuration.ListedDescending ? "descending" : "ascending")}";
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(name, deleter => deleter,
+            (factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator) =>
+                new UuidOrderedListingRepository(configuration.ListedDescending, factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator));
         EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
         DateTime created = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         string heldId = AccountIds.New();
@@ -394,7 +395,7 @@ public class AccountIdShould : UnitTestMenuContainer
         bool savedOverEarly = afterSave.Any(p => p.Uuid == early.Uuid && p.LastName == "Saved" && p.AccountId == ensured);
         bool lateUntouched = afterSave.Any(p => p.Uuid == late.Uuid && p.LastName == "Late" && string.IsNullOrEmpty(p.AccountId));
 
-        string configurationName = $"stored {(configuration.EarlyStoredFirst ? "early first" : "late first")}, listed {(configuration.ListingReversed ? "reversed" : "naturally")}";
+        string configurationName = $"stored {(configuration.EarlyStoredFirst ? "early first" : "late first")}, listed by uuid {(configuration.ListedDescending ? "descending" : "ascending")}";
         return new PickOutcome(configurationName, firstListed, afterEnsure.Count, dupFound, ensuredOnEarly, lateStillWithout, savedOverEarly, lateUntouched,
             profiles.FindPersonByHandle("tie")?.LastName, profiles.FindPersonByHandle("held")?.LastName, profiles.EnsureAccountId("held") == heldId);
     }
@@ -447,24 +448,30 @@ public class AccountIdShould : UnitTestMenuContainer
 
     private sealed record AgentHandleRefusalOutcome(bool LowerRefused, bool UpperRefused, bool NothingSaved, string OrdinaryHandle);
 
-    private sealed record PickConfiguration(bool EarlyStoredFirst, bool ListingReversed);
+    private sealed record PickConfiguration(bool EarlyStoredFirst, bool ListedDescending);
 
     private sealed record PickOutcome(string Configuration, string? FirstListed, int DupRows, string? DupFound, bool EnsuredOnEarly, bool LateStillWithout, bool SavedOverEarly, bool LateUntouched, string? TieFound, string? HeldFound, bool HeldKeptId);
 
     /// <summary>
-    /// A store that lists rows in reverse, as another file system's listing order could, to show a handle's row is
-    /// chosen without regard to listing order.
+    /// A store that lists query results in a set order, by Uuid ascending or descending, in place of the order the file
+    /// system gives, to show a handle's row is chosen without regard to listing order.
     /// </summary>
-    private sealed class ReversedListingRepository : ObjectDataRepository
+    private sealed class UuidOrderedListingRepository : ObjectDataRepository
     {
-        public ReversedListingRepository(IObjectDataFactory factory, IObjectDataWriter writer, IObjectDataIndexer indexer, IObjectDataDeleter deleter, IObjectDataArchiver archiver, IObjectDataReader reader, IObjectDataSearcher searcher, IObjectDataSearchIndexer searchIndexer, ICompositeKeyCalculator compositeKeyCalculator)
+        public UuidOrderedListingRepository(bool descending, IObjectDataFactory factory, IObjectDataWriter writer, IObjectDataIndexer indexer, IObjectDataDeleter deleter, IObjectDataArchiver archiver, IObjectDataReader reader, IObjectDataSearcher searcher, IObjectDataSearchIndexer searchIndexer, ICompositeKeyCalculator compositeKeyCalculator)
             : base(factory, writer, indexer, deleter, archiver, reader, searcher, searchIndexer, compositeKeyCalculator)
         {
+            this.Descending = descending;
         }
+
+        private bool Descending { get; }
 
         public override IEnumerable<T> Query<T>(Func<T, bool> query)
         {
-            return base.Query(query).Reverse();
+            List<T> rows = base.Query(query).ToList();
+            return Descending
+                ? rows.OrderByDescending(row => (row as IHasUuid)?.Uuid, StringComparer.Ordinal).ToList()
+                : rows.OrderBy(row => (row as IHasUuid)?.Uuid, StringComparer.Ordinal).ToList();
         }
     }
 }
