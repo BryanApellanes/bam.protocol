@@ -145,7 +145,8 @@ public sealed class LoopbackSignIn
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 waiting.Cancel();
-                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Open this address yourself: {ServerText.Printable(authorize.AbsoluteUri)}", ex);
+                // The listener stops here, so the address isn't offered: the browser's return would find nothing listening.
+                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Sign in again once a browser can be opened, or set ShowAuthorizationUri to show the address instead.", ex);
             }
 
             IReadOnlyDictionary<string, string> query;

@@ -24,5 +24,10 @@ public interface IDpopProofSigner
     /// <returns>The compact JWS proof, for the request's <c>DPoP</c> header.</returns>
     /// <exception cref="ArgumentException"><paramref name="method"/> is empty or white space, or <paramref name="uri"/> isn't an
     /// absolute http or https URI.</exception>
+    /// <exception cref="System.Security.Cryptography.CryptographicException">The key can't sign: it was refused, failed, or is
+    /// gone.  An implementation reports every signing failure as this type or one derived from it (a device key's
+    /// <see cref="Bam.Encryption.DeviceKeys.DeviceKeySigningException"/> is one), and the token client, the token session
+    /// and the HTTP handler turn it into an <see cref="Bam.Protocol.Client.Oauth.OauthClientException"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     Task<string> ProofAsync(string method, Uri uri, DateTimeOffset now, string? accessToken = null, string? nonce = null, CancellationToken cancellationToken = default);
 }

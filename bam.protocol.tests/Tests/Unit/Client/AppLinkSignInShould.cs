@@ -351,6 +351,100 @@ public class AppLinkSignInShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void IgnoreALinkWhoseHostCantBeConvertedToAscii()
+    {
+        When.A<string>("offers links whose hosts .NET parses but can't convert to ASCII while a sign-in waits, then its own link", () => "odd hosts", (_) =>
+        {
+            McpWorld world = new McpWorld(new ManualClock(Start));
+            OauthServerProfile profile = new OauthDiscovery(new HttpClient(world)).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult();
+            AppLinkBrowser browser = new AppLinkBrowser(world) { Deliver = false };
+            AppLinkSignIn signIn = new AppLinkSignIn(browser, AppLink);
+            using DpopProofSigner key = DpopProofSigner.Create();
+            Task<AppLinkSignInResult> waiting = signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20));
+            IReadOnlyDictionary<string, string> query = LoopbackRedirect.Query(browser.Opened!.Query);
+            string state = Uri.EscapeDataString(query["state"]);
+            string[] hosts = { "ü-.example", "xn--ü.example", "a‍.example", "͸.example" };
+            Dictionary<string, string> outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
+            int unconvertible = 0;
+            foreach (string host in hosts)
+            {
+                if (!Uri.TryCreate($"https://{host}/app/signed-in?code=c&state={state}", UriKind.Absolute, out Uri? link))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _ = link.IdnHost;
+                }
+                catch (UriFormatException)
+                {
+                    unconvertible++;
+                }
+
+                try
+                {
+                    outcomes[host] = $"{signIn.Offer(link)}/{signIn.TryComplete(link)}";
+                }
+                catch (Exception ex)
+                {
+                    outcomes[host] = "threw " + ex.GetType().Name;
+                }
+            }
+
+            bool stillWaiting = signIn.IsWaiting && !waiting.IsCompleted;
+            string code = world.Authorize(query);
+            AppLinkReturnOutcome own = signIn.Offer(new Uri($"{AppLink}?code={Uri.EscapeDataString(code)}&state={state}"));
+            bool signedIn = own == AppLinkReturnOutcome.Completed && waiting.GetAwaiter().GetResult().Code == code;
+            return new OddHostOutcome(outcomes, unconvertible, stillWaiting, signedIn);
+        })
+        .TheTest
+        .ShouldPass<OddHostOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the links parse and their hosts can't be converted, so the case is real ({outcome.Unconvertible} of {outcome.Outcomes.Count})", outcome.Unconvertible > 0);
+            List<string> wrong = outcome.Outcomes.Where(pair => pair.Value != $"{AppLinkReturnOutcome.NotTheRedirect}/False").Select(pair => $"{pair.Key}={pair.Value}").ToList();
+            because.ItsTrue($"each is ignored as not the redirect, not thrown ({string.Join(", ", wrong)})", wrong.Count == 0);
+            because.ItsTrue("the waiting sign-in keeps waiting", outcome.StillWaiting);
+            because.ItsTrue("and still completes with its own link", outcome.SignedIn);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void LeaveTheAddressOutWhenTheBrowserWontOpen()
+    {
+        When.A<string>("starts an app-link sign-in whose browser can't be opened, with no ShowAuthorizationUri", () => "no browser", (_) =>
+        {
+            McpWorld world = new McpWorld(new ManualClock(Start));
+            OauthServerProfile profile = new OauthDiscovery(new HttpClient(world)).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult();
+            AppLinkSignIn signIn = new AppLinkSignIn(new BrokenBrowser(), AppLink);
+            using DpopProofSigner key = DpopProofSigner.Create();
+            string message;
+            try
+            {
+                signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+                message = "ok";
+            }
+            catch (OauthClientException ex)
+            {
+                message = ex.Message;
+            }
+
+            return new NoBrowserOutcome(message, signIn.IsWaiting);
+        })
+        .TheTest
+        .ShouldPass<NoBrowserOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the sign-in fails and says the browser couldn't be opened ({outcome.Message})", outcome.Message.StartsWith("Couldn't open a browser", StringComparison.Ordinal));
+            because.ItsTrue("without the address or its state, which no longer leads anywhere", !outcome.Message.Contains("state=", StringComparison.Ordinal) && !outcome.Message.Contains("http", StringComparison.OrdinalIgnoreCase));
+            because.ItsTrue("and nothing is left waiting", !outcome.Waiting);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static AppLinkSignInResult Run(McpWorld world, OauthServerProfile profile, IDpopProofSigner key, AppLinkBrowser browser, TimeSpan timeout)
     {
         AppLinkSignIn signIn = new AppLinkSignIn(browser, AppLink);
@@ -439,6 +533,19 @@ public class AppLinkSignInShould : UnitTestMenuContainer
             SignIn!.TryComplete(new Uri(back));
         }
     }
+
+    /// <summary>A browser that can't be opened.</summary>
+    private sealed class BrokenBrowser : IBrowserLauncher
+    {
+        public void Open(Uri uri)
+        {
+            throw new InvalidOperationException("No browser is installed.");
+        }
+    }
+
+    private sealed record OddHostOutcome(Dictionary<string, string> Outcomes, int Unconvertible, bool StillWaiting, bool SignedIn);
+
+    private sealed record NoBrowserOutcome(string Message, bool Waiting);
 
     private sealed record PhoneOutcome(string Redirect, bool JktSent, bool TokenBoundToDeviceKey, int Tools, bool AllProved, bool RevokedRefreshToken, string? Hint, string? RevokingClient,
         string AfterRevoke, bool KeyDeleted, bool CodeShown);

@@ -9,8 +9,10 @@ namespace Bam.Protocol.Client.Oauth;
 /// nonce and keeps it for later requests.
 /// </summary>
 /// <remarks>
-/// A key that can't sign the proof fails the request with an <see cref="OauthClientException"/> whose inner exception is
-/// the signer's (a device key's <see cref="Bam.Encryption.DeviceKeys.DeviceKeySigningException"/>); the request isn't sent.
+/// A key that can't sign the proof (the signer throws <see cref="System.Security.Cryptography.CryptographicException"/>, as
+/// <see cref="IDpopProofSigner.ProofAsync"/> says) fails the request with an <see cref="OauthClientException"/> whose inner
+/// exception is the signer's (a device key's <see cref="Bam.Encryption.DeviceKeys.DeviceKeySigningException"/>, for
+/// example); the request isn't sent.  The HttpClient's <see cref="HttpClient.Timeout"/> bounds the signature too.
 /// </remarks>
 public sealed class DpopHttpHandler : DelegatingHandler
 {

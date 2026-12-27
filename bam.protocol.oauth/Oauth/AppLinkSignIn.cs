@@ -160,7 +160,8 @@ public sealed class AppLinkSignIn
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Open this address yourself: {ServerText.Printable(authorize.AbsoluteUri)}", ex);
+                // The sign-in ends here, so the address isn't offered: a link back from it would find nothing waiting.
+                throw new OauthClientException($"Couldn't open a browser ({ServerText.Printable(ex.Message)}). Sign in again once a browser can be opened, or set ShowAuthorizationUri to show the address instead.", ex);
             }
 
             IReadOnlyDictionary<string, string> query;
@@ -237,9 +238,23 @@ public sealed class AppLinkSignIn
         return returned.IsAbsoluteUri
             && returned.Scheme == Uri.UriSchemeHttps
             && string.IsNullOrEmpty(returned.UserInfo)
-            && string.Equals(returned.IdnHost, RedirectUri.IdnHost, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(AsciiHost(returned), RedirectUri.IdnHost, StringComparison.OrdinalIgnoreCase)
             && returned.Port == RedirectUri.Port
             && string.Equals(returned.GetComponents(UriComponents.Path, UriFormat.UriEscaped), RedirectUri.GetComponents(UriComponents.Path, UriFormat.UriEscaped), StringComparison.Ordinal);
+    }
+
+    /// <summary>The link's host in its ASCII form, or null when it has none: any app can send a link, and one whose host
+    /// can't be converted is ignored like any other link that isn't the redirect.</summary>
+    private static string? AsciiHost(Uri returned)
+    {
+        try
+        {
+            return returned.IdnHost;
+        }
+        catch (UriFormatException)
+        {
+            return null;
+        }
     }
 
     /// <summary>A sign-in waiting for its app link.</summary>

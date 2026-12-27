@@ -3,7 +3,8 @@ namespace Bam.Protocol.Client.Oauth;
 /// <summary>
 /// Holds a signed-in client's tokens and hands out a current access token, refreshing it shortly before it expires.
 /// Raises <see cref="TokensChanged"/> after each refresh so the caller can store a rotated refresh token.
-/// <see cref="RevokeAsync"/> ends the session: no token is handed out and no event is raised after it.
+/// <see cref="RevokeAsync"/> ends the session: no token is handed out once it's called, and no event is raised once it
+/// has returned.
 /// </summary>
 public sealed class DpopTokenSession
 {
@@ -35,7 +36,12 @@ public sealed class DpopTokenSession
         _clock = clock;
     }
 
-    /// <summary>Raised after the tokens are refreshed, with the new ones; never after <see cref="RevokeAsync"/> has been called.</summary>
+    /// <summary>
+    /// Raised after the tokens are refreshed, with the new ones; never once <see cref="RevokeAsync"/> has returned, so
+    /// clear stored tokens after awaiting it.  It can still be raised while <see cref="RevokeAsync"/> waits for the refresh
+    /// that raises it, so a handler mustn't block on <see cref="RevokeAsync"/>: the refresh can't finish until the handler
+    /// returns, and <see cref="RevokeAsync"/> can't go on until the refresh has.
+    /// </summary>
     public event EventHandler<OauthTokensChangedEventArgs>? TokensChanged;
 
     /// <summary>The key the tokens are bound to.</summary>
@@ -128,8 +134,8 @@ public sealed class DpopTokenSession
 
     /// <summary>
     /// Ends the session and revokes the sign-in at the authorization server (RFC 7009), as signing out does.  The session
-    /// ends first: from then on <see cref="GetAccessTokenAsync(CancellationToken)"/> refuses, no refresh starts and
-    /// <see cref="TokensChanged"/> isn't raised.  A refresh already running is waited for, so the newest refresh token is
+    /// ends first: from then on <see cref="GetAccessTokenAsync(CancellationToken)"/> refuses and no refresh starts, and once
+    /// it returns <see cref="TokensChanged"/> isn't raised again.  A refresh already running is waited for, so the newest refresh token is
     /// the one revoked.  It revokes the refresh token when there is one, and otherwise the access token.
     /// </summary>
     /// <remarks>
@@ -186,7 +192,8 @@ public sealed class DpopTokenSession
         try
         {
             // Not cancellable by a caller.  The token client's time limit (its HttpClient's Timeout) bounds both the proof's
-            // signature and the request, so a key store that never answers can't hold every later caller.
+            // signature and the request, so a key store that never answers, or blocks the thread it signs on, can't hold
+            // every later caller or RevokeAsync.
             refreshed = await _tokens.RefreshAsync(refreshToken, CancellationToken.None).ConfigureAwait(false);
         }
         catch (OauthClientException ex) when (ex.Error == "invalid_grant")
