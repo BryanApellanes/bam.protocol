@@ -210,18 +210,11 @@ internal sealed class McpWorld : HttpMessageHandler
             return Json(RevokeAnswer, new JsonObject { ["error"] = "temporarily_unavailable", ["error_description"] = "Try again shortly." });
         }
 
-        // Revoking a refresh token ends its grant, access tokens included, as whoiam.is does.
+        // Revoking a refresh token stops the grant being renewed.  The resource here checks access tokens itself, without
+        // asking the authorization server, so an access token already issued is still accepted until it expires; only
+        // deleting the DPoP key makes it useless.
         string token = form.GetValueOrDefault("token") ?? string.Empty;
-        if (_refreshTokens.Remove(token, out string? bound))
-        {
-            string jkt = bound.Substring(0, bound.IndexOf(' '));
-            foreach (string access in _tokens.Where(pair => pair.Value.Jkt == jkt).Select(pair => pair.Key).ToList())
-            {
-                _tokens.Remove(access);
-            }
-        }
-
-        _tokens.Remove(token);
+        _refreshTokens.Remove(token);
         return new HttpResponseMessage(HttpStatusCode.OK);
     }
 

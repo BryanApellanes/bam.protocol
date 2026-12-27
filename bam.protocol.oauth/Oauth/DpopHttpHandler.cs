@@ -8,6 +8,10 @@ namespace Bam.Protocol.Client.Oauth;
 /// When the resource asks for a DPoP nonce (a 401 with <c>error="use_dpop_nonce"</c>) it sends once more with the
 /// nonce and keeps it for later requests.
 /// </summary>
+/// <remarks>
+/// A key that can't sign the proof fails the request with an <see cref="OauthClientException"/> whose inner exception is
+/// the signer's (a device key's <see cref="Bam.Encryption.DeviceKeys.DeviceKeySigningException"/>); the request isn't sent.
+/// </remarks>
 public sealed class DpopHttpHandler : DelegatingHandler
 {
     private readonly DpopTokenSession _session;
@@ -83,7 +87,8 @@ public sealed class DpopHttpHandler : DelegatingHandler
 
     private async Task ProveAsync(HttpRequestMessage request, Uri target, string accessToken, CancellationToken cancellationToken)
     {
-        string proof = await _session.Key.ProofAsync(request.Method.Method, target, _session.Clock.GetUtcNow(), accessToken, _nonce, cancellationToken).ConfigureAwait(false);
+        // The HttpClient's own Timeout already cancels cancellationToken, so no limit of the handler's own is added.
+        string proof = await DpopTokenClient.ProofAsync(_session.Key, request.Method.Method, target, _session.Clock.GetUtcNow(), accessToken, _nonce, Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
         request.Headers.Remove("DPoP");
         request.Headers.Authorization = new AuthenticationHeaderValue("DPoP", accessToken);
         request.Headers.Add("DPoP", proof);

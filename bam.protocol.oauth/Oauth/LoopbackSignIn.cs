@@ -73,7 +73,8 @@ public sealed class LoopbackSignIn
 
     /// <summary>
     /// Shown the authorization URL before the browser is opened, so a person whose browser can't be opened (a headless
-    /// machine, say) can open it themselves; the sign-in keeps waiting either way.
+    /// machine, say) can open it themselves; the sign-in keeps waiting either way.  Show the URL to the person; don't
+    /// log it, since it carries the sign-in's state.
     /// </summary>
     public Action<Uri>? ShowAuthorizationUri { get; init; }
 
@@ -95,7 +96,8 @@ public sealed class LoopbackSignIn
         {
             new KeyValuePair<string, string>("response_type", "code"),
             new KeyValuePair<string, string>("client_id", clientId),
-            new KeyValuePair<string, string>("redirect_uri", redirectUri.ToString()),
+            // The escaped form, exactly as registered: ToString() would unescape a path such as /app%20x.
+            new KeyValuePair<string, string>("redirect_uri", redirectUri.AbsoluteUri),
             new KeyValuePair<string, string>("scope", string.Join(' ', scopes)),
             new KeyValuePair<string, string>("state", state),
             new KeyValuePair<string, string>("code_challenge", pkce.Challenge),

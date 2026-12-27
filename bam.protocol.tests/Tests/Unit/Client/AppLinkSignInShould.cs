@@ -225,6 +225,132 @@ public class AppLinkSignInShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void SayWhatBecameOfEachLink()
+    {
+        When.A<string>("offers links before a sign-in, to another address, with an earlier sign-in's state, its own, and its own again", () => "outcomes", (_) =>
+        {
+            McpWorld world = new McpWorld(new ManualClock(Start));
+            OauthServerProfile profile = new OauthDiscovery(new HttpClient(world)).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult();
+            AppLinkBrowser browser = new AppLinkBrowser(world) { Deliver = false };
+            AppLinkSignIn signIn = new AppLinkSignIn(browser, AppLink);
+            using DpopProofSigner key = DpopProofSigner.Create();
+            Dictionary<string, AppLinkReturnOutcome> outcomes = new Dictionary<string, AppLinkReturnOutcome>(StringComparer.Ordinal)
+            {
+                ["before any sign-in"] = signIn.Offer(new Uri(AppLink + "?code=c&state=s")),
+            };
+            Task<AppLinkSignInResult> first = signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20));
+            string firstState = LoopbackRedirect.Query(browser.Opened!.Query)["state"];
+            Task<AppLinkSignInResult> second = signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20));
+            Refused(() => first.GetAwaiter().GetResult());
+            string secondState = LoopbackRedirect.Query(browser.Opened!.Query)["state"];
+            string code = world.Authorize(LoopbackRedirect.Query(browser.Opened.Query));
+            string own = $"{AppLink}?code={Uri.EscapeDataString(code)}&state={Uri.EscapeDataString(secondState)}";
+            outcomes["another address"] = signIn.Offer(new Uri("https://dev.connectd.io/somewhere-else?code=c&state=" + Uri.EscapeDataString(secondState)));
+            outcomes["the earlier sign-in's link"] = signIn.Offer(new Uri($"{AppLink}?code=c&state={Uri.EscapeDataString(firstState)}"));
+            bool stillWaiting = signIn.IsWaiting && !second.IsCompleted;
+            outcomes["its own link"] = signIn.Offer(new Uri(own));
+            bool signedIn = second.GetAwaiter().GetResult().Code == code;
+            outcomes["its own link again"] = signIn.Offer(new Uri(own));
+            return new OfferOutcome(outcomes, stillWaiting, signedIn);
+        })
+        .TheTest
+        .ShouldPass<OfferOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a link with no sign-in waiting says so ({outcome.Outcomes["before any sign-in"]})", outcome.Outcomes["before any sign-in"] == AppLinkReturnOutcome.NothingWaiting);
+            because.ItsTrue($"a link to another address isn't a return ({outcome.Outcomes["another address"]})", outcome.Outcomes["another address"] == AppLinkReturnOutcome.NotTheRedirect);
+            because.ItsTrue($"an earlier sign-in's link is out of date ({outcome.Outcomes["the earlier sign-in's link"]})", outcome.Outcomes["the earlier sign-in's link"] == AppLinkReturnOutcome.OtherState);
+            because.ItsTrue("and leaves the waiting sign-in waiting", outcome.StillWaiting);
+            because.ItsTrue($"its own link completes it ({outcome.Outcomes["its own link"]})", outcome.Outcomes["its own link"] == AppLinkReturnOutcome.Completed && outcome.SignedIn);
+            because.ItsTrue($"and again finds nothing waiting ({outcome.Outcomes["its own link again"]})", outcome.Outcomes["its own link again"] == AppLinkReturnOutcome.NothingWaiting);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void StartNothingWhenAlreadyCancelled()
+    {
+        When.A<string>("starts a sign-in, then another with a token that's already cancelled", () => "cancelled", (_) =>
+        {
+            McpWorld world = new McpWorld(new ManualClock(Start));
+            OauthServerProfile profile = new OauthDiscovery(new HttpClient(world)).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult();
+            AppLinkBrowser browser = new AppLinkBrowser(world) { Deliver = false };
+            AppLinkSignIn signIn = new AppLinkSignIn(browser, AppLink);
+            using DpopProofSigner key = DpopProofSigner.Create();
+            Task<AppLinkSignInResult> waiting = signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20));
+            Uri firstOpened = browser.Opened!;
+            bool cancelled;
+            using (CancellationTokenSource cancel = new CancellationTokenSource())
+            {
+                cancel.Cancel();
+                try
+                {
+                    signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20), cancel.Token).GetAwaiter().GetResult();
+                    cancelled = false;
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled = true;
+                }
+            }
+
+            bool stillWaiting = signIn.IsWaiting && !waiting.IsCompleted;
+            int opens = browser.Opens;
+            IReadOnlyDictionary<string, string> query = LoopbackRedirect.Query(firstOpened.Query);
+            string code = world.Authorize(query);
+            bool completed = signIn.TryComplete(new Uri($"{AppLink}?code={Uri.EscapeDataString(code)}&state={Uri.EscapeDataString(query["state"])}"));
+            bool signedIn = completed && waiting.GetAwaiter().GetResult().Code == code;
+            return new CancelledOutcome(cancelled, opens, stillWaiting, signedIn);
+        })
+        .TheTest
+        .ShouldPass<CancelledOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("a token that's already cancelled cancels the sign-in", outcome.Cancelled);
+            because.ItsTrue($"without opening the browser ({outcome.Opens} opens)", outcome.Opens == 1);
+            because.ItsTrue("or ending the sign-in already waiting", outcome.StillWaiting);
+            because.ItsTrue("which still completes", outcome.SignedIn);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void MatchAnInternationalHostInEitherFormAndSendAnEscapedPathEscaped()
+    {
+        When.A<string>("makes app-link sign-ins for a non-ASCII host, its xn-- form, and a path with an escape, and signs in through the last", () => "addresses", (_) =>
+        {
+            McpWorld world = new McpWorld(new ManualClock(Start));
+            HttpClient http = new HttpClient(world);
+            OauthServerProfile profile = new OauthDiscovery(http).DiscoverAsync(McpWorld.Resource).GetAwaiter().GetResult();
+            AppLinkBrowser browser = new AppLinkBrowser(world);
+            bool unicodeRefused = Throws(() => new AppLinkSignIn(browser, new Uri("https://b\u00fccher.example/app/signed-in")));
+            AppLinkSignIn ascii = new AppLinkSignIn(browser, new Uri("https://xn--bcher-kva.example/app/signed-in"));
+            AppLinkReturnOutcome asciiLink = ascii.Offer(new Uri("https://xn--bcher-kva.example/app/signed-in?code=c&state=s"));
+            AppLinkReturnOutcome unicodeLink = ascii.Offer(new Uri("https://b\u00fccher.example/app/signed-in?code=c&state=s"));
+
+            Uri escaped = new Uri("https://dev.connectd.io/app%20x/signed-in");
+            using DpopProofSigner key = DpopProofSigner.Create();
+            AppLinkSignIn signIn = new AppLinkSignIn(browser, escaped);
+            browser.SignIn = signIn;
+            AppLinkSignInResult result = signIn.SignInAsync(profile, ClientId, Scopes, key, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            string sent = world.Authorizations.Single()["redirect_uri"];
+            string redeemed = Refused(() => new DpopTokenClient(http, profile, ClientId, key, world.Clock).RedeemAsync(result.Code, result.Verifier, result.RedirectUri).GetAwaiter().GetResult());
+            return new AddressOutcome(unicodeRefused, asciiLink, unicodeLink, sent, redeemed);
+        })
+        .TheTest
+        .ShouldPass<AddressOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("a host that isn't ASCII is refused, since it would be sent in one form and returned in another", outcome.UnicodeRefused);
+            because.ItsTrue($"its xn-- form is accepted and a link to it is a return ({outcome.AsciiLink})", outcome.AsciiLink == AppLinkReturnOutcome.NothingWaiting);
+            because.ItsTrue($"as is a link that names the host in Unicode ({outcome.UnicodeLink})", outcome.UnicodeLink == AppLinkReturnOutcome.NothingWaiting);
+            because.ItsTrue($"a path with an escape is sent escaped ({outcome.Sent})", outcome.Sent == "https://dev.connectd.io/app%20x/signed-in");
+            because.ItsTrue($"and its code redeems with the same redirect ({outcome.Redeemed})", outcome.Redeemed == "ok");
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static AppLinkSignInResult Run(McpWorld world, OauthServerProfile profile, IDpopProofSigner key, AppLinkBrowser browser, TimeSpan timeout)
     {
         AppLinkSignIn signIn = new AppLinkSignIn(browser, AppLink);
@@ -289,9 +415,12 @@ public class AppLinkSignInShould : UnitTestMenuContainer
 
         public Uri? Opened { get; private set; }
 
+        public int Opens { get; private set; }
+
         public void Open(Uri uri)
         {
             Opened = uri;
+            Opens++;
             if (!Deliver)
             {
                 return;
@@ -317,6 +446,12 @@ public class AppLinkSignInShould : UnitTestMenuContainer
     private sealed record IgnoreOutcome(bool BeforeAnySignIn, Dictionary<string, bool> Ignored, bool StillWaiting, bool Completed, bool GotTheCode, bool Replayed, bool WaitingAfter);
 
     private sealed record FailureOutcome(Dictionary<string, string> Results, bool FirstStateIgnored, bool SecondSignedIn);
+
+    private sealed record OfferOutcome(Dictionary<string, AppLinkReturnOutcome> Outcomes, bool StillWaiting, bool SignedIn);
+
+    private sealed record CancelledOutcome(bool Cancelled, int Opens, bool StillWaiting, bool SignedIn);
+
+    private sealed record AddressOutcome(bool UnicodeRefused, AppLinkReturnOutcome AsciiLink, AppLinkReturnOutcome UnicodeLink, string Sent, string Redeemed);
 
     private sealed record RevocationOutcome(Dictionary<string, string> Results, bool RevokedAccessToken, string? AccessHint, int RefusedCalls, int CallsWithoutEndpoint);
 }

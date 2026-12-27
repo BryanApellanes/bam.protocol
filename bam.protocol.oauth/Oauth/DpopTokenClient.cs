@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text.Json.Serialization;
+using Bam.Encryption.DeviceKeys;
 
 namespace Bam.Protocol.Client.Oauth;
 
@@ -8,6 +9,12 @@ namespace Bam.Protocol.Client.Oauth;
 /// for tokens and refreshes them, each request carrying a proof from the client's key.  When the server asks for a
 /// DPoP nonce it sends once more with the nonce, never more, so a server that keeps asking can't loop it.
 /// </summary>
+/// <remarks>
+/// The <see cref="HttpClient"/>'s <see cref="HttpClient.Timeout"/> bounds each proof's signature as well as each request,
+/// so a key store that never answers fails the call rather than holding it.  A key that can't sign surfaces as an
+/// <see cref="OauthClientException"/> whose inner exception is the signer's (a device key's
+/// <see cref="DeviceKeySigningException"/>).
+/// </remarks>
 public sealed class DpopTokenClient
 {
     /// <summary>The RFC 7009 <c>token_type_hint</c> for a refresh token.</summary>
@@ -50,7 +57,8 @@ public sealed class DpopTokenClient
     /// <param name="redirectUri">The redirect URI the sign-in used, exactly.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>The tokens.</returns>
-    /// <exception cref="OauthClientException">The server refused, or answered with something other than a DPoP token.</exception>
+    /// <exception cref="OauthClientException">The server refused, or answered with something other than a DPoP token, or the key
+    /// couldn't sign the proof (refused, failed or didn't answer in time; the signer's exception is the inner one).</exception>
     public Task<OauthTokens> RedeemAsync(string code, string verifier, Uri redirectUri, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(code);
@@ -61,7 +69,7 @@ public sealed class DpopTokenClient
             ["grant_type"] = "authorization_code",
             ["code"] = code,
             ["code_verifier"] = verifier,
-            ["redirect_uri"] = redirectUri.ToString(),
+            ["redirect_uri"] = redirectUri.AbsoluteUri,
             ["client_id"] = _clientId,
             ["resource"] = _server.ResourceIdentifier
         }, null, cancellationToken);
@@ -71,7 +79,8 @@ public sealed class DpopTokenClient
     /// <param name="refreshToken">The refresh token.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>The new tokens; their refresh token is the old one when the server didn't send a new one.</returns>
-    /// <exception cref="OauthClientException">The server refused (<c>invalid_grant</c> means sign in again).</exception>
+    /// <exception cref="OauthClientException">The server refused (<c>invalid_grant</c> means sign in again), or the key couldn't
+    /// sign the proof (refused, failed or didn't answer in time; the signer's exception is the inner one).</exception>
     public Task<OauthTokens> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(refreshToken);
@@ -120,10 +129,15 @@ public sealed class DpopTokenClient
     }
 
     /// <summary>
-    /// Asks the authorization server to revoke a token (RFC 7009), as signing out does.  Revoking the refresh token ends
-    /// the sign-in's grant, so its access tokens stop working too.  The server answers the same whether or not it knew
-    /// the token, so success says only that the request was taken.
+    /// Asks the authorization server to revoke a token (RFC 7009), as signing out does.  The server answers the same
+    /// whether or not it knew the token, so success says only that the request was taken.
     /// </summary>
+    /// <remarks>
+    /// Revoking the refresh token stops the sign-in being renewed.  It doesn't stop an access token already issued: a
+    /// resource that checks tokens itself, without asking the authorization server on each call, accepts one until it
+    /// expires.  Every request needs a proof from the DPoP key as well, so deleting the key is what makes those tokens
+    /// useless; signing out does both.
+    /// </remarks>
     /// <param name="token">The refresh or access token to revoke.</param>
     /// <param name="tokenTypeHint">The token's type, <c>refresh_token</c> or <c>access_token</c>, or null to leave it to the server.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
@@ -155,9 +169,39 @@ public sealed class DpopTokenClient
         }
     }
 
+    /// <summary>
+    /// Asks a signer for a proof, within <paramref name="limit"/> when it isn't infinite, and turns a signing failure
+    /// into an <see cref="OauthClientException"/> with the signer's exception as the inner one.  A cancelled
+    /// <paramref name="cancellationToken"/> still surfaces as <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal static async Task<string> ProofAsync(IDpopProofSigner key, string method, Uri uri, DateTimeOffset now, string? accessToken, string? nonce, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        using (CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            if (limit != Timeout.InfiniteTimeSpan)
+            {
+                deadline.CancelAfter(limit);
+            }
+
+            try
+            {
+                // WaitAsync as well, so a signer that doesn't watch the token is still bounded.
+                return await key.ProofAsync(method, uri, now, accessToken, nonce, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new OauthClientException($"The key didn't sign the request within {limit.TotalSeconds:0.#} seconds. Try again, or sign in again if it keeps failing.", ex);
+            }
+            catch (DeviceKeySigningException ex)
+            {
+                throw new OauthClientException($"The device key couldn't sign the request ({ex.Error.Category}). Sign in again.", ex);
+            }
+        }
+    }
+
     private async Task<HttpRequestMessage> BuildAsync(Dictionary<string, string> form, CancellationToken cancellationToken)
     {
-        string proof = await _key.ProofAsync("POST", _server.TokenEndpoint, _clock.GetUtcNow(), null, _nonce, cancellationToken).ConfigureAwait(false);
+        string proof = await ProofAsync(_key, "POST", _server.TokenEndpoint, _clock.GetUtcNow(), null, _nonce, _http.Timeout, cancellationToken).ConfigureAwait(false);
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, _server.TokenEndpoint)
         {
             Content = new FormUrlEncodedContent(form)
