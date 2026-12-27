@@ -23,8 +23,11 @@ namespace Bam.Protocol.Claims;
 /// repeat whose row already is what the call asks for gives <see cref="NameClaimResult.Applied"/> with the current
 /// row.</para>
 /// <para>A TenantId is refused with <see cref="NameClaimRefusal.InvalidTenantId"/> when it is malformed (not a lowercase
-/// 26-character ULID) or was used by an earlier holder of this name or a different name. An organization's brands are
-/// claimed with the organization's TenantId; that is the same holder, so it is allowed.</para>
+/// 26-character ULID) or is already used by another holder, past or present, of this name or any other. The only
+/// sharing allowed is between an organization and its own brands, which are claimed with the organization's
+/// TenantId.</para>
+/// <para>Every write on a row in <see cref="NameClaimState.Retired"/> gives <see cref="NameClaimRefusal.Retired"/>,
+/// whatever tenant, order or undo it names, before any other condition is checked.</para>
 /// </remarks>
 public interface INameClaims
 {
@@ -33,13 +36,16 @@ public interface INameClaims
     /// Refused for an invalid, reserved or retired name (<see cref="NameClaimRefusal.InvalidName"/>,
     /// <see cref="NameClaimRefusal.Reserved"/>, <see cref="NameClaimRefusal.Retired"/>), a name an existing
     /// organization holds (<see cref="NameClaimRefusal.HeldByOrganization"/>), a name claimed by a different tenant or
-    /// order (<see cref="NameClaimRefusal.AlreadyClaimed"/>), a held name (<see cref="NameClaimRefusal.Held"/>), and an
-    /// invalid TenantId (<see cref="NameClaimRefusal.InvalidTenantId"/>): malformed, or used by an earlier holder,
+    /// order or kind (<see cref="NameClaimRefusal.AlreadyClaimed"/>), a held name (<see cref="NameClaimRefusal.Held"/>,
+    /// even for the tenant and order that hold it), and an invalid TenantId
+    /// (<see cref="NameClaimRefusal.InvalidTenantId"/>): malformed, or already used by another holder, past or present,
     /// including the holder of this name before it was released. A brand is claimed with its organization's TenantId,
     /// which is allowed.
     /// </summary>
-    /// <remarks>Repeat: the same claim by the same tenant and order gives <see cref="NameClaimResult.Applied"/> with
-    /// the current row.</remarks>
+    /// <remarks>Repeat: on a row still <see cref="NameClaimState.Claimed"/> by the same tenant, order and kind, gives
+    /// <see cref="NameClaimResult.Applied"/> with the current row. A claim on a released row is never a repeat: the
+    /// earlier holder's TenantId gets <see cref="NameClaimRefusal.InvalidTenantId"/>. Whether an organization may take
+    /// back its own released brand is open on bam.protocol#356.</remarks>
     /// <param name="name">The name, lowercase only.</param>
     /// <param name="kind">What the name names.</param>
     /// <param name="tenantId">The holder's TenantId: a new one for an organization, the organization's for a
@@ -52,7 +58,8 @@ public interface INameClaims
     /// <summary>
     /// Reads the row for a name, whatever its state. Never null: <see cref="NameOwnerResult.Found"/> with the row,
     /// <see cref="NameOwnerResult.NoClaim"/> when there is no row, or <see cref="NameOwnerResult.Refused"/> with
-    /// <see cref="NameClaimRefusal.Unreachable"/> or <see cref="NameClaimRefusal.CallerNotAllowed"/>.
+    /// <see cref="NameClaimRefusal.Unreachable"/>, <see cref="NameClaimRefusal.CallerNotAllowed"/>, or
+    /// <see cref="NameClaimRefusal.InvalidName"/> for a name with capitals.
     /// <see cref="NameOwnerResult.NoClaim"/> doesn't mean the name is free: reserved names, retired handles and older
     /// organizations may have no row.
     /// </summary>
@@ -65,12 +72,14 @@ public interface INameClaims
     /// Adds a live mark to a claim the tenant holds. Refused for a name with no claim or a released one
     /// (<see cref="NameClaimRefusal.NotClaimed"/>), a claim of another tenant (<see cref="NameClaimRefusal.NotOwner"/>)
     /// and a held claim (<see cref="NameClaimRefusal.Held"/>). Which marks a caller may write depends on the calling
-    /// service, and <see cref="NameMark.Member"/> requires <paramref name="acceptanceId"/>
-    /// (<see cref="NameClaimRefusal.MarkNotAllowed"/>).
+    /// service, and <see cref="NameMark.Member"/> requires <paramref name="acceptanceId"/> for an acceptance not
+    /// recorded as refused (<see cref="NameClaimRefusal.MarkNotAllowed"/>).
     /// </summary>
-    /// <remarks>Repeat: gives <see cref="NameClaimResult.Applied"/> with the current row and adds no second entry;
+    /// <remarks>Repeat: on a row still <see cref="NameClaimState.Claimed"/> by the tenant that already carries the
+    /// mark, gives <see cref="NameClaimResult.Applied"/> with the current row and adds no second entry:
     /// <see cref="NameMark.Published"/> and <see cref="NameMark.Billed"/> are written once, and
-    /// <see cref="NameMark.Member"/> once per acceptance.</remarks>
+    /// <see cref="NameMark.Member"/> once per acceptance. A held row is refused with <see cref="NameClaimRefusal.Held"/>
+    /// even when it already carries the mark.</remarks>
     /// <param name="name">The name.</param>
     /// <param name="tenantId">The tenant that must own the claim.</param>
     /// <param name="mark">The mark.</param>
@@ -98,13 +107,14 @@ public interface INameClaims
     /// <summary>
     /// Holds a claim for an onboarding undo: only while it belongs to that tenant and order, with no mark but
     /// <see cref="NameMark.Published"/>. The held row records <paramref name="undoId"/> at stage
-    /// <see cref="NameUndoStage.Holding"/>. Refused with <see cref="NameClaimRefusal.NotClaimed"/>,
+    /// <see cref="NameUndoStage.Holding"/>, with <see cref="NameClaimUndo.HeldUtc"/> set to now. Refused with <see cref="NameClaimRefusal.NotClaimed"/>,
     /// <see cref="NameClaimRefusal.NotOwner"/>, <see cref="NameClaimRefusal.WrongOrder"/>,
     /// <see cref="NameClaimRefusal.HasMarks"/>, or <see cref="NameClaimRefusal.WrongUndo"/> when it is already held by
     /// a different undo. For the identity service's onboarding only.
     /// </summary>
     /// <remarks>Repeat: on a row already held by the same tenant, order and undo, gives
-    /// <see cref="NameClaimResult.Applied"/> with the current row, whatever the undo's stage.</remarks>
+    /// <see cref="NameClaimResult.Applied"/> with the current row, whatever the undo's stage, and leaves
+    /// <see cref="NameClaimUndo.HeldUtc"/> alone.</remarks>
     /// <param name="name">The name.</param>
     /// <param name="tenantId">The tenant that must own the claim.</param>
     /// <param name="orderKey">The order that must own the claim.</param>
@@ -135,8 +145,9 @@ public interface INameClaims
 
     /// <summary>
     /// Records that the undo holding the name is about to make its first ledgered removal, moving it to
-    /// <see cref="NameUndoStage.Removing"/>. From then on the name can't be unheld. The onboarding run calls it before
-    /// its first ledgered removal. Refused with <see cref="NameClaimRefusal.NotClaimed"/>,
+    /// <see cref="NameUndoStage.Removing"/>. From then on the name can't be unheld. The onboarding run calls it for
+    /// every name the undo holds (the organization's and each brand's) before its first ledgered removal, and calls it
+    /// even when the undo has nothing to remove. Refused with <see cref="NameClaimRefusal.NotClaimed"/>,
     /// <see cref="NameClaimRefusal.NotHeld"/> or <see cref="NameClaimRefusal.WrongUndo"/>. For the identity service's
     /// onboarding only.
     /// </summary>
@@ -149,9 +160,11 @@ public interface INameClaims
     Task<NameClaimResult> BeginUndoRemovalAsync(string name, string undoId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Records that the undo holding the name has finished, moving it to <see cref="NameUndoStage.Finished"/>. The name
-    /// stays held; from then on it may be reclaimed for the order it corrects or released. Refused with
-    /// <see cref="NameClaimRefusal.NotClaimed"/>, <see cref="NameClaimRefusal.NotHeld"/> or
+    /// Records that the undo holding the name has finished, moving it from <see cref="NameUndoStage.Removing"/> to
+    /// <see cref="NameUndoStage.Finished"/>. The name stays held; from then on it may be reclaimed for the order it
+    /// corrects or released. Refused with <see cref="NameClaimRefusal.UndoRemovalNotStarted"/> while the undo is still
+    /// at <see cref="NameUndoStage.Holding"/>, so no name becomes reclaimable without the store recording that removal
+    /// began; and with <see cref="NameClaimRefusal.NotClaimed"/>, <see cref="NameClaimRefusal.NotHeld"/> or
     /// <see cref="NameClaimRefusal.WrongUndo"/>. For the identity service's onboarding only.
     /// </summary>
     /// <remarks>Repeat: on a row whose undo is already <see cref="NameUndoStage.Finished"/>, gives

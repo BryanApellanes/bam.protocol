@@ -12,14 +12,17 @@ public enum NameClaimRefusal
     /// name reserved for an order that the caller may not claim.</summary>
     Reserved,
 
-    /// <summary>The name is a retired handle and may never be claimed again.</summary>
+    /// <summary>The name is retired and may never be claimed again: <see cref="INameClaims.ClaimAsync"/> on a retired
+    /// handle, and every write on a row in <see cref="NameClaimState.Retired"/>, whatever tenant, order or undo it
+    /// names.</summary>
     Retired,
 
     /// <summary>An existing organization already holds the name.</summary>
     HeldByOrganization,
 
-    /// <summary>The name is claimed by a different tenant or order. A repeat of the same claim by the same tenant and
-    /// order isn't refused: it gives <see cref="NameClaimResult.Applied"/> with the current row.</summary>
+    /// <summary>The name is claimed by a different tenant, order or kind. A repeat of the same claim (same tenant,
+    /// order and kind, on a row still <see cref="NameClaimState.Claimed"/>) isn't refused: it gives
+    /// <see cref="NameClaimResult.Applied"/> with the current row.</summary>
     AlreadyClaimed,
 
     /// <summary>The name is held and can't be claimed or marked.</summary>
@@ -44,9 +47,9 @@ public enum NameClaimRefusal
     /// <summary>The claim is held by a different onboarding undo than the one named.</summary>
     WrongUndo,
 
-    /// <summary>The TenantId is malformed (not a lowercase 26-character ULID), or was used by an earlier holder of
-    /// this name or of a different name. An organization's brands share its TenantId; that is the same holder, so it
-    /// isn't refused.</summary>
+    /// <summary>The TenantId is malformed (not a lowercase 26-character ULID), or is already used by another holder,
+    /// past or present, of this name or any other: including the holder of this name before it was released or
+    /// reclaimed. The only sharing allowed is between an organization and its own brands.</summary>
     InvalidTenantId,
 
     /// <summary>The claim has marks that the operation doesn't allow.</summary>
@@ -60,6 +63,11 @@ public enum NameClaimRefusal
     /// be unheld.</summary>
     UndoRemovalStarted,
 
+    /// <summary>The onboarding undo holding the name hasn't begun removing (it is at
+    /// <see cref="NameUndoStage.Holding"/>), so it can't be finished: <see cref="INameClaims.BeginUndoRemovalAsync"/>
+    /// comes first, even for an undo with nothing to remove.</summary>
+    UndoRemovalNotStarted,
+
     /// <summary>The acceptance isn't recorded as refused, so its <see cref="NameMark.Member"/> mark can't be removed.
     /// A signed acceptance's mark is never removed.</summary>
     AcceptanceNotRefused,
@@ -68,8 +76,8 @@ public enum NameClaimRefusal
     /// identity service (or its onboarding) only.</summary>
     CallerNotAllowed,
 
-    /// <summary>The calling service may not write this mark, or a mark was asked for without what it needs (a
-    /// <see cref="NameMark.Member"/> mark without an acceptance id).</summary>
+    /// <summary>The calling service may not write this mark, or the mark can't be written as asked: a
+    /// <see cref="NameMark.Member"/> mark without an acceptance id, or for an acceptance recorded as refused.</summary>
     MarkNotAllowed,
 
     /// <summary>

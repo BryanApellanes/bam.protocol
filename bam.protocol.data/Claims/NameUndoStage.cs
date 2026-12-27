@@ -11,10 +11,11 @@ public enum NameUndoStage
     Holding,
 
     /// <summary><see cref="INameClaims.BeginUndoRemovalAsync"/> applied before the undo's first ledgered removal; the
-    /// name can no longer be unheld, and the undo is unfinished.</summary>
+    /// name can no longer be unheld, and the undo is unfinished. Every name the undo holds reaches this stage before
+    /// the first removal, even when the undo has nothing to remove.</summary>
     Removing,
 
-    /// <summary><see cref="INameClaims.FinishUndoAsync"/> applied; the name stays held, and may now be reclaimed for
-    /// the order it corrects or released.</summary>
+    /// <summary><see cref="INameClaims.FinishUndoAsync"/> applied, which it only does from <see cref="Removing"/>; the
+    /// name stays held, and may now be reclaimed for the order it corrects or released.</summary>
     Finished,
 }

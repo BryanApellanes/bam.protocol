@@ -33,7 +33,8 @@ public abstract record NameOwnerResult
     /// No answer was given.
     /// </summary>
     /// <param name="Reason"><see cref="NameClaimRefusal.Unreachable"/> when the identity service couldn't be reached,
-    /// or <see cref="NameClaimRefusal.CallerNotAllowed"/> for a caller with no pinned key.</param>
+    /// <see cref="NameClaimRefusal.CallerNotAllowed"/> for a caller with no pinned key, or
+    /// <see cref="NameClaimRefusal.InvalidName"/> for a name with capitals.</param>
     public sealed record Refused(NameClaimRefusal Reason) : NameOwnerResult
     {
         /// <inheritdoc />
