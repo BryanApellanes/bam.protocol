@@ -30,9 +30,12 @@ public class ProfileManager : IProfileManager
     /// Registers a person and their profile. A handle another person or an agent already has is refused, because group
     /// memberships and agent links are keyed on the handle (bam.protocol#295). The match is exact: handle
     /// normalization (case, whitespace) is the caller's sign-up policy, as in bam.useraccounts' <c>SignUpPolicy</c>.
-    /// With no handle given, a random one is generated, and regenerated if it happens to be taken.
+    /// With no handle given, a random one is generated, and regenerated if it happens to be taken. A handle in the form
+    /// of an account id (<see cref="AccountIds.IsAccountId"/>) is refused whatever the caller's policy allows, so a
+    /// handle and an account id are never the same text (bam.protocol#355).
     /// </summary>
     /// <exception cref="PersonHandleTakenException">The handle is taken.</exception>
+    /// <exception cref="ArgumentException">The handle has the form of an account id.</exception>
     public IProfile RegisterPersonProfile(PersonRegistrationData personRegistrationData)
     {
         lock (RegistrationSync)
@@ -45,6 +48,10 @@ public class ProfileManager : IProfileManager
     {
         if (!string.IsNullOrEmpty(requested))
         {
+            if (AccountIds.IsAccountId(requested.Trim().ToLowerInvariant()))
+            {
+                throw new ArgumentException("A handle may not have the form of an account id.", nameof(requested));
+            }
             if (Repository.FindPersonByHandle(requested) != null || Repository.FindAgentByHandle(requested) != null)
             {
                 throw new PersonHandleTakenException(requested);

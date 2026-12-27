@@ -9,8 +9,26 @@ public interface IProfileRepository
     ProfileData FindProfileByHandle(string handle);
     ProfileData FindProfileByPersonHandle(string personHandle);
 
+    /// <summary>
+    /// Saves a person. The repository owns <see cref="PersonData.AccountId"/> (bam.protocol#355): a person saved for the
+    /// first time gets a new account id, one no live or deleted person has had; a person already stored keeps the id
+    /// stored for them, whatever <paramref name="personData"/> carries. A stored person with no id yet gets one here.
+    /// </summary>
+    /// <param name="personData">The person to save.</param>
+    /// <returns>The saved person, carrying its account id.</returns>
     PersonData SavePerson(PersonData personData);
     PersonData FindPersonByHandle(string handle);
+
+    /// <summary>
+    /// Returns a person's account id, assigning one first when the person has none, as a person saved before account
+    /// ids existed doesn't (bam.protocol#355). The id is assigned once: concurrent calls for one person all return the
+    /// same id, and later calls return it unchanged.
+    /// </summary>
+    /// <param name="handle">The person's handle.</param>
+    /// <returns>The person's account id, or null when no person has the handle; an account with no person record has no
+    /// account id.</returns>
+    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    string? EnsureAccountId(string handle);
 
     DeviceData SaveDevice(DeviceData deviceData);
     DeviceData FindDeviceByHandle(string handle);
@@ -142,7 +160,8 @@ public interface IProfileRepository
 
     /// <summary>
     /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
-    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>.
+    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>. The person's account id is retired, kept with only a
+    /// date, so it is never assigned again (bam.protocol#355).
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>

@@ -112,9 +112,81 @@ public class EncryptedProfileRepository : IProfileRepository
         return Repository.Query<ProfileData>(p => p.PersonHandle == personHandle).FirstOrDefault()!;
     }
 
+    // Account ids (bam.protocol#355) are read, assigned and retired under this process-wide lock, so two saves or two
+    // first assignments for one person can't give them two ids. Cross-process exclusion is a store-level concern, as
+    // for key sets (bam.protocol#12).
+    private static readonly object AccountIdSync = new object();
+
+    /// <summary>
+    /// Saves a person, keeping the account id stored for them or, for a person stored without one or saved for the
+    /// first time, assigning a new one (bam.protocol#355). Whatever <see cref="PersonData.AccountId"/> the caller set is
+    /// replaced.
+    /// </summary>
     public PersonData SavePerson(PersonData personData)
     {
-        return Repository.Create(personData);
+        ArgumentNullException.ThrowIfNull(personData);
+        lock (AccountIdSync)
+        {
+            PersonData? stored = string.IsNullOrEmpty(personData.Handle) ? null : FindPersonByHandle(personData.Handle);
+            if (stored == null)
+            {
+                personData.AccountId = NewUnusedAccountId();
+                return Repository.Create(personData);
+            }
+
+            // Write over the stored row, not beside it: carry its identity and audit state, as SaveByKey does.
+            personData.Uuid = stored.Uuid;
+            personData.Cuid = stored.Cuid;
+            personData.Id = stored.Id;
+            personData.Created = stored.Created;
+            personData.CreatedBy = stored.CreatedBy;
+            personData.Deleted = stored.Deleted;
+            personData.AccountId = string.IsNullOrEmpty(stored.AccountId) ? NewUnusedAccountId() : stored.AccountId;
+            return Repository.Update(personData);
+        }
+    }
+
+    /// <inheritdoc />
+    public string? EnsureAccountId(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        lock (AccountIdSync)
+        {
+            PersonData? person = FindPersonByHandle(handle);
+            if (person == null)
+            {
+                return null;
+            }
+            if (!string.IsNullOrEmpty(person.AccountId))
+            {
+                return person.AccountId;
+            }
+
+            person.AccountId = NewUnusedAccountId();
+            Repository.Update(person);
+            return person.AccountId;
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets what makes candidate account ids; <see cref="AccountIds.New"/> unless a test replaces it to force a
+    /// clash with a live or retired id.
+    /// </summary>
+    internal Func<string> AccountIdSource { get; set; } = AccountIds.New;
+
+    // A new id that no live person holds and no deleted person held. With 128 random bits a clash is not expected;
+    // the check makes "never reused" hold even so.
+    private string NewUnusedAccountId()
+    {
+        HashSet<string> retired = Repository.RetrieveAll<RetiredAccountIdData>().Select(r => r.AccountId).ToHashSet(StringComparer.Ordinal);
+        while (true)
+        {
+            string candidate = AccountIdSource();
+            if (!retired.Contains(candidate) && !Repository.Query<PersonData>(p => p.AccountId == candidate).Any())
+            {
+                return candidate;
+            }
+        }
     }
 
     public PersonData FindPersonByHandle(string handle)
@@ -352,7 +424,21 @@ public class EncryptedProfileRepository : IProfileRepository
 
         // Memberships first, while the person row still marks whose they are.
         DeleteAll(MembershipsOf(handle));
-        return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
+        lock (AccountIdSync)
+        {
+            List<PersonData> people = Repository.Query<PersonData>(p => p.Handle == handle).ToList();
+            HashSet<string> retired = Repository.RetrieveAll<RetiredAccountIdData>().Select(r => r.AccountId).ToHashSet(StringComparer.Ordinal);
+            DateTime retiredUtc = DateTime.UtcNow;
+            foreach (PersonData person in people)
+            {
+                // Retire before deleting, so a failure part-way never frees an id that a deleted row held.
+                if (!string.IsNullOrEmpty(person.AccountId) && retired.Add(person.AccountId))
+                {
+                    Repository.Create(new RetiredAccountIdData { AccountId = person.AccountId, RetiredUtc = retiredUtc });
+                }
+            }
+            return DeleteAll(people);
+        }
     }
 
     /// <inheritdoc />

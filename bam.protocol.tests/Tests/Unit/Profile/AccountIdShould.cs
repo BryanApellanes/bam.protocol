@@ -1,0 +1,321 @@
+using System.Text.RegularExpressions;
+using Bam.Data.Objects;
+using Bam.Protocol.Access;
+using Bam.Protocol.Data;
+using Bam.Protocol.Data.Profile;
+using Bam.Protocol.Data.Retired;
+using Bam.Protocol.Profile;
+using Bam.Protocol.Profile.Registration;
+using Bam.Test;
+using Newtonsoft.Json;
+
+namespace Bam.Protocol.Tests.Unit.Profile;
+
+/// <summary>
+/// A person's account id (bam.protocol#355): its form, that it is assigned once and kept, that it is never given to a
+/// second account, and that one existing person gets exactly one id however many first assignments race.
+/// </summary>
+[UnitTestMenu("Account id Should", Selector = "acid")]
+public class AccountIdShould : UnitTestMenuContainer
+{
+    // bam.useraccounts' SignUpPolicy.DefaultHandlePattern, the sign-up handle rule an account id must fail. bam.protocol
+    // can't reference bam.useraccounts, so the pattern is pinned here.
+    private const string SignUpDefaultHandlePattern = "^[a-z0-9][a-z0-9-]{2,31}$";
+
+    private const int GeneratedIds = 1000;
+
+    [UnitTest]
+    public void HaveAFormThatIsAMemberButNeverASignUpHandleAKeyChainIdOrAGuid()
+    {
+        When.A<string>($"makes {GeneratedIds} account ids",
+            () => AccountIds.Prefix,
+            (_) =>
+            {
+                List<string> ids = new List<string>();
+                for (int i = 0; i < GeneratedIds; i++)
+                {
+                    ids.Add(AccountIds.New());
+                }
+
+                return new FormOutcome(
+                    ids[0],
+                    ids.All(AccessText.IsHandle),
+                    ids.All(id => MemberRef.TryParse("account:" + id, out MemberRef? member) && member!.Kind == MemberKind.Account && member.Value == id),
+                    ids.Any(id => Regex.IsMatch(id, SignUpDefaultHandlePattern, RegexOptions.CultureInvariant)),
+                    ids.Any(AccessText.IsHex64),
+                    ids.Any(id => Guid.TryParseExact(id, "N", out Guid _) || Regex.IsMatch(id, "^[0-9a-f]{32}$")),
+                    ids.All(AccountIds.IsAccountId),
+                    ids.Distinct(StringComparer.Ordinal).Count());
+            })
+        .TheTest
+        .ShouldPass<FormOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"an id starts with '{AccountIds.Prefix}' and is {AccountIds.Length} characters ({outcome.Sample})", outcome.Sample.StartsWith(AccountIds.Prefix, StringComparison.Ordinal) && outcome.Sample.Length == AccountIds.Length);
+            because.ItsTrue("every id passes AccessText.IsHandle", outcome.AllAreHandles);
+            because.ItsTrue("every id parses as account:<id>", outcome.AllAreAccountMembers);
+            because.ItsTrue("no id passes the default sign-up handle rule", !outcome.AnyPassSignUp);
+            because.ItsTrue("no id is 64 hex, the form of a key chain id", !outcome.AnyHex64);
+            because.ItsTrue("no id is a plain 32-hex GUID", !outcome.AnyGuid);
+            because.ItsTrue("every id is recognized as an account id", outcome.AllRecognized);
+            because.ItsTrue($"every id is different ({outcome.Distinct} of {GeneratedIds})", outcome.Distinct == GeneratedIds);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RecognizeOnlyTheAccountIdForm()
+    {
+        When.A<string>("checks values that are almost account ids",
+            () => AccountIds.Prefix,
+            (prefix) =>
+            {
+                string hex = new string('a', 32);
+                List<string> rejected = new List<string>
+                {
+                    hex,
+                    prefix + new string('a', 31),
+                    prefix + new string('a', 33),
+                    prefix + new string('A', 32),
+                    prefix + new string('g', 32),
+                    "acct-" + hex,
+                    "_" + hex + "acct",
+                    new string('a', 64),
+                    string.Empty,
+                };
+                return new RecognitionOutcome(
+                    AccountIds.IsAccountId(prefix + "0123456789abcdef0123456789abcdef"),
+                    AccountIds.IsAccountId(null),
+                    rejected.Where(AccountIds.IsAccountId).ToList());
+            })
+        .TheTest
+        .ShouldPass<RecognitionOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the prefix and 32 lowercase hex is an account id", outcome.ValidAccepted);
+            because.ItsTrue("null isn't an account id", !outcome.NullAccepted);
+            because.ItsTrue($"near misses aren't account ids ({string.Join(", ", outcome.WronglyAccepted)})", outcome.WronglyAccepted.Count == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void BeAssignedAtSignUpAndKeptWhenTheProfileIsSaved()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(BeAssignedAtSignUpAndKeptWhenTheProfileIsSaved));
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<ProfileManager>("registers alice, then saves her person record twice, once carrying another id",
+            () => new ProfileManager(profiles),
+            (manager) =>
+            {
+                IProfile profile = manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Alice", LastName = "First" });
+                string? assigned = profiles.FindPersonByHandle("alice")?.AccountId;
+
+                profiles.SavePerson(new PersonData { Handle = "alice", Name = "Alice Renamed", FirstName = "Alice", LastName = "Renamed" });
+                string? afterPlainSave = profiles.FindPersonByHandle("alice")?.AccountId;
+
+                PersonData returned = profiles.SavePerson(new PersonData { Handle = "alice", Name = "Alice Again", FirstName = "Alice", LastName = "Again", AccountId = AccountIds.New() });
+                PersonData? stored = profiles.FindPersonByHandle("alice");
+
+                return new KeptOutcome(assigned, afterPlainSave, returned.AccountId, stored?.AccountId, stored?.LastName, profiles.EnsureAccountId("alice"), JsonConvert.SerializeObject(profile),
+                    store.RetrieveAll<PersonData>().Count(p => p.Handle == "alice"));
+            })
+        .TheTest
+        .ShouldPass<KeptOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"sign-up assigned an account id ({outcome.Assigned})", AccountIds.IsAccountId(outcome.Assigned));
+            because.ItsTrue($"a save without an id kept it ({outcome.AfterPlainSave})", outcome.AfterPlainSave == outcome.Assigned);
+            because.ItsTrue($"a save carrying another id kept it ({outcome.Returned}, stored {outcome.AfterOtherIdSave})", outcome.Returned == outcome.Assigned && outcome.AfterOtherIdSave == outcome.Assigned);
+            because.ItsTrue($"the save's other fields were written ({outcome.LastName})", outcome.LastName == "Again");
+            because.ItsTrue($"alice is still one row ({outcome.Rows})", outcome.Rows == 1);
+            because.ItsTrue($"EnsureAccountId returns the same id ({outcome.Ensured})", outcome.Ensured == outcome.Assigned);
+            because.ItsTrue("the profile sign-up returns doesn't carry the id", !outcome.ProfileJson.Contains(outcome.Assigned!, StringComparison.Ordinal));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NeverBeGivenToASecondAccountWithTheSameHandle()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(NeverBeGivenToASecondAccountWithTheSameHandle));
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<ProfileManager>("registers bob, deletes him, then registers bob again",
+            () => new ProfileManager(profiles),
+            (manager) =>
+            {
+                manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "bob", FirstName = "Bob", LastName = "First" });
+                string? first = profiles.FindPersonByHandle("bob")?.AccountId;
+                profiles.DeleteProfiles("bob");
+                profiles.DeletePerson("bob");
+                string? afterDelete = profiles.EnsureAccountId("bob");
+
+                manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "bob", FirstName = "Bob", LastName = "Second" });
+                string? second = profiles.FindPersonByHandle("bob")?.AccountId;
+
+                return new ReuseOutcome(first, afterDelete, second, store.RetrieveAll<RetiredAccountIdData>().Any(r => r.AccountId == first));
+            })
+        .TheTest
+        .ShouldPass<ReuseOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the first bob had an id ({outcome.First})", AccountIds.IsAccountId(outcome.First));
+            because.ItsTrue("a deleted person has no account id", outcome.AfterDelete == null);
+            because.ItsTrue($"the second bob has a new id ({outcome.Second})", AccountIds.IsAccountId(outcome.Second) && outcome.Second != outcome.First);
+            because.ItsTrue("the first id is retired, so it is never assigned again", outcome.FirstRetired);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SkipACandidateThatALiveOrDeletedPersonHolds()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(SkipACandidateThatALiveOrDeletedPersonHolds));
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+        string retiredId = AccountIds.New();
+        string liveId = AccountIds.New();
+        string freshId = AccountIds.New();
+
+        When.A<EncryptedProfileRepository>("assigns an id when the first candidates are a deleted person's id and a live person's id",
+            () => profiles,
+            (repository) =>
+            {
+                Queue<string> forDeleted = new Queue<string>(new[] { retiredId });
+                repository.AccountIdSource = forDeleted.Dequeue;
+                repository.SavePerson(new PersonData { Handle = "dave", Name = "Dave", FirstName = "Dave", LastName = "Deleted" });
+                repository.DeletePerson("dave");
+
+                Queue<string> forLive = new Queue<string>(new[] { liveId });
+                repository.AccountIdSource = forLive.Dequeue;
+                repository.SavePerson(new PersonData { Handle = "erin", Name = "Erin", FirstName = "Erin", LastName = "Live" });
+
+                Queue<string> candidates = new Queue<string>(new[] { retiredId, liveId, freshId });
+                repository.AccountIdSource = candidates.Dequeue;
+                PersonData frank = repository.SavePerson(new PersonData { Handle = "frank", Name = "Frank", FirstName = "Frank", LastName = "New" });
+
+                return new ClashOutcome(frank.AccountId, repository.FindPersonByHandle("erin")?.AccountId, candidates.Count);
+            })
+        .TheTest
+        .ShouldPass<ClashOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"erin kept the id she was given ({outcome.Live})", outcome.Live == liveId);
+            because.ItsTrue($"frank got neither the deleted person's id nor erin's, but the next candidate ({outcome.Assigned})", outcome.Assigned == freshId);
+            because.ItsTrue($"every candidate was tried ({outcome.CandidatesLeft} left)", outcome.CandidatesLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void GiveAnExistingPersonOneIdWhenEightFirstAssignmentsRace()
+    {
+        const int Racers = 8;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(GiveAnExistingPersonOneIdWhenEightFirstAssignmentsRace));
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<EncryptedProfileRepository>($"plants carol with no account id, then assigns one from {Racers} threads released together",
+            () => profiles,
+            (repository) =>
+            {
+                // A person saved before account ids existed: written straight to the store, with no id.
+                store.Create(new PersonData { Handle = "carol", Name = "Carol", FirstName = "Carol", LastName = "Existing" });
+                string? before = store.Query<PersonData>(p => p.Handle == "carol").FirstOrDefault()?.AccountId;
+
+                using Barrier barrier = new Barrier(Racers);
+                string?[] results = new string?[Racers];
+                int failures = 0;
+                List<Thread> threads = new List<Thread>();
+                for (int i = 0; i < Racers; i++)
+                {
+                    int racer = i;
+                    Thread thread = new Thread(() =>
+                    {
+                        barrier.SignalAndWait();
+                        try
+                        {
+                            results[racer] = repository.EnsureAccountId("carol");
+                        }
+                        catch (Exception)
+                        {
+                            Interlocked.Increment(ref failures);
+                        }
+                    });
+                    threads.Add(thread);
+                    thread.Start();
+                }
+
+                foreach (Thread thread in threads)
+                {
+                    thread.Join();
+                }
+
+                List<PersonData> rows = store.RetrieveAll<PersonData>().Where(p => p.Handle == "carol").ToList();
+                return new RaceOutcome(before, results.Distinct(StringComparer.Ordinal).ToList(), failures, rows.Count, rows.FirstOrDefault()?.AccountId, repository.EnsureAccountId("nobody"));
+            })
+        .TheTest
+        .ShouldPass<RaceOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("carol started with no id", outcome.Before == null);
+            because.ItsTrue($"nothing failed ({outcome.Failures})", outcome.Failures == 0);
+            because.ItsTrue($"every thread got the same id ({string.Join(", ", outcome.DistinctResults)})", outcome.DistinctResults.Count == 1 && AccountIds.IsAccountId(outcome.DistinctResults[0]));
+            because.ItsTrue($"carol is still one row ({outcome.Rows})", outcome.Rows == 1);
+            because.ItsTrue($"the stored id is the one returned ({outcome.Stored})", outcome.DistinctResults.Count == 1 && outcome.Stored == outcome.DistinctResults[0]);
+            because.ItsTrue("a handle with no person gets no account id", outcome.NoPerson == null);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseAHandleInTheFormOfAnAccountId()
+    {
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseAHandleInTheFormOfAnAccountId));
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<ProfileManager>("registers a person whose handle is an account id, in lower and upper case",
+            () => new ProfileManager(profiles),
+            (manager) =>
+            {
+                string id = AccountIds.New();
+                return new HandleRefusalOutcome(Refused(manager, id), Refused(manager, id.ToUpperInvariant()), profiles.FindPersonByHandle(id) == null);
+            })
+        .TheTest
+        .ShouldPass<HandleRefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("an account id is refused as a handle", outcome.LowerRefused);
+            because.ItsTrue("an account id in upper case is refused as a handle", outcome.UpperRefused);
+            because.ItsTrue("no person was saved under it", outcome.NothingSaved);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static bool Refused(ProfileManager manager, string handle)
+    {
+        try
+        {
+            manager.RegisterPersonProfile(new PersonRegistrationData { Handle = handle, FirstName = "Account", LastName = "Shaped" });
+            return false;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+    }
+
+    private sealed record FormOutcome(string Sample, bool AllAreHandles, bool AllAreAccountMembers, bool AnyPassSignUp, bool AnyHex64, bool AnyGuid, bool AllRecognized, int Distinct);
+
+    private sealed record RecognitionOutcome(bool ValidAccepted, bool NullAccepted, List<string> WronglyAccepted);
+
+    private sealed record KeptOutcome(string? Assigned, string? AfterPlainSave, string? Returned, string? AfterOtherIdSave, string? LastName, string? Ensured, string ProfileJson, int Rows);
+
+    private sealed record ReuseOutcome(string? First, string? AfterDelete, string? Second, bool FirstRetired);
+
+    private sealed record RaceOutcome(string? Before, List<string?> DistinctResults, int Failures, int Rows, string? Stored, string? NoPerson);
+
+    private sealed record ClashOutcome(string? Assigned, string? Live, int CandidatesLeft);
+
+    private sealed record HandleRefusalOutcome(bool LowerRefused, bool UpperRefused, bool NothingSaved);
+}
