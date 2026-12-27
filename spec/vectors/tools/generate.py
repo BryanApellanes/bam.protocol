@@ -1864,3 +1864,5 @@ if __name__ == '__main__':
     account_key_chain_push()
     import sealed
     sealed.write_all()
+    import clients
+    clients.write_all()

@@ -20,6 +20,101 @@ library in its own tests.
 | `key-history.json` | [Key history](../key-history.md) documents (bam.protocol#124) over heads 0, 1, 7, 8 and 9 of the `account-key-chain.json` chain (genesis, a rotation, a retired key, a `mark-compromised` that narrows it, a compromised key), documents a dev reader refuses with their `AccountChainLookupRefusal` code (invalid UTF-8 as `documentBase64`), and a forked document a reader that verified heads 7 to 9 refuses as `Rewound`. Read by `bam.protocol.tests/Tests/Unit/Accounts/KeyHistoryVectorsShould.cs`. The generator projects the key lines itself; each refused document's code is stated by hand. |
 | `sealed-session.json` | Sealed frames ([`../sealed-frames.md`](../sealed-frames.md), bam.protocol#116): session transcripts, their signatures, the shared secret and the two frame keys. Sessions a client must refuse. |
 | `sealed-frames.json` | Sealed frames: frames in both directions with their nonce, associated data and ciphertext. Frames a receiver must refuse. |
+| `service-description.json` | `bam-service-description/1` documents (bam.protocol#240) for the fixture service below: what a host serves, what `bam gen` builds from an assembly, an older build, and descriptions a client refuses. See [Service descriptions and client statements](#service-descriptions-and-client-statements). |
+| `client-statement.json` | `BAM-CLIENT-STATEMENT-1` (bam.protocol#237): the signed statement over a served body, statements a client refuses with the check that refuses them, and sequences for the remembered-time rule. |
+
+## Service descriptions and client statements
+
+`service-description.json` and `client-statement.json` pin the wire of the generated-service-clients
+design (threeheadz-tracker#63, revision 5) **before** the C# implementation, so bam.js#35 and bam.py#7
+can be built against them. No C# test reads them yet: bam.protocol#240 and bam.protocol#237 add those
+tests, and change these files in the same pull request if the C# output differs. `tools/clients.py`
+writes both and asserts every expected outcome against its own reading of the six client checks.
+
+The design asks for statement vectors in a `client-statement/` folder. They are flat files here,
+like every other vector, because the GitGuardian check above accepts only plain file names.
+
+The fixture service, in C# (the methods `/invoke` refuses to everyone, `Internal` with no
+`[RequiredAccess]` and `Hello` with `[AnonymousAccess]`, are left out of every description):
+
+```csharp
+namespace Bam.Sample; // assembly Bam.Sample; members are public properties, written short
+
+public enum OrderStatus { Pending, Shipped, Cancelled }
+[Flags] public enum OrderFlags { None = 0, Gift = 1, Express = 2 }
+public readonly struct OrderId { public string Value { get; } }   // a typed id: described as string
+public sealed class Address { string Line1; string? Line2; string City; string PostalCode; }
+public sealed class OrderLine { string Sku; int Quantity; decimal UnitPrice; }
+public sealed class Order
+{
+    OrderId Id; long Number; OrderStatus Status; OrderFlags Flags; Address ShipTo; Address? BillTo;
+    List<OrderLine> Lines; DateTimeOffset PlacedAt; DateTimeOffset? ShippedAt;
+    Dictionary<string, string> Tags; string? Note;
+}
+
+public class SampleService
+{
+    [RequiredAccess(BamAccess.Read)] public string Echo(string message);
+    [RequiredAccess(BamAccess.Read)] public Order? GetOrder(long number);
+    [RequiredAccess(BamAccess.Read)] public List<Order> ListOrders(OrderStatus? status, int limit);
+    [RequiredAccess(BamAccess.Execute)] public void MarkShipped(long number);
+    [RequiredAccess(BamAccess.Execute)] public Order PlaceOrder(Address shipTo, List<OrderLine> lines, OrderFlags flags, string? note);
+    [RequiredAccess(BamAccess.Write), RequireRequestProof] public void CancelOrder(long number);
+    public void Internal();
+    [AnonymousAccess] public string Hello();
+}
+```
+
+What each part pins, by design section:
+
+| Vector | Design section |
+|---|---|
+| `service-description.json` `documents` `served` | New Types (`ServiceDescription`, `OperationDescription`, `ParameterDescription` / `TypeReference` / `TypeDescription`); Where the builder lives (`access`, `proof`, `proofRequiredAtOrAbove`); Who sees the list (an Execute-level list leaves out `CancelOrder`); Data types (`bam-wire/1` names and kinds) |
+| `documents` `fromAssembly` | Where the builder lives: `proof` is `required` only from `[RequireRequestProof]`, else `unspecified`; no `proofRequiredAtOrAbove` |
+| `refused` (kind, format, wire format, operation id, identifier) | Peers (`peer` refused); Deferred to the stories (bam.js#35 and bam.py#7: unknown format, an operation id naming another service or method, `__proto__`) |
+| `client-statement.json` `accepted`, first case | Signing: the eight lines, the header, ECDSA P-256 with SHA-256 in DER, the body and description hashes |
+| `accepted` source file, `all`, expected list, five minutes ahead, `next` | Signing: `language`, `list` and check 3, check 5, Keys and pins (a planned key change) |
+| `refused` | Signing, What a client checks: each of checks 1 to 5 failing alone; a tampered description (check 4); a wrong statement version; bad signatures (check 1); a missing statement (bam.js#35 and bam.py#7) |
+| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered, an older statement with the same body, an older one with another body, times kept per list |
+
+**Pinned by these vectors; design silent.** Each of these is a choice the design doesn't make. The
+C# stories either keep it or change these files:
+
+- **Member names and nesting.** camelCase, as the design's own text writes `kind`, `transports`,
+  `access`, `proof` and `proofRequiredAtOrAbove`. A type reference is
+  `{"kind", "type", "nullable"}`; an array has `element` and a map has `value` in place of `type`.
+  `nullable` is always present. An object type has `members` (each `{"name", "type"}`, with the
+  `bam-wire/1` member name); an enum or flags type has `values`, its member names as declared,
+  zero-valued ones included.
+- **Primitive names**: `string`, `bool`, `char`, `byte`, `sbyte`, `short`, `ushort`, `int`, `uint`,
+  `long`, `ulong`, `int128`, `uint128`, `float`, `double`, `decimal`, `dateTime`, `dateTimeOffset`,
+  `dateOnly`, `timeOnly`, `guid`, `uri`, `timeSpan`, `bytes`. A typed id is described as its primitive.
+  A client reads `long`, `ulong`, `int128`, `uint128` and `decimal` values as text (Data types).
+- **Type names** are the CLR simple name; `types` is sorted by name, and operations by method name.
+- **`returns`** is `null` for `void` and `Task`; `Task<T>` is described as `T`.
+- **`transports`** is `["http"]` for `kind: "web"`.
+- **Member order** follows the design's New Types row (`name`, `kind`, `transports`, `operations`,
+  `types`, `format`, `wireFormat`, then `proofRequiredAtOrAbove` from a host). Readers must not
+  depend on order.
+- **No canonical form.** The statement signs the hash of the bytes served, so a description is
+  never canonicalized: a client hashes the bytes it received and must not re-serialize them. The
+  vectors serve compact JSON (Newtonsoft's `Formatting.None`), UTF-8 with no byte-order mark.
+- **Statement encodings**: base64url without padding (as everywhere on this wire); the header splits
+  at its one `.`; the signature is verified over the decoded statement bytes before they are parsed.
+- **Statement parsing**: exactly eight lines, no `\r`, no trailing newline; `signed at` has no
+  leading zero; any other first line is refused as a wrong version.
+- **Limits**: "no more than five minutes ahead" is inclusive (`now + 300` is accepted); check 6's
+  "not older than" accepts an equal time.
+- **For `json`, a description hash that differs from the body hash is refused.** The design says the
+  two are the same, but lists no check for it.
+- **`list` values** are `BamAccess` names (`Read`, `Execute`, `Write`) or `all`. The owner's answer
+  on who sees the list doesn't change the format.
+- **`reason` labels** (`signature`, `audience`, `list`, `body-hash`, `future`, `older`, `version`,
+  `malformed`, …) name the check for these vectors. They are not wire values or error codes.
+
+The keys in `client-statement.json` are test keys made the same way as those in `keys.json`, from
+labels of their own (`client-statement host`, `client-statement host next`,
+`client-statement stranger`). Never use them for anything else.
 
 ## Rules for the files
 
