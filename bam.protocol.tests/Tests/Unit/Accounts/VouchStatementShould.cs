@@ -32,7 +32,7 @@ public class VouchStatementShould : UnitTestMenuContainer
             List<string> knownTags = TaggedPayload.Tags.Concat(TaggedPayload.ReservedTags).ToList();
             return new PinOutcome(payload.Value is null ? string.Empty : Encoding.UTF8.GetString(payload.Value),
                 payload.Value != null && signedPayload.Value != null && payload.Value.AsSpan().SequenceEqual(signedPayload.Value),
-                knownTags.Contains(VouchStatement.Tag, StringComparer.Ordinal));
+                knownTags.Count(tag => string.Equals(tag, VouchStatement.Tag, StringComparison.Ordinal)));
         })
         .TheTest
         .ShouldPass<PinOutcome>((because, outcome) =>
@@ -43,7 +43,7 @@ public class VouchStatementShould : UnitTestMenuContainer
                 + "exchanged:q8J3-x_Zk2nP0aLmVtR4wA\ntime:1767225600";
             because.ItsTrue($"the payload is the pinned vector ({outcome.Text.Replace("\n", "\\n")})", outcome.Text == expected);
             because.ItsTrue("the signatures aren't part of the payload, so both people sign the same bytes", outcome.SignaturesNotInPayload);
-            because.ItsTrue("the tag collides with no other BAM- tag", !outcome.CollidesWithKnownTag);
+            because.ItsTrue($"no other listed tag is BAM-VOUCH-1: it appears at most once, its own registration ({outcome.TagListings})", outcome.TagListings <= 1);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -88,11 +88,20 @@ public class VouchStatementShould : UnitTestMenuContainer
             VouchStatement signed = pair.SignedByBoth();
             VouchVerifier verifier = new VouchVerifier(new DetachedSignatureVerifier());
             VouchVerification verified = verifier.Verify(signed, pair.VoucherSpki, pair.VoucheeSpki);
-            VouchVerification withStanding = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(true, true)).GetAwaiter().GetResult();
-            VouchVerification voucheeStopped = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(true, false)).GetAwaiter().GetResult();
-            VouchVerification voucherStopped = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(false, true)).GetAwaiter().GetResult();
+            FixedStanding counting = new FixedStanding(VouchKeyStanding.Counts, VouchKeyStanding.Counts);
+            VouchVerification withStanding = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, counting).GetAwaiter().GetResult();
+            VouchVerification voucheeStopped = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(VouchKeyStanding.Counts, VouchKeyStanding.DoesNotCount)).GetAwaiter().GetResult();
+            VouchVerification voucherStopped = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(VouchKeyStanding.DoesNotCount, VouchKeyStanding.Counts)).GetAwaiter().GetResult();
+            VouchVerification voucherUnknown = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(VouchKeyStanding.CannotTell, VouchKeyStanding.Counts)).GetAwaiter().GetResult();
+            VouchVerification voucheeUnknown = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding(VouchKeyStanding.Counts, VouchKeyStanding.CannotTell)).GetAwaiter().GetResult();
+            VouchVerification undefinedAnswer = verifier.VerifyAsync(signed, pair.VoucherSpki, pair.VoucheeSpki, new FixedStanding((VouchKeyStanding)42, VouchKeyStanding.Counts)).GetAwaiter().GetResult();
+            bool askedEachSideWithItsOwnChainAndKey = counting.Calls.Count == 2
+                && counting.Calls[0].Party == VouchParty.Voucher && counting.Calls[0].ChainId == VoucherChain && counting.Calls[0].Spki.AsSpan().SequenceEqual(pair.VoucherSpki)
+                && counting.Calls[1].Party == VouchParty.Vouchee && counting.Calls[1].ChainId == VoucheeChain && counting.Calls[1].Spki.AsSpan().SequenceEqual(pair.VoucheeSpki)
+                && counting.Calls.All(call => call.Level == ProcessModes.Test && ReferenceEquals(call.Statement, signed));
             return new BothOutcome(signed.HasBothSignatures, verified.Refusal, withStanding.Refusal, voucheeStopped.Refusal, voucherStopped.Refusal,
-                AccountKeyDerSignature.IsCanonical(signed.VoucherSignature) && AccountKeyDerSignature.IsCanonical(signed.VoucheeSignature));
+                AccountKeyDerSignature.IsCanonical(signed.VoucherSignature) && AccountKeyDerSignature.IsCanonical(signed.VoucheeSignature),
+                voucherUnknown.Refusal, voucheeUnknown.Refusal, undefinedAnswer.Refusal, askedEachSideWithItsOwnChainAndKey);
         })
         .TheTest
         .ShouldPass<BothOutcome>((because, outcome) =>
@@ -103,6 +112,10 @@ public class VouchStatementShould : UnitTestMenuContainer
             because.ItsTrue($"and is accepted when both keys count by their standing ({outcome.WithStanding})", outcome.WithStanding == VouchRefusal.None);
             because.ItsTrue($"a vouchee key without standing is refused ({outcome.VoucheeStopped})", outcome.VoucheeStopped == VouchRefusal.VoucheeKeyHasNoStanding);
             because.ItsTrue($"a voucher key without standing is refused ({outcome.VoucherStopped})", outcome.VoucherStopped == VouchRefusal.VoucherKeyHasNoStanding);
+            because.ItsTrue($"a voucher key whose standing can't be told is refused ({outcome.VoucherUnknown})", outcome.VoucherUnknown == VouchRefusal.VoucherKeyStandingUnknown);
+            because.ItsTrue($"a vouchee key whose standing can't be told is refused ({outcome.VoucheeUnknown})", outcome.VoucheeUnknown == VouchRefusal.VoucheeKeyStandingUnknown);
+            because.ItsTrue($"an answer that isn't a defined standing is refused ({outcome.UndefinedAnswer})", outcome.UndefinedAnswer == VouchRefusal.VoucherKeyStandingUnknown);
+            because.ItsTrue("each side is asked with its own chain, its own key, the statement and its level", outcome.AskedEachSideCorrectly);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -118,12 +131,12 @@ public class VouchStatementShould : UnitTestMenuContainer
             VouchStatement voucherOnly = pair.Sign(unsigned, VouchParty.Voucher);
             VouchStatement voucheeOnly = pair.Sign(unsigned, VouchParty.Vouchee);
             VouchVerifier verifier = new VouchVerifier(new DetachedSignatureVerifier());
-            FixedStanding standing = new FixedStanding(true, true);
+            FixedStanding standing = new FixedStanding(VouchKeyStanding.Counts, VouchKeyStanding.Counts);
             VouchVerification voucherOnlyAsync = verifier.VerifyAsync(voucherOnly, pair.VoucherSpki, pair.VoucheeSpki, standing).GetAwaiter().GetResult();
             return new OneSignatureOutcome(verifier.Verify(voucherOnly, pair.VoucherSpki, pair.VoucheeSpki).Refusal,
                 verifier.Verify(voucheeOnly, pair.VoucherSpki, pair.VoucheeSpki).Refusal,
                 verifier.Verify(unsigned, pair.VoucherSpki, pair.VoucheeSpki).Refusal,
-                voucherOnlyAsync.Refusal, standing.Calls);
+                voucherOnlyAsync.Refusal, standing.Calls.Count);
         })
         .TheTest
         .ShouldPass<OneSignatureOutcome>((because, outcome) =>
@@ -195,7 +208,7 @@ public class VouchStatementShould : UnitTestMenuContainer
             DeviceKeyInfo key = store.CreateAsync(new DeviceKeyCreateRequest { Scope = "account", Alias = "phone", MinimumProtection = DeviceKeyProtection.Software })
                 .GetAwaiter().GetResult().Value!;
             DeviceKeyResult<VouchStatement> result = new VouchSigner(store)
-                .SignAsync(VouchStatement.Unsigned(ProcessModes.Test, VoucherChain, VoucherChain, Exchanged, Time), VouchParty.Voucher, key.Id)
+                .SignAsync(VouchStatement.Unsigned(ProcessModes.Test, VoucherChain, VoucherChain, Exchanged, Time), VouchParty.Voucher, VoucherChain, key.Id)
                 .GetAwaiter().GetResult();
             return new SignRefusalOutcome(result.Succeeded, result.Error?.Category);
         })
@@ -218,7 +231,7 @@ public class VouchStatementShould : UnitTestMenuContainer
             bool threw = false;
             try
             {
-                standing.CountsAsync(ProcessModes.Test, VoucherChain, new byte[] { 1 }, Time, CancellationToken.None).GetAwaiter().GetResult();
+                standing.StandingOfAsync(VouchStatement.Unsigned(ProcessModes.Test, VoucherChain, VoucheeChain, Exchanged, Time), VouchParty.Voucher, new byte[] { 1 }, CancellationToken.None).GetAwaiter().GetResult();
             }
             catch (NotImplementedException)
             {
@@ -231,6 +244,67 @@ public class VouchStatementShould : UnitTestMenuContainer
         .ShouldPass<StandingStubOutcome>((because, outcome) =>
         {
             because.ItsTrue("the chain-backed standing check isn't built yet, so it accepts nothing", outcome.Threw);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SignOnlyForItsOwnSideAndReturnFailuresAsResults()
+    {
+        When.A<VouchStatementShould>("asks the signer to sign for the wrong side, through a failing store, and with a high-S signature", () => this, _ =>
+        {
+            using ScriptedStore store = new ScriptedStore();
+            DeviceKeyInfo key = store.Create("phone");
+            VouchSigner signer = new VouchSigner(store);
+            VouchStatement unsigned = VouchStatement.Unsigned(ProcessModes.Test, VoucherChain, VoucheeChain, Exchanged, Time);
+
+            DeviceKeyResult<VouchStatement> voucherAsVouchee = signer.SignAsync(unsigned, VouchParty.Voucher, VoucheeChain, key.Id).GetAwaiter().GetResult();
+            DeviceKeyResult<VouchStatement> voucheeAsVoucher = signer.SignAsync(unsigned, VouchParty.Vouchee, VoucherChain, key.Id).GetAwaiter().GetResult();
+            int promptsForMismatches = store.Signs;
+
+            store.FailWith = new DeviceKeyError(DeviceKeyErrorCategory.KeyInvalidated, "The OS invalidated the key.");
+            DeviceKeyResult<VouchStatement> failed = signer.SignAsync(unsigned, VouchParty.Voucher, VoucherChain, key.Id).GetAwaiter().GetResult();
+            store.FailWith = null;
+
+            store.Throw = true;
+            DeviceKeyResult<VouchStatement> thrown = signer.SignAsync(unsigned, VouchParty.Voucher, VoucherChain, key.Id).GetAwaiter().GetResult();
+            store.Throw = false;
+
+            store.Rewrite = _ => new byte[] { 0x01, 0x02, 0x03 };
+            DeviceKeyResult<VouchStatement> notDer = signer.SignAsync(unsigned, VouchParty.Voucher, VoucherChain, key.Id).GetAwaiter().GetResult();
+
+            byte[]? returnedHigh = null;
+            store.Rewrite = der =>
+            {
+                byte[] canonical = AccountKeyDerSignature.Canonicalize(der);
+                returnedHigh = HighS(canonical);
+                return returnedHigh;
+            };
+            DeviceKeyResult<VouchStatement> highS = signer.SignAsync(unsigned, VouchParty.Voucher, VoucherChain, key.Id).GetAwaiter().GetResult();
+            store.Rewrite = null;
+            byte[] written = highS.Value?.VoucherSignature ?? Array.Empty<byte>();
+
+            DeviceKeyResult<VouchStatement> both = signer.SignAsync(highS.Value!, VouchParty.Vouchee, VoucheeChain, key.Id).GetAwaiter().GetResult();
+            bool voucherKept = both.Value != null && both.Value.VoucherSignature.AsSpan().SequenceEqual(written) && both.Value.VoucheeSignature.Length > 0;
+
+            return new SignerOutcome(voucherAsVouchee.Error?.Category, voucheeAsVoucher.Error?.Category, promptsForMismatches,
+                failed.Error?.Category, thrown.Error?.Category, notDer.Error?.Category,
+                returnedHigh != null && !AccountKeyDerSignature.IsCanonical(returnedHigh), AccountKeyDerSignature.IsCanonical(written),
+                returnedHigh != null && written.AsSpan().SequenceEqual(AccountKeyDerSignature.Canonicalize(returnedHigh)), voucherKept);
+        })
+        .TheTest
+        .ShouldPass<SignerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"signing as the voucher for the vouchee's chain is refused ({outcome.VoucherAsVoucheeChain})", outcome.VoucherAsVoucheeChain == DeviceKeyErrorCategory.InvalidRequest);
+            because.ItsTrue($"signing as the vouchee for the voucher's chain is refused ({outcome.VoucheeAsVoucherChain})", outcome.VoucheeAsVoucherChain == DeviceKeyErrorCategory.InvalidRequest);
+            because.ItsTrue($"and the store isn't asked to sign for either ({outcome.PromptsForMismatches})", outcome.PromptsForMismatches == 0);
+            because.ItsTrue($"a store failure keeps its category ({outcome.StoreFailure})", outcome.StoreFailure == DeviceKeyErrorCategory.KeyInvalidated);
+            because.ItsTrue($"a store that throws on cancel gives Cancelled ({outcome.Thrown})", outcome.Thrown == DeviceKeyErrorCategory.Cancelled);
+            because.ItsTrue($"a signature that isn't strict DER is refused ({outcome.NotDer})", outcome.NotDer == DeviceKeyErrorCategory.InvalidRequest);
+            because.ItsTrue("the store really returned a high-S signature", outcome.HighSWasHigh);
+            because.ItsTrue("the signer wrote the low-S form of it", outcome.WroteLowS && outcome.LowSMatchesCanonical);
+            because.ItsTrue("signing the other side leaves the first signature as it was", outcome.VoucherSignatureKept);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -278,7 +352,8 @@ public class VouchStatementShould : UnitTestMenuContainer
         {
             InMemoryDeviceKeyStore store = party == VouchParty.Voucher ? _voucherStore : _voucheeStore;
             DeviceKeyInfo key = party == VouchParty.Voucher ? _voucherKey : _voucheeKey;
-            return new VouchSigner(store).SignAsync(statement, party, key.Id, "Vouch").GetAwaiter().GetResult().Value!;
+            string chain = party == VouchParty.Voucher ? VoucherChain : VoucheeChain;
+            return new VouchSigner(store).SignAsync(statement, party, chain, key.Id, "Vouch").GetAwaiter().GetResult().Value!;
         }
 
         public VouchStatement SignedByBoth() => Sign(Sign(Unsigned(), VouchParty.Voucher), VouchParty.Vouchee);
@@ -293,32 +368,86 @@ public class VouchStatementShould : UnitTestMenuContainer
             => store.CreateAsync(new DeviceKeyCreateRequest { Scope = "account", Alias = alias, MinimumProtection = DeviceKeyProtection.Software }).GetAwaiter().GetResult().Value!;
     }
 
-    /// <summary>A standing check with a fixed answer per side, counting how often it's asked.</summary>
+    /// <summary>A standing check with a fixed answer per side, recording what it was asked.</summary>
     private sealed class FixedStanding : IVouchKeyStanding
     {
-        private readonly bool _voucherCounts;
-        private readonly bool _voucheeCounts;
+        private readonly VouchKeyStanding _voucher;
+        private readonly VouchKeyStanding _vouchee;
 
-        public FixedStanding(bool voucherCounts, bool voucheeCounts)
+        public FixedStanding(VouchKeyStanding voucher, VouchKeyStanding vouchee)
         {
-            _voucherCounts = voucherCounts;
-            _voucheeCounts = voucheeCounts;
+            _voucher = voucher;
+            _vouchee = vouchee;
         }
 
-        public int Calls { get; private set; }
+        public List<StandingCall> Calls { get; } = new List<StandingCall>();
 
-        public Task<bool> CountsAsync(ProcessModes level, string chainId, byte[] deviceSpki, long time, CancellationToken cancellationToken)
+        public Task<VouchKeyStanding> StandingOfAsync(VouchStatement statement, VouchParty party, byte[] deviceSpki, CancellationToken cancellationToken)
         {
-            Calls++;
-            return Task.FromResult(chainId == VoucherChain ? _voucherCounts : _voucheeCounts);
+            string chainId = party == VouchParty.Voucher ? statement.VoucherChainId : statement.VoucheeChainId;
+            Calls.Add(new StandingCall(statement, party, chainId, statement.Level, deviceSpki));
+            return Task.FromResult(party == VouchParty.Voucher ? _voucher : _vouchee);
         }
     }
 
-    private sealed record PinOutcome(string Text, bool SignaturesNotInPayload, bool CollidesWithKnownTag);
+    /// <summary>A device key store that signs with an in-memory key, or fails, throws or returns fixed bytes on cue.</summary>
+    private sealed class ScriptedStore : IDeviceKeyStore, IDisposable
+    {
+        private readonly InMemoryDeviceKeyStore _inner = new InMemoryDeviceKeyStore();
+
+        public int Signs { get; private set; }
+
+        public DeviceKeyError? FailWith { get; set; }
+
+        public bool Throw { get; set; }
+
+        public Func<byte[], byte[]>? Rewrite { get; set; }
+
+        public DeviceKeyInfo Create(string alias)
+            => _inner.CreateAsync(new DeviceKeyCreateRequest { Scope = "account", Alias = alias, MinimumProtection = DeviceKeyProtection.Software }).GetAwaiter().GetResult().Value!;
+
+        public Task<DeviceKeyCapabilities> GetCapabilitiesAsync(CancellationToken cancellationToken = default) => _inner.GetCapabilitiesAsync(cancellationToken);
+
+        public Task<DeviceKeyResult<DeviceKeyInfo>> CreateAsync(DeviceKeyCreateRequest request, CancellationToken cancellationToken = default) => _inner.CreateAsync(request, cancellationToken);
+
+        public async Task<DeviceKeyResult<DeviceKeySignature>> SignAsync(DeviceKeyId id, byte[] data, string? promptReason = null, CancellationToken cancellationToken = default)
+        {
+            Signs++;
+            if (Throw)
+            {
+                throw new OperationCanceledException("The platform dismissed the prompt.");
+            }
+            if (FailWith != null)
+            {
+                return DeviceKeyResult<DeviceKeySignature>.Failure(FailWith.Category, FailWith.Message);
+            }
+            DeviceKeyResult<DeviceKeySignature> signed = await _inner.SignAsync(id, data, promptReason, cancellationToken).ConfigureAwait(false);
+            return Rewrite == null || signed.Value == null
+                ? signed
+                : DeviceKeyResult<DeviceKeySignature>.Success(new DeviceKeySignature { Id = id, Der = Rewrite(signed.Value.Der) });
+        }
+
+        public Task<DeviceKeyResult<DeviceKeyInfo>> GetAsync(DeviceKeyId id, CancellationToken cancellationToken = default) => _inner.GetAsync(id, cancellationToken);
+
+        public Task<DeviceKeyResult<IReadOnlyList<DeviceKeyInfo>>> ListAsync(string scope, CancellationToken cancellationToken = default) => _inner.ListAsync(scope, cancellationToken);
+
+        public Task<DeviceKeyResult<bool>> DeleteAsync(DeviceKeyId id, CancellationToken cancellationToken = default) => _inner.DeleteAsync(id, cancellationToken);
+
+        public void Dispose() => _inner.Dispose();
+    }
+
+    private sealed record StandingCall(VouchStatement Statement, VouchParty Party, string ChainId, ProcessModes Level, byte[] Spki);
+
+    private sealed record SignerOutcome(DeviceKeyErrorCategory? VoucherAsVoucheeChain, DeviceKeyErrorCategory? VoucheeAsVoucherChain, int PromptsForMismatches,
+        DeviceKeyErrorCategory? StoreFailure, DeviceKeyErrorCategory? Thrown, DeviceKeyErrorCategory? NotDer,
+        bool HighSWasHigh, bool WroteLowS, bool LowSMatchesCanonical, bool VoucherSignatureKept);
+
+    private sealed record PinOutcome(string Text, bool SignaturesNotInPayload, int TagListings);
 
     private sealed record FieldOutcome(List<bool> Refused);
 
-    private sealed record BothOutcome(bool HasBoth, VouchRefusal Verified, VouchRefusal WithStanding, VouchRefusal VoucheeStopped, VouchRefusal VoucherStopped, bool Canonical);
+    private sealed record BothOutcome(bool HasBoth, VouchRefusal Verified, VouchRefusal WithStanding, VouchRefusal VoucheeStopped, VouchRefusal VoucherStopped, bool Canonical,
+        VouchRefusal VoucherUnknown, VouchRefusal VoucheeUnknown, VouchRefusal UndefinedAnswer, bool AskedEachSideCorrectly);
 
     private sealed record OneSignatureOutcome(VouchRefusal VoucherOnly, VouchRefusal VoucheeOnly, VouchRefusal Neither, VouchRefusal VoucherOnlyWithStanding, int StandingCalls);
 

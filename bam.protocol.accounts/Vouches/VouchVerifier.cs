@@ -38,6 +38,26 @@ public enum VouchRefusal
 
     /// <summary>The vouchee's key doesn't count for the vouchee's chain by its standing.</summary>
     VoucheeKeyHasNoStanding,
+
+    /// <summary>The standing check couldn't tell whether the voucher's key counts, so the vouch is refused.</summary>
+    VoucherKeyStandingUnknown,
+
+    /// <summary>The standing check couldn't tell whether the vouchee's key counts, so the vouch is refused.</summary>
+    VoucheeKeyStandingUnknown,
+}
+
+/// <summary>What a standing check says about one side's key.</summary>
+public enum VouchKeyStanding
+{
+    /// <summary>The check couldn't answer: the chain is unknown, the source can't be reached, or the evidence is
+    /// incomplete. A vouch is refused on this, exactly as on <see cref="DoesNotCount"/>. It is the default value.</summary>
+    CannotTell,
+
+    /// <summary>The key doesn't count for that side's chain.</summary>
+    DoesNotCount,
+
+    /// <summary>The key counts for that side's chain.</summary>
+    Counts,
 }
 
 /// <summary>
@@ -55,22 +75,38 @@ public sealed record VouchVerification(VouchRefusal Refusal, string Message)
 }
 
 /// <summary>
-/// Whether a device key counts for a chain, by the key's evaluated standing, at the time a vouch says it was made. This
-/// is where the standing check plugs into <see cref="VouchVerifier.VerifyAsync"/>.
+/// Whether one side's device key counts for that side's chain, by the key's evaluated standing. This is where the
+/// standing check plugs into <see cref="VouchVerifier.VerifyAsync"/>. It gets the whole statement and the side being
+/// checked, so it can match evidence (such as a receipt) to the signed payload.
+/// <para>
+/// Every implementation must hold to these:
+/// <list type="bullet">
+/// <item>The key counts by its evaluated standing, not by whether it is current at the head of a bare chain.</item>
+/// <item>The statement's <see cref="VouchStatement.Time"/> is only the signers' claim. It never makes a removed key
+/// count: a vouch from a retired or compromised key counts only with a trusted receipt from before the key stopped.</item>
+/// <item>A key whose chain is of another level than the statement's <see cref="VouchStatement.Level"/> doesn't count.
+/// The host also checks that the statement's level is the level it serves.</item>
+/// <item>A key that has only been requested, added to the chain but not finished, doesn't count.</item>
+/// <item>Subject to the request-only mark, still pending: a device key marked request-only never counts for a vouch,
+/// because a vouch is content signed as the person.</item>
+/// <item>It fails closed. When it can't answer, it says <see cref="VouchKeyStanding.CannotTell"/>, and the vouch is
+/// refused; it never defaults to <see cref="VouchKeyStanding.Counts"/>.</item>
+/// </list>
+/// </para>
 /// </summary>
 public interface IVouchKeyStanding
 {
     /// <summary>
-    /// Whether <paramref name="deviceSpki"/> is a device key of <paramref name="chainId"/> that counts, by its evaluated
-    /// standing, at <paramref name="time"/>.
+    /// The standing of <paramref name="deviceSpki"/> as the key that signed <paramref name="statement"/> for
+    /// <paramref name="party"/>: the chain checked is <see cref="VouchStatement.VoucherChainId"/> for the voucher and
+    /// <see cref="VouchStatement.VoucheeChainId"/> for the vouchee.
     /// </summary>
-    /// <param name="level">The level of the chain.</param>
-    /// <param name="chainId">The chain id: 64 lowercase hex digits.</param>
-    /// <param name="deviceSpki">The device key's canonical SubjectPublicKeyInfo.</param>
-    /// <param name="time">The vouch's time, as a Unix time in seconds.</param>
+    /// <param name="statement">The vouch, whose payload both people signed.</param>
+    /// <param name="party">The side being checked.</param>
+    /// <param name="deviceSpki">That side's device key: a canonical SubjectPublicKeyInfo.</param>
     /// <param name="cancellationToken">Cancels the check.</param>
-    /// <returns>True when the key counts.</returns>
-    Task<bool> CountsAsync(ProcessModes level, string chainId, byte[] deviceSpki, long time, CancellationToken cancellationToken);
+    /// <returns>Whether the key counts, doesn't, or the check can't tell.</returns>
+    Task<VouchKeyStanding> StandingOfAsync(VouchStatement statement, VouchParty party, byte[] deviceSpki, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -80,6 +116,10 @@ public interface IVouchKeyStanding
 /// <see cref="Verify"/> checks the signatures only; it doesn't know which chain a key belongs to.
 /// <see cref="VerifyAsync"/> also asks an <see cref="IVouchKeyStanding"/> whether each key counts for its chain, and a
 /// vouch is accepted only through that call.
+/// </para>
+/// <para>
+/// Neither call checks that <see cref="VouchStatement.Exchanged"/> is fresh or unused, or that
+/// <see cref="VouchStatement.Time"/> is near now; those are the store's checks.
 /// </para>
 /// </summary>
 public sealed class VouchVerifier
@@ -150,13 +190,15 @@ public sealed class VouchVerifier
     }
 
     /// <summary>
-    /// Checks both signatures as <see cref="Verify"/> does, then asks <paramref name="standing"/> whether each key counts
-    /// for its own chain at the vouch's time. A vouch is accepted only when all of it holds.
+    /// Checks both signatures as <see cref="Verify"/> does, then asks <paramref name="standing"/> about each side's key
+    /// against that side's own chain. A vouch is accepted only when both keys count; a key that doesn't count, or whose
+    /// standing the check can't tell, refuses it. The statement's time is the signers' claim and is not evidence of
+    /// when the vouch was made.
     /// </summary>
     /// <param name="statement">The vouch.</param>
     /// <param name="voucherSpki">The voucher's device key.</param>
     /// <param name="voucheeSpki">The vouchee's device key.</param>
-    /// <param name="standing">Says whether a key counts for a chain by its evaluated standing.</param>
+    /// <param name="standing">Says whether a key counts for its side's chain by its evaluated standing.</param>
     /// <param name="cancellationToken">Cancels the check.</param>
     /// <returns>The outcome.</returns>
     public async Task<VouchVerification> VerifyAsync(VouchStatement statement, byte[] voucherSpki, byte[] voucheeSpki, IVouchKeyStanding standing,
@@ -169,14 +211,20 @@ public sealed class VouchVerifier
             return signed;
         }
 
-        if (!await standing.CountsAsync(statement.Level, statement.VoucherChainId, voucherSpki, statement.Time, cancellationToken).ConfigureAwait(false))
+        VouchKeyStanding voucher = await standing.StandingOfAsync(statement, VouchParty.Voucher, voucherSpki, cancellationToken).ConfigureAwait(false);
+        if (voucher != VouchKeyStanding.Counts)
         {
-            return Refuse(VouchRefusal.VoucherKeyHasNoStanding, "The voucher's key doesn't count for the voucher's chain.");
+            return voucher == VouchKeyStanding.DoesNotCount
+                ? Refuse(VouchRefusal.VoucherKeyHasNoStanding, "The voucher's key doesn't count for the voucher's chain.")
+                : Refuse(VouchRefusal.VoucherKeyStandingUnknown, "Whether the voucher's key counts can't be told, so the vouch is refused.");
         }
 
-        if (!await standing.CountsAsync(statement.Level, statement.VoucheeChainId, voucheeSpki, statement.Time, cancellationToken).ConfigureAwait(false))
+        VouchKeyStanding vouchee = await standing.StandingOfAsync(statement, VouchParty.Vouchee, voucheeSpki, cancellationToken).ConfigureAwait(false);
+        if (vouchee != VouchKeyStanding.Counts)
         {
-            return Refuse(VouchRefusal.VoucheeKeyHasNoStanding, "The vouchee's key doesn't count for the vouchee's chain.");
+            return vouchee == VouchKeyStanding.DoesNotCount
+                ? Refuse(VouchRefusal.VoucheeKeyHasNoStanding, "The vouchee's key doesn't count for the vouchee's chain.")
+                : Refuse(VouchRefusal.VoucheeKeyStandingUnknown, "Whether the vouchee's key counts can't be told, so the vouch is refused.");
         }
 
         return VouchVerification.Verified;

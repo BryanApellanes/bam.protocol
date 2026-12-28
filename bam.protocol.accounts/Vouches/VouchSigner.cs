@@ -34,16 +34,21 @@ public sealed class VouchSigner
     /// <summary>
     /// Signs <paramref name="statement"/>'s payload for <paramref name="party"/> (one prompt) and returns the statement
     /// with that side's signature set, in its one strict, low-S DER form. The other side's signature is kept as it was.
+    /// Both people sign identical bytes, so the signature doesn't record which side signed: before prompting, the signer
+    /// refuses unless <paramref name="signerChainId"/> is the chain the statement names for <paramref name="party"/>.
     /// </summary>
     /// <param name="statement">The statement; its fields must make a payload.</param>
     /// <param name="party">Which side is signing.</param>
+    /// <param name="signerChainId">The chain id of the person signing: it must be the statement's
+    /// <see cref="VouchStatement.VoucherChainId"/> for the voucher, or <see cref="VouchStatement.VoucheeChainId"/> for the
+    /// vouchee.</param>
     /// <param name="key">The signing person's current device key.</param>
     /// <param name="promptReason">What the platform prompt shows, if it shows one.</param>
     /// <param name="cancellationToken">Cancels the signing.</param>
     /// <returns>The signed statement; <see cref="DeviceKeyErrorCategory.InvalidRequest"/> when the statement's fields
-    /// can't make a payload or the store's signature isn't a strict DER P-256 signature;
+    /// can't make a payload, the signer's chain isn't the one the statement names for its side, or the store's signature isn't a strict DER P-256 signature;
     /// <see cref="DeviceKeyErrorCategory.Cancelled"/> on cancellation; otherwise the store's own error.</returns>
-    public async Task<DeviceKeyResult<VouchStatement>> SignAsync(VouchStatement statement, VouchParty party, DeviceKeyId key, string? promptReason = null,
+    public async Task<DeviceKeyResult<VouchStatement>> SignAsync(VouchStatement statement, VouchParty party, string signerChainId, DeviceKeyId key, string? promptReason = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(statement);
@@ -57,6 +62,13 @@ public sealed class VouchSigner
         if (!payload.Succeeded || payload.Value is null)
         {
             return DeviceKeyResult<VouchStatement>.Failure(DeviceKeyErrorCategory.InvalidRequest, payload.Error ?? "The vouch can't be encoded.");
+        }
+
+        string namedChain = party == VouchParty.Voucher ? statement.VoucherChainId : statement.VoucheeChainId;
+        if (!string.Equals(signerChainId, namedChain, StringComparison.Ordinal))
+        {
+            return DeviceKeyResult<VouchStatement>.Failure(DeviceKeyErrorCategory.InvalidRequest,
+                party == VouchParty.Voucher ? "The statement names another chain as the voucher." : "The statement names another chain as the vouchee.");
         }
 
         DeviceKeyResult<DeviceKeySignature> signed;
