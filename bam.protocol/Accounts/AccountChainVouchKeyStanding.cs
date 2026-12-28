@@ -9,9 +9,12 @@ namespace Bam.Protocol.Accounts;
 /// <see cref="IVouchKeyStanding"/>.
 /// <para>
 /// Not built yet. The evaluated standing comes from <c>IAccountKeyChainSource.FindEvaluatedAsync</c>, which
-/// bam.protocol#124 adds; this type is implemented with it. The rule for a key removed after it signed (a retired or
-/// compromised key's vouch counts only with a trusted receipt, matched to the statement's payload, from before the key
-/// stopped) is bam.protocol#335. The statement's time is the signers' claim and never stands in for that receipt.
+/// bam.protocol#124 adds; this type is implemented with it. The rule for a key removed after it signed is
+/// bam.protocol#335. In short, with each receipt trusted and matched to the statement's payload: a retired key's vouch
+/// counts only with a receipt from before the key stopped; a compromised key's vouch counts only with a receipt from
+/// before its compromised-since time, and also before its stop when its standing gives one. Marking a retired key
+/// compromised never widens what counts, and a check that can't tell which came first answers
+/// <see cref="VouchKeyStanding.CannotTell"/>. The statement's time is the signers' claim and never stands in for a receipt.
 /// Until then <see cref="StandingOfAsync"/> throws, so no vouch is accepted through this type.
 /// </para>
 /// <para>

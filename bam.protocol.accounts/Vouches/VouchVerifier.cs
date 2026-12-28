@@ -83,7 +83,10 @@ public sealed record VouchVerification(VouchRefusal Refusal, string Message)
 /// <list type="bullet">
 /// <item>The key counts by its evaluated standing, not by whether it is current at the head of a bare chain.</item>
 /// <item>The statement's <see cref="VouchStatement.Time"/> is only the signers' claim. It never makes a removed key
-/// count: a vouch from a retired or compromised key counts only with a trusted receipt from before the key stopped.</item>
+/// count. A retired key's vouch counts only with a trusted receipt from before the key stopped. A compromised key's
+/// vouch counts only with a trusted receipt from before its compromised-since time, and also before its stop when its
+/// standing gives one. Marking a retired key compromised never widens what counts. A check that can't tell which came
+/// first answers <see cref="VouchKeyStanding.CannotTell"/>. The full rule is bam.protocol#335.</item>
 /// <item>A key whose chain is of another level than the statement's <see cref="VouchStatement.Level"/> doesn't count.
 /// The host also checks that the statement's level is the level it serves.</item>
 /// <item>A key that has only been requested, added to the chain but not finished, doesn't count.</item>
