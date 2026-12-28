@@ -25,6 +25,22 @@ public interface IProfileRepository
     PersonData SavePerson(PersonData personData);
 
     /// <summary>
+    /// Stores a new person, giving them a new account id, and never writes over a stored one: registration's save
+    /// (bam.protocol#355). The lookup for the handle and the write are made together, under the lock that guards account
+    /// ids, and the lookup is strict, so a stored row for the handle that can't be read refuses the create instead of
+    /// counting as a free handle. <see cref="SavePerson"/> stays the path for updating a stored person.
+    /// </summary>
+    /// <param name="personData">The person to store. Its handle is required.</param>
+    /// <returns>The stored person, carrying its new account id.</returns>
+    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    /// <exception cref="PersonHandleTakenException">A person with the handle is already stored.</exception>
+    /// <remarks>
+    /// When a stored person row can't be read, the encrypted store throws <c>UnreadableObjectDataException</c>, and
+    /// <c>ObjectDataWriteException</c> when the write fails; nothing is stored in either case.
+    /// </remarks>
+    PersonData CreatePerson(PersonData personData);
+
+    /// <summary>
     /// Finds the person with a handle. One row per handle is expected, but a store can hold more (a row written before
     /// saves overwrote, or two processes signing up one handle). The choice among them never depends on the order the
     /// store lists rows in: a row that has an account id first, then the earliest <c>Created</c>, then the lowest
@@ -182,8 +198,8 @@ public interface IProfileRepository
     /// <summary>
     /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
     /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>. The person's account id is retired, kept with only a
-    /// date, so it is never assigned again (bam.protocol#355). When retiring the id fails, it throws before deleting, so
-    /// the person row stays; the memberships, deleted first, don't.
+    /// date, so it is never assigned again (bam.protocol#355). Each of the handle's person rows is read strictly first, so
+    /// when a stored id can't be read, or retiring it fails, it throws before deleting anything that holds the id.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>

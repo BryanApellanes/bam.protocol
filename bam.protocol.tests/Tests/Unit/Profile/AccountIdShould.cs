@@ -4,6 +4,7 @@ using Bam.Data.Objects;
 using Bam.Protocol.Access;
 using Bam.Protocol.Data;
 using Bam.Protocol.Data.Common;
+using Bam.Protocol.Data.Links;
 using Bam.Protocol.Data.Profile;
 using Bam.Protocol.Data.Retired;
 using Bam.Protocol.Profile;
@@ -445,7 +446,7 @@ public class AccountIdShould : UnitTestMenuContainer
             because.ItsTrue($"dave is still there with his id ({outcome.KeptId})", outcome.KeptId == outcome.Id);
             because.ItsTrue("his id wasn't recorded as retired", !outcome.RetiredWhileFailing);
             because.ItsTrue($"once writes work, the delete removes him ({outcome.Deleted})", outcome.Deleted == 1 && outcome.GoneAfter);
-            because.ItsTrue("and retires his id", outcome.RetiredAfter);
+            because.ItsTrue("his id is retired then", outcome.RetiredAfter);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -508,17 +509,156 @@ public class AccountIdShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseASignUpUnderAHandleTheTakenCheckCouldNotRead()
+    {
+        LenientReadFault? reader = null;
+        ObjectDataStoreParts? storeParts = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseASignUpUnderAHandleTheTakenCheckCouldNotRead), parts =>
+        {
+            reader = new LenientReadFault(parts.Reader);
+            storeParts = parts with { Reader = reader };
+            return storeParts.Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<ProfileManager>("registers alice, then registers alice again while her handle can't be read by lenient reads (the taken check) but can by strict ones (the create)",
+            () => new ProfileManager(profiles),
+            (manager) =>
+            {
+                manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Victim", LastName = "Alice" });
+                PersonData alice = profiles.FindPersonByHandle("alice");
+                string handlePath = ValuePath(storeParts!, alice, nameof(PersonData.Handle));
+
+                reader!.DuringLenientRead = () => new FileStream(handlePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                bool takenCheckMissed = profiles.FindPersonByHandle("alice") == null;
+                string? refusal = Refusal(() => manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Attacker", LastName = "Mallory" }));
+                reader.DuringLenientRead = null;
+
+                List<PersonData> rows = store.RetrieveAll<PersonData>().Where(p => p.Handle == "alice").ToList();
+                return new TakeoverOutcome(alice.AccountId, takenCheckMissed, refusal, rows.Count, rows.FirstOrDefault()?.FirstName, rows.FirstOrDefault()?.AccountId,
+                    store.RetrieveAll<ProfileData>().Count(p => p.PersonHandle == "alice"));
+            })
+        .TheTest
+        .ShouldPass<TakeoverOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"alice was given an id ({outcome.OriginalId})", AccountIds.IsAccountId(outcome.OriginalId));
+            because.ItsTrue("the fault hid alice from the lenient taken check", outcome.TakenCheckMissed);
+            because.ItsTrue($"the second sign-up was refused as taken ({outcome.Refusal})", outcome.Refusal == nameof(PersonHandleTakenException));
+            because.ItsTrue($"alice is still one row ({outcome.Rows})", outcome.Rows == 1);
+            because.ItsTrue($"her name is unchanged ({outcome.FirstName})", outcome.FirstName == "Victim");
+            because.ItsTrue($"her id is unchanged ({outcome.StoredId})", outcome.StoredId == outcome.OriginalId);
+            because.ItsTrue($"no second profile was made ({outcome.Profiles})", outcome.Profiles == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseToCreateAPersonWhileTheHandlesRowCannotBeRead()
+    {
+        ObjectDataStoreParts? storeParts = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseToCreateAPersonWhileTheHandlesRowCannotBeRead), parts =>
+        {
+            storeParts = parts;
+            return parts.Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<ProfileManager>("registers alice, registers alice again while her handle is locked, then creates alice directly once it's readable",
+            () => new ProfileManager(profiles),
+            (manager) =>
+            {
+                manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Victim", LastName = "Alice" });
+                PersonData alice = profiles.FindPersonByHandle("alice");
+                string handlePath = ValuePath(storeParts!, alice, nameof(PersonData.Handle));
+
+                string? lockedRefusal;
+                using (new FileStream(handlePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    lockedRefusal = Refusal(() => manager.RegisterPersonProfile(new PersonRegistrationData { Handle = "alice", FirstName = "Attacker", LastName = "Mallory" }));
+                }
+
+                string? readableRefusal = Refusal(() => profiles.CreatePerson(new PersonData { Handle = "alice", Name = "Attacker", FirstName = "Attacker", LastName = "Mallory" }));
+                List<PersonData> rows = store.RetrieveAll<PersonData>().Where(p => p.Handle == "alice").ToList();
+                return new UnreadableCreateOutcome(alice.AccountId, lockedRefusal, readableRefusal, rows.Count, rows.FirstOrDefault()?.FirstName, rows.FirstOrDefault()?.AccountId);
+            })
+        .TheTest
+        .ShouldPass<UnreadableCreateOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a sign-up while alice's row can't be read was refused as unreadable ({outcome.LockedRefusal})", outcome.LockedRefusal == nameof(UnreadableObjectDataException));
+            because.ItsTrue($"creating alice while her row is readable was refused as taken ({outcome.ReadableRefusal})", outcome.ReadableRefusal == nameof(PersonHandleTakenException));
+            because.ItsTrue($"alice is still one row ({outcome.Rows})", outcome.Rows == 1);
+            because.ItsTrue($"her name is unchanged ({outcome.FirstName})", outcome.FirstName == "Victim");
+            because.ItsTrue($"her id is unchanged ({outcome.StoredId})", outcome.StoredId == outcome.OriginalId && AccountIds.IsAccountId(outcome.OriginalId));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseToDeleteAPersonWhoseStoredIdCannotBeRead()
+    {
+        ObjectDataStoreParts? storeParts = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseToDeleteAPersonWhoseStoredIdCannotBeRead), parts =>
+        {
+            storeParts = parts;
+            return parts.Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<EncryptedProfileRepository>("saves alice in a group, deletes her while her stored id is emptied, then deletes her once it's readable",
+            () => profiles,
+            (repository) =>
+            {
+                string? id = repository.SavePerson(new PersonData { Handle = "alice", Name = "Alice", FirstName = "Alice", LastName = "Deleted" }).AccountId;
+                repository.AddPersonToGroup("alice", "readers");
+                string valuePath = AccountIdValuePath(storeParts!, repository.FindPersonByHandle("alice"));
+
+                string? refusal;
+                using (new EmptiedFile(valuePath))
+                {
+                    refusal = Refusal(() => repository.DeletePerson("alice"));
+                }
+
+                string? keptId = repository.FindPersonByHandle("alice")?.AccountId;
+                int keptMemberships = store.RetrieveAll<GroupMembershipData>().Count(m => m.PersonHandle == "alice");
+                bool retiredWhileUnreadable = store.RetrieveAll<RetiredAccountIdData>().Any(r => r.AccountId == id);
+                int deleted = repository.DeletePerson("alice");
+                return new UnreadableDeleteOutcome(id, refusal, keptId, keptMemberships, retiredWhileUnreadable, deleted,
+                    repository.FindPersonByHandle("alice") == null, store.RetrieveAll<RetiredAccountIdData>().Any(r => r.AccountId == id));
+            })
+        .TheTest
+        .ShouldPass<UnreadableDeleteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"alice had an id ({outcome.Id})", AccountIds.IsAccountId(outcome.Id));
+            because.ItsTrue($"the delete was refused as unreadable ({outcome.Refusal})", outcome.Refusal == nameof(UnreadableObjectDataException));
+            because.ItsTrue($"alice is still there with her id ({outcome.KeptId})", outcome.KeptId == outcome.Id);
+            because.ItsTrue($"her membership is still there ({outcome.KeptMemberships})", outcome.KeptMemberships == 1);
+            because.ItsTrue("her id wasn't retired while unreadable", !outcome.RetiredWhileUnreadable);
+            because.ItsTrue($"once readable, the delete removes her ({outcome.Deleted})", outcome.Deleted == 1 && outcome.GoneAfter);
+            because.ItsTrue("her id is retired then", outcome.RetiredAfter);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     // The file holding a person's stored AccountId value, found the way the store finds it: the property's latest
     // revision pointer names the value's hash, and the raw storage slot for that hash holds it.
     private static string AccountIdValuePath(ObjectDataStoreParts parts, PersonData person)
     {
-        IPropertyDescriptor accountId = new PropertyDescriptor
+        return ValuePath(parts, person, nameof(PersonData.AccountId));
+    }
+
+    private static string ValuePath(ObjectDataStoreParts parts, PersonData person, string propertyName)
+    {
+        IPropertyDescriptor property = new PropertyDescriptor
         {
             ObjectDataKey = parts.Factory.GetObjectData(person).GetObjectKey(),
-            PropertyName = nameof(PersonData.AccountId),
+            PropertyName = propertyName,
             PropertyType = typeof(string)
         };
-        string pointer = parts.StorageManager.GetLatestPropertyStorageRevisionSlot(accountId).FullName!;
+        string pointer = parts.StorageManager.GetLatestPropertyStorageRevisionSlot(property).FullName!;
         string hash = File.ReadAllText(pointer).Trim();
         FsSlottedStorage raw = (FsSlottedStorage)parts.StorageManager.GetRawStorage();
         return raw.GetHashHexStringStorageSlot(hash).FullName!;
@@ -648,6 +788,38 @@ public class AccountIdShould : UnitTestMenuContainer
     private sealed record FailedRetireOutcome(string? Id, bool Threw, int FailedWrites, string? KeptId, bool RetiredWhileFailing, int Deleted, bool GoneAfter, bool RetiredAfter);
 
     private sealed record UnreadableIdOutcome(string? Original, string? EnsureRefusal, string? SaveRefusal, int Rows, string? StoredId, string? LastName, string? Readable, int Retired);
+
+    private sealed record TakeoverOutcome(string? OriginalId, bool TakenCheckMissed, string? Refusal, int Rows, string? FirstName, string? StoredId, int Profiles);
+
+    private sealed record UnreadableCreateOutcome(string? OriginalId, string? LockedRefusal, string? ReadableRefusal, int Rows, string? FirstName, string? StoredId);
+
+    private sealed record UnreadableDeleteOutcome(string? Id, string? Refusal, string? KeptId, int KeptMemberships, bool RetiredWhileUnreadable, int Deleted, bool GoneAfter, bool RetiredAfter);
+
+    /// <summary>
+    /// A reader that, while <see cref="DuringLenientRead"/> is set, holds what it returns (a lock on a stored file) for the
+    /// length of each lenient read, so lenient reads meet the fault and strict reads don't.
+    /// </summary>
+    private sealed class LenientReadFault : IObjectDataReader
+    {
+        public LenientReadFault(IObjectDataReader inner)
+        {
+            this.Inner = inner;
+        }
+
+        public Func<IDisposable?>? DuringLenientRead { get; set; }
+
+        private IObjectDataReader Inner { get; }
+
+        public async Task<IObjectDataReadResult> ReadObjectDataAsync(IObjectDataKey dataKey)
+        {
+            using (DuringLenientRead?.Invoke())
+            {
+                return await Inner.ReadObjectDataAsync(dataKey);
+            }
+        }
+
+        public Task<IObjectDataReadResult> ReadObjectDataStrictAsync(IObjectDataKey dataKey) => Inner.ReadObjectDataStrictAsync(dataKey);
+    }
 
     /// <summary>
     /// Empties a file while held and puts its content back when disposed.

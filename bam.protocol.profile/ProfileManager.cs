@@ -84,7 +84,8 @@ public class ProfileManager : IProfileManager
                 : personRegistrationData.Name,
         };
 
-        personData = Repository.SavePerson(personData);
+        // Create-only: never writes over a stored person, even one the taken check above couldn't read.
+        personData = Repository.CreatePerson(personData);
 
         ProfileData profileData = new ProfileData
         {

@@ -160,6 +160,25 @@ public class EncryptedProfileRepository : IProfileRepository
     }
 
     /// <inheritdoc />
+    public PersonData CreatePerson(PersonData personData)
+    {
+        ArgumentNullException.ThrowIfNull(personData);
+        ArgumentException.ThrowIfNullOrWhiteSpace(personData.Handle, nameof(personData));
+        lock (AccountIdSync)
+        {
+            // Strict, under the same lock as the write: a row for the handle that can't be read refuses the create rather
+            // than counting as free, so registration never writes over a stored person or inherits their id.
+            if (FindPersonByHandleStrictly(personData.Handle) != null)
+            {
+                throw new PersonHandleTakenException(personData.Handle);
+            }
+
+            personData.AccountId = NewUnusedAccountId();
+            return Repository.Create(personData);
+        }
+    }
+
+    /// <inheritdoc />
     public string? EnsureAccountId(string handle)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
@@ -470,11 +489,19 @@ public class EncryptedProfileRepository : IProfileRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
 
-        // Memberships first, while the person row still marks whose they are.
-        DeleteAll(MembershipsOf(handle));
         lock (AccountIdSync)
         {
-            List<PersonData> people = Repository.Query<PersonData>(p => p.Handle == handle).ToList();
+            // Read each of the handle's rows strictly before deleting anything, so an id that can't be read throws here
+            // rather than being deleted unretired. Only this handle's rows are read strictly, so a damaged row elsewhere
+            // doesn't stop a delete.
+            List<PersonData> people = Repository.Query<PersonData>(p => p.Handle == handle)
+                .Select(person => Repository.RetrieveStrict<PersonData>(person.Uuid))
+                .Where(person => person != null && person.Handle == handle)
+                .Select(person => person!)
+                .ToList();
+
+            // Memberships next, while the person row still marks whose they are.
+            DeleteAll(MembershipsOf(handle));
             HashSet<string> retired = Repository.RetrieveAll<RetiredAccountIdData>().Select(r => r.AccountId).ToHashSet(StringComparer.Ordinal);
             DateTime retiredUtc = DateTime.UtcNow;
             foreach (PersonData person in people)
