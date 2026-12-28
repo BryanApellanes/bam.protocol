@@ -331,7 +331,7 @@ def write_all():
          description([dict(current['operations'][0], operationIdentifier='Bam.Sample.AdminService+Echo, Bam.Sample')]
                      + current['operations'][1:], 'Execute')),
         ('an operation named __proto__', 'bam.js refuses names such as then, constructor and __proto__ (design: '
-         'Deferred to the stories). Only bam.js must refuse it; the other languages accept it.', 'identifier',
+         'Deferred to the stories); bam.py refuses it too, as it refuses any leading underscore.', 'identifier',
          description(current['operations'] + [dict(current['operations'][0], name='__proto__',
                                                     operationIdentifier='Bam.Sample.SampleService+__proto__, Bam.Sample')],
                      'Execute')),
@@ -353,9 +353,12 @@ def write_all():
         # The object is left out to keep the file small; each differs from "served" only as why says.
         del entry['description']
         entry['reason'] = reason
-        # Who must refuse it. The reserved JavaScript names are bam.js's only: bam.py and the C# emitter apply their own
-        # IdentifierPolicy, which these names pass.
-        entry['languages'] = ['js'] if reason == 'identifier' else ['cs', 'js', 'py']
+        # Who must refuse it. then and constructor are bam.js's only; __proto__ is also refused by bam.py, which refuses
+        # any name with a leading underscore. A language not listed may still refuse under its own identifier rule.
+        if reason != 'identifier':
+            entry['languages'] = ['cs', 'js', 'py']
+        else:
+            entry['languages'] = ['js', 'py'] if name.endswith('__proto__') else ['js']
         body = body_of(document)
         # Signed like a good one, so only the description check refuses it, never the statement.
         entry['statement'] = header_value(statement_text(AUDIENCE, SERVICE, 'json', 'Execute', entry['sha256'],
@@ -394,6 +397,8 @@ def write_all():
                '// it was made from, so its two hashes differ.\n'
                'export const service = "SampleService";\n').encode('utf-8')
     js_hash = sha256_hex(js_body)
+    js_body_older = ('// Illustrative bytes only: not emitter output. An older source made from the same description.\n'
+                     'export const service = "SampleService";\n').encode('utf-8')
     expected = {'audience': AUDIENCE, 'service': SERVICE, 'language': 'json'}
     pins = [HOST.fingerprint()]
     BODIES.clear()
@@ -559,7 +564,25 @@ def write_all():
         ('an equal time with another body is accepted', '"Not older than" accepts an equal time: two copies of a host '
          'may sign different bodies in one second.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),
-          step(NOW, NOW, older_body, 'previous', 'accepted')]),
+          step(NOW, NOW, older_body, 'previous', 'accepted'),
+          step(NOW - 10, NOW, older_body, 'previous', 'accepted')]),
+        ('the same body again raises the time', 'Accepting the same body at a newer time raises the remembered time. '
+         'A client that returns early on "same body" keeps NOW and accepts the replay of previous at NOW + 30. '
+         'Check 6.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW + 60, NOW + 60, current_body, 'served', 'accepted'),
+          step(NOW + 30, NOW + 60, older_body, 'previous', 'refused', 'older')]),
+        ('check 6 applies to source files, by body hash', 'language js: source B at NOW, then another source A made '
+         'from the same description at NOW - 10. Both name the served description\'s hash, so a client that compares '
+         'description hashes, or applies check 6 to json only, accepts A.',
+         [step(NOW, NOW, js_body, 'illustrative js source', 'accepted', language='js'),
+          step(NOW - 10, NOW, js_body_older, 'illustrative js source, older', 'refused', 'older', language='js')]),
+        ('a change of list is compared within one audience, service and language', 'Execute json at NOW, then Read '
+         'js at NOW + 10 (another language: no change reported), then Read json at NOW + 20 (a change from Execute). '
+         'A client with one last list for everything reports the wrong change at each step.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW + 10, NOW + 10, js_body, 'illustrative js source', 'accepted', language='js', list_name='Read'),
+          step(NOW + 20, NOW + 20, older_body, 'previous', 'accepted', list_name='Read')]),
         ('times are remembered per language', 'json and js are kept apart: an older js statement is judged against '
          'js only.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),
