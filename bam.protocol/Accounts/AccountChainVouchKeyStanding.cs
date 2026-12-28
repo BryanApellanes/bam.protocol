@@ -12,6 +12,16 @@ namespace Bam.Protocol.Accounts;
 /// compromised key's vouch counts only with a trusted receipt from before the key stopped) is bam.protocol#335.
 /// Until then <see cref="CountsAsync"/> throws, so no vouch is accepted through this type.
 /// </para>
+/// <para>
+/// The implementation must also hold to these:
+/// <list type="bullet">
+/// <item>A key that has only been requested, added to the chain but not finished, doesn't count.</item>
+/// <item>Subject to the request-only mark, still pending: a device key marked request-only never counts for a vouch,
+/// because a vouch is content signed as the person.</item>
+/// <item>It fails closed. When it can't answer (the chain is unknown, or the repository can't be reached), the key
+/// doesn't count; it never defaults to counting.</item>
+/// </list>
+/// </para>
 /// </summary>
 public sealed class AccountChainVouchKeyStanding : IVouchKeyStanding
 {
