@@ -17,12 +17,22 @@ namespace Bam.Protocol.Tests;
 /// </remarks>
 internal static class TestServerPorts
 {
-    /// <summary>Sets <paramref name="options"/> to a free HTTP port, a free TCP port and a free UDP port.</summary>
+    /// <summary>
+    /// Sets <paramref name="options"/> to a free HTTP port, a free TCP port and a free UDP port, with TCP and UDP bound to
+    /// loopback.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="BamServerOptions"/> defaults TCP and UDP to <see cref="IPAddress.Any"/>, which a real server needs. A test
+    /// server listening on 0.0.0.0 makes Windows Defender Firewall prompt for every new test exe path (each build and each
+    /// worktree), so test servers bind loopback instead (bam.protocol#364). HTTP already binds localhost.
+    /// </remarks>
     /// <param name="options">The server options.</param>
     /// <returns>The same options, for chaining.</returns>
     public static BamServerOptions UseFreePorts(this BamServerOptions options)
     {
         options.UseNameBasedPort = false;
+        options.TcpIPAddress = IPAddress.Loopback;
+        options.UdpIPAddress = IPAddress.Loopback;
         // Hold all three probe sockets open together so the OS can't hand the same port out twice.
         TcpListener httpProbe = new TcpListener(IPAddress.Loopback, 0);
         TcpListener tcpProbe = new TcpListener(IPAddress.Loopback, 0);
@@ -46,12 +56,18 @@ internal static class TestServerPorts
         return options;
     }
 
-    /// <summary>Sets <paramref name="builder"/> to a free HTTP port, a free TCP port and a free UDP port.</summary>
+    /// <summary>
+    /// Sets <paramref name="builder"/> to a free HTTP port, a free TCP port and a free UDP port, with TCP and UDP bound to
+    /// loopback (bam.protocol#364).
+    /// </summary>
     /// <param name="builder">The server builder.</param>
     /// <returns>The same builder, for chaining.</returns>
     public static BamServerBuilder UseFreePorts(this BamServerBuilder builder)
     {
         BamServerOptions free = new BamServerOptions().UseFreePorts();
-        return builder.UseNameBasedPort(false).HttpPort(free.HttpPort).TcpPort(free.TcpPort).UdpPort(free.UdpPort);
+        return builder.UseNameBasedPort(false)
+            .TcpIPAddress(IPAddress.Loopback.ToString())
+            .UdpIPAddress(IPAddress.Loopback.ToString())
+            .HttpPort(free.HttpPort).TcpPort(free.TcpPort).UdpPort(free.UdpPort);
     }
 }
