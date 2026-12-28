@@ -15,7 +15,8 @@ public abstract record TenantOccupancyResult
     public abstract bool MayHoldPeople { get; }
 
     /// <summary>
-    /// The tenant holds no members, admins, operators or pending acceptances.
+    /// The tenant holds no members, admins, operators or pending acceptances. An invitation nobody has accepted isn't
+    /// counted, because undo revokes it, so a tenant whose only people are open invitations is empty.
     /// </summary>
     public sealed record Empty : TenantOccupancyResult
     {
@@ -29,8 +30,8 @@ public abstract record TenantOccupancyResult
     /// <param name="Members">How many members it holds.</param>
     /// <param name="Admins">How many admins it holds.</param>
     /// <param name="Operators">How many operators it holds.</param>
-    /// <param name="PendingAcceptances">How many acceptances are pending: people invited who haven't yet accepted or
-    /// been turned away.</param>
+    /// <param name="PendingAcceptances">How many acceptances are pending: people who accepted an invitation and are
+    /// waiting for the owner's signature. An invitation nobody has accepted isn't counted, and undo revokes it.</param>
     public sealed record HoldsPeople(int Members, int Admins, int Operators, int PendingAcceptances) : TenantOccupancyResult
     {
         /// <inheritdoc />

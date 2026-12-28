@@ -73,6 +73,32 @@ public class TenantIdsShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void WriteTheCurrentUnixMillisecondsMostSignificantFirst()
+    {
+        When.A<TenantIdsShould>("reads the clock, makes a tenant id, reads the clock again and decodes the id's first 10 characters as 48 bits of Unix milliseconds, most significant first (bam.protocol#356)", () => this, _ =>
+        {
+            long before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string id = TenantIds.New();
+            long after = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long decoded = 0;
+            foreach (char c in id.Substring(0, 10))
+            {
+                decoded = (decoded << 5) | (long)TenantIds.Alphabet.IndexOf(c);
+            }
+
+            return new TimeOutcome(id, before, decoded, after);
+        })
+        .TheTest
+        .ShouldPass<TimeOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the time part of {outcome.Id} ({outcome.Decoded}) is no earlier than the clock read before New() ({outcome.Before})", outcome.Decoded >= outcome.Before);
+            because.ItsTrue($"the time part of {outcome.Id} ({outcome.Decoded}) is no later than the clock read after New() ({outcome.After})", outcome.Decoded <= outcome.After);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseMalformedIds()
     {
         When.A<TenantIdsShould>("checks uppercase, too short, too long, each of i, l, o and u, a first character of 8 or higher, null and empty (bam.protocol#356)", () => this, _ =>
@@ -158,6 +184,8 @@ public class TenantIdsShould : UnitTestMenuContainer
     private sealed record NewOutcome(int Invalid, int WrongLength, int NotLowercase, int Distinct);
 
     private sealed record SortOutcome(string Earlier, string Later);
+
+    private sealed record TimeOutcome(string Id, long Before, long Decoded, long After);
 
     private sealed record RefusedOutcome(List<string> Accepted);
 
