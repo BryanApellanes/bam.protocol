@@ -9,8 +9,63 @@ public interface IProfileRepository
     ProfileData FindProfileByHandle(string handle);
     ProfileData FindProfileByPersonHandle(string personHandle);
 
+    /// <summary>
+    /// Saves a person. The repository owns <see cref="PersonData.AccountId"/> (bam.protocol#355): a person saved for the
+    /// first time gets a new account id, one no live or deleted person has had; a person already stored keeps the id
+    /// stored for them, whatever <paramref name="personData"/> carries. A stored person with no id yet gets one here.
+    /// <para>
+    /// A stored person is recognized by handle, so a rename isn't supported: saving a person under a changed handle
+    /// stores a second person with a new id and leaves the first. The save writes every field: a field the caller leaves
+    /// null, such as <see cref="PersonData.Email"/>, clears the stored value. When a handle has more than one stored row,
+    /// the one <see cref="FindPersonByHandle"/> chooses is the one written over.
+    /// </para>
+    /// </summary>
+    /// <param name="personData">The person to save.</param>
+    /// <returns>The saved person, carrying its account id.</returns>
     PersonData SavePerson(PersonData personData);
+
+    /// <summary>
+    /// Stores a new person, giving them a new account id, and never writes over a stored one: registration's save
+    /// (bam.protocol#355). The lookup for the handle and the write are made together, under the lock that guards account
+    /// ids, and the lookup is strict, so a stored row for the handle that can't be read refuses the create instead of
+    /// counting as a free handle. <see cref="SavePerson"/> stays the path for updating a stored person.
+    /// </summary>
+    /// <param name="personData">The person to store. Its handle is required.</param>
+    /// <returns>The stored person, carrying its new account id.</returns>
+    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    /// <exception cref="PersonHandleTakenException">A person with the handle is already stored.</exception>
+    /// <remarks>
+    /// When a stored person row can't be read, the encrypted store throws <c>UnreadableObjectDataException</c>, and
+    /// <c>ObjectDataWriteException</c> when the write fails; nothing is stored in either case.
+    /// </remarks>
+    PersonData CreatePerson(PersonData personData);
+
+    /// <summary>
+    /// Finds the person with a handle. One row per handle is expected, but a store can hold more (a row written before
+    /// saves overwrote, or two processes signing up one handle). The choice among them never depends on the order the
+    /// store lists rows in: a row that has an account id first, then the earliest <c>Created</c>, then the lowest
+    /// <c>Uuid</c> by ordinal comparison. <see cref="SavePerson"/> and <see cref="EnsureAccountId"/> choose the same row.
+    /// </summary>
+    /// <param name="handle">The person's handle.</param>
+    /// <returns>The chosen person, or null when no person has the handle.</returns>
     PersonData FindPersonByHandle(string handle);
+
+    /// <summary>
+    /// Returns a person's account id, assigning one first when the person has none, as a person saved before account
+    /// ids existed doesn't (bam.protocol#355). The id is assigned once: concurrent calls for one person all return the
+    /// same id, and later calls return it unchanged.
+    /// </summary>
+    /// <param name="handle">The person's handle.</param>
+    /// <returns>The person's account id, or null when no person has the handle; an account with no person record has no
+    /// account id.</returns>
+    /// <exception cref="ArgumentException">The handle is null, empty or whitespace.</exception>
+    /// <remarks>
+    /// An implementation must fail closed: when the stored person, or the id stored for them, can't be read, or when
+    /// storing a new id fails, it throws (the encrypted store throws <c>UnreadableObjectDataException</c> or
+    /// <c>ObjectDataWriteException</c>) rather than return null or an id that isn't stored. <see cref="SavePerson"/>
+    /// refuses an unreadable stored person the same way.
+    /// </remarks>
+    string? EnsureAccountId(string handle);
 
     DeviceData SaveDevice(DeviceData deviceData);
     DeviceData FindDeviceByHandle(string handle);
@@ -142,7 +197,10 @@ public interface IProfileRepository
 
     /// <summary>
     /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
-    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>.
+    /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>. The person's account id is retired, kept with only a
+    /// date, so it is never assigned again (bam.protocol#355). Each of the handle's person rows is read strictly first, so
+    /// when a stored id can't be read, a listed row can't be found by a strict read, or retiring an id fails, it throws
+    /// before deleting anything that holds the id.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>

@@ -112,14 +112,153 @@ public class EncryptedProfileRepository : IProfileRepository
         return Repository.Query<ProfileData>(p => p.PersonHandle == personHandle).FirstOrDefault()!;
     }
 
+    // Account ids (bam.protocol#355) are read, assigned and retired under this process-wide lock, so two saves or two
+    // first assignments for one person can't give them two ids. Cross-process exclusion is a store-level concern, as
+    // for key sets (bam.protocol#12).
+    private static readonly object AccountIdSync = new object();
+
+    /// <summary>
+    /// Saves a person, keeping the account id stored for them or, for a person stored without one or saved for the
+    /// first time, assigning a new one (bam.protocol#355). Whatever <see cref="PersonData.AccountId"/> the caller set is
+    /// replaced.
+    /// <para>
+    /// A stored person is recognized by handle, so a rename isn't supported: a changed handle stores a second person
+    /// with a new id. The stored row is written over field by field, so a field the caller leaves null, such as
+    /// <see cref="PersonData.Email"/>, clears the stored value. With more than one row for the handle, the row
+    /// <see cref="FindPersonByHandle"/> chooses is the one written over.
+    /// </para>
+    /// <para>
+    /// The stored person is looked up with a strict read, so a person row that can't be read in full is refused rather
+    /// than taken for no person, or for a person with no id; and a failed write throws rather than return an id that
+    /// wasn't stored (bam.data.objects#11, #39).
+    /// </para>
+    /// </summary>
+    /// <exception cref="UnreadableObjectDataException">A stored person row can't be read in full; nothing is written.</exception>
+    /// <exception cref="ObjectDataWriteException">The write didn't complete.</exception>
     public PersonData SavePerson(PersonData personData)
     {
-        return Repository.Create(personData);
+        ArgumentNullException.ThrowIfNull(personData);
+        lock (AccountIdSync)
+        {
+            PersonData? stored = string.IsNullOrEmpty(personData.Handle) ? null : FindPersonByHandleStrictly(personData.Handle);
+            if (stored == null)
+            {
+                personData.AccountId = NewUnusedAccountId();
+                return Repository.Create(personData);
+            }
+
+            // Write over the stored row, not beside it: carry its identity and audit state, as SaveByKey does.
+            personData.Uuid = stored.Uuid;
+            personData.Cuid = stored.Cuid;
+            personData.Id = stored.Id;
+            personData.Created = stored.Created;
+            personData.CreatedBy = stored.CreatedBy;
+            personData.Deleted = stored.Deleted;
+            personData.AccountId = string.IsNullOrEmpty(stored.AccountId) ? NewUnusedAccountId() : stored.AccountId;
+            return Repository.Update(personData);
+        }
     }
 
+    /// <inheritdoc />
+    public PersonData CreatePerson(PersonData personData)
+    {
+        ArgumentNullException.ThrowIfNull(personData);
+        ArgumentException.ThrowIfNullOrWhiteSpace(personData.Handle, nameof(personData));
+        lock (AccountIdSync)
+        {
+            // Strict, under the same lock as the write: a row for the handle that can't be read refuses the create rather
+            // than counting as free, so registration never writes over a stored person or inherits their id.
+            if (FindPersonByHandleStrictly(personData.Handle) != null)
+            {
+                throw new PersonHandleTakenException(personData.Handle);
+            }
+
+            personData.AccountId = NewUnusedAccountId();
+            return Repository.Create(personData);
+        }
+    }
+
+    /// <inheritdoc />
+    public string? EnsureAccountId(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+
+        // An id once stored doesn't change, and the chosen row prefers one with an id, so an id seen here is the one the
+        // locked path would return. Only a person with no id yet takes the lock.
+        string? existing = FindPersonByHandle(handle)?.AccountId;
+        if (!string.IsNullOrEmpty(existing))
+        {
+            return existing;
+        }
+
+        lock (AccountIdSync)
+        {
+            // Strict, so a stored id that can't be read is refused, not replaced by a new one (bam.data.objects#39); and
+            // Update throws when the write fails, so an id is returned only once it's stored (bam.data.objects#11).
+            PersonData? person = FindPersonByHandleStrictly(handle);
+            if (person == null)
+            {
+                return null;
+            }
+            if (!string.IsNullOrEmpty(person.AccountId))
+            {
+                return person.AccountId;
+            }
+
+            person.AccountId = NewUnusedAccountId();
+            Repository.Update(person);
+            return person.AccountId;
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets what makes candidate account ids; <see cref="AccountIds.New"/> unless a test replaces it to force a
+    /// clash with a live or retired id.
+    /// </summary>
+    internal Func<string> AccountIdSource { get; set; } = AccountIds.New;
+
+    // A new id that no live person holds and no deleted person held. With 128 random bits a clash is not expected;
+    // the check makes "never reused" hold even so.
+    private string NewUnusedAccountId()
+    {
+        HashSet<string> retired = Repository.RetrieveAll<RetiredAccountIdData>().Select(r => r.AccountId).ToHashSet(StringComparer.Ordinal);
+        while (true)
+        {
+            string candidate = AccountIdSource();
+            if (!retired.Contains(candidate) && !Repository.Query<PersonData>(p => p.AccountId == candidate).Any())
+            {
+                return candidate;
+            }
+        }
+    }
+
+    /// <inheritdoc />
     public PersonData FindPersonByHandle(string handle)
     {
-        return Repository.Query<PersonData>(p => p.Handle == handle).FirstOrDefault()!;
+        return ChoosePerson(Repository.Query<PersonData>(p => p.Handle == handle))!;
+    }
+
+    // The same choice as FindPersonByHandle over a strict scan, which throws when any stored person can't be read in
+    // full (bam.data.objects#39) instead of leaving it out or returning its unreadable property as null. A row that
+    // can't be read can't be told apart from one with this handle, so one damaged person row refuses every save and
+    // every first assignment until it's repaired: it fails closed, never with a second id.
+    private PersonData? FindPersonByHandleStrictly(string handle)
+    {
+        return ChoosePerson(Repository.QueryStrict<PersonData>(p => p.Handle == handle));
+    }
+
+    /// <summary>
+    /// Chooses one row from a handle's person rows without regard to the order the store lists them in, which comes from
+    /// the file system and promises none: a row that has an account id first, so a handle's id never changes once one of
+    /// its rows holds it, then the earliest <c>Created</c>, then the lowest <c>Uuid</c> by ordinal comparison.
+    /// </summary>
+    internal static PersonData? ChoosePerson(IEnumerable<PersonData> rows)
+    {
+        return rows
+            .OrderBy(person => string.IsNullOrEmpty(person.AccountId) ? 1 : 0)
+            .ThenBy(person => person.Created ?? DateTime.MaxValue)
+            .ThenBy(person => person.Uuid, StringComparer.Ordinal)
+            .FirstOrDefault();
     }
 
     public DeviceData SaveDevice(DeviceData deviceData)
@@ -350,9 +489,40 @@ public class EncryptedProfileRepository : IProfileRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
 
-        // Memberships first, while the person row still marks whose they are.
-        DeleteAll(MembershipsOf(handle));
-        return DeleteAll(Repository.Query<PersonData>(p => p.Handle == handle));
+        lock (AccountIdSync)
+        {
+            // Read each of the handle's rows strictly before deleting anything, so an id that can't be read throws here
+            // rather than being deleted unretired. Only this handle's rows are read strictly, so a damaged row elsewhere
+            // doesn't stop a delete.
+            List<PersonData> people = new List<PersonData>();
+            foreach (PersonData listed in Repository.Query<PersonData>(p => p.Handle == handle))
+            {
+                // A row the scan lists but the strict read can't find (its uuid index entry is missing, as a crash
+                // between the two index writes leaves it) refuses the delete, rather than being skipped while its row
+                // and id stay behind a result of 0.
+                PersonData? person = Repository.RetrieveStrict<PersonData>(listed.Uuid);
+                if (person == null || person.Handle != handle)
+                {
+                    throw new UnreadableObjectDataException(new ObjectDataKey<PersonData>(), null,
+                        $"a person row listed for the handle (uuid {listed.Uuid}) isn't found by a strict read of its uuid; nothing was deleted.");
+                }
+                people.Add(person);
+            }
+
+            // Memberships next, while the person row still marks whose they are.
+            DeleteAll(MembershipsOf(handle));
+            HashSet<string> retired = Repository.RetrieveAll<RetiredAccountIdData>().Select(r => r.AccountId).ToHashSet(StringComparer.Ordinal);
+            DateTime retiredUtc = DateTime.UtcNow;
+            foreach (PersonData person in people)
+            {
+                // Retire before deleting, so a failure part-way never frees an id that a deleted row held.
+                if (!string.IsNullOrEmpty(person.AccountId) && retired.Add(person.AccountId))
+                {
+                    Repository.Create(new RetiredAccountIdData { AccountId = person.AccountId, RetiredUtc = retiredUtc });
+                }
+            }
+            return DeleteAll(people);
+        }
     }
 
     /// <inheritdoc />
