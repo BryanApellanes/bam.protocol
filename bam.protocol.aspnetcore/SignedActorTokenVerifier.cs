@@ -67,12 +67,12 @@ public sealed class SignedActorTokenVerifier : IActorTokenVerifier
         PublicKeySetData? keySet = _keySets.ResolveByHandle(token.ActorHandle);
         if (keySet is null)
         {
-            return ActorTokenVerification.Failed($"No active key set is registered for handle '{token.ActorHandle}'.");
+            return ActorTokenVerification.Failed($"No active key set is registered for handle '{LogText.Escape(token.ActorHandle)}'.");
         }
 
         if (string.IsNullOrWhiteSpace(keySet.PublicEccKey))
         {
-            return ActorTokenVerification.Failed($"Key set '{keySet.KeySetHandle}' carries no ECC public key.");
+            return ActorTokenVerification.Failed($"Key set '{LogText.Escape(keySet.KeySetHandle)}' carries no ECC public key.");
         }
 
         bool signatureValid;
