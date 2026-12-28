@@ -48,9 +48,11 @@ public enum NameClaimRefusal
     /// <summary>The claim is held by a different onboarding undo than the one named.</summary>
     WrongUndo,
 
-    /// <summary>The TenantId is malformed (not a lowercase 26-character ULID), or is already used by another holder,
-    /// past or present, of this name or any other: including the holder of this name before it was released or
-    /// reclaimed. The only sharing allowed is between an organization and its own brands.</summary>
+    /// <summary>The TenantId is malformed (<see cref="TenantIds.IsValid"/> is false for it: not a lowercase
+    /// 26-character ULID), or is already used by another holder, past or present, of this name or any other: including
+    /// the holder of this name before it was released or reclaimed. The only sharing allowed is between an
+    /// organization and its own brands. The store that implements <see cref="INameClaims"/> applies
+    /// <see cref="TenantIds.IsValid"/>.</summary>
     InvalidTenantId,
 
     /// <summary>The claim has marks that the operation doesn't allow.</summary>
