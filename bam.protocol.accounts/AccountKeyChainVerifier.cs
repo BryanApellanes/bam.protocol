@@ -48,7 +48,8 @@ public sealed class AccountKeyChain
 /// applies the operation's rules. For a recovery passkey: <see cref="AccountKeyPasskeyCheck"/> checks the WebAuthn
 /// assertion against the listed recovery and the level's <see cref="IRelyingPartyPolicy"/>, and
 /// <see cref="AccountKeyPasskeyFolder"/> applies what a passkey may do. Genesis must name the level the host expects
-/// (<see cref="AccountKeyChainOptions.ExpectedLevel"/>, bam.protocol#235). Bad input never throws: everything about the
+/// (<see cref="AccountKeyChainOptions.ExpectedLevel"/>, bam.protocol#235), and every entry that lists a device carries
+/// both its keys' consent (<see cref="AddedKeyConsent"/>, bam.protocol#374), checked right after the entry's place. Bad input never throws: everything about the
 /// chain comes back in the result.
 /// <para>
 /// Delayed entries (a passkey-signed <c>add-device</c>, and <c>reset-devices</c>) are refused with
@@ -150,6 +151,14 @@ public sealed class AccountKeyChainVerifier
                 return refused;
             }
 
+            // An entry that lists a device carries both its keys' consent, whoever signed the entry (bam.protocol#374).
+            // It runs before the signer's checks, so a reset-devices without consent is refused for that already.
+            AccountKeyRuleBreak? withoutConsent = CheckConsent(entry, state?.Level ?? _options.ExpectedLevel);
+            if (withoutConsent is not null)
+            {
+                return Refuse(withoutConsent.Code, position, withoutConsent.Message);
+            }
+
             if (entry.Signer.IsPasskey)
             {
                 if (state is null)
@@ -213,6 +222,16 @@ public sealed class AccountKeyChainVerifier
 
         return new AccountKeyVerification.Verified(state!);
     }
+
+    /// <summary>
+    /// Checks the consent of an entry that lists a device (<c>genesis</c>, <c>add-device</c>, <c>reset-devices</c>;
+    /// bam.protocol#374): both listed keys signed the <see cref="AddedKeyConsent.Tag"/> payload for this chain, level,
+    /// keys, protection and the entry's nonce. Other entries pass.
+    /// </summary>
+    /// <param name="entry">The entry.</param>
+    /// <param name="level">The chain's level.</param>
+    /// <returns>Null when the consent holds or the entry lists no device, else the rule it breaks.</returns>
+    internal AccountKeyRuleBreak? CheckConsent(AccountKeyEntry entry, ProcessModes level) => AddedKeyConsentCheck.Check(entry, level, _signatures);
 
     private static AccountKeyVerification.Refused? CheckPlace(AccountKeyEntry entry, int position, string prev, AccountKeyState? state, ProcessModes expectedLevel)
     {

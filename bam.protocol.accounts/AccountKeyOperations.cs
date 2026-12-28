@@ -89,7 +89,9 @@ public abstract record AccountKeyOperation
 /// <param name="Device">The device key.</param>
 /// <param name="Level">The level the chain belongs to (<c>dev</c>, <c>test</c> or <c>prod</c>; bam.protocol#235). Only
 /// genesis carries it; every later entry inherits it through the hash links, and nothing changes it.</param>
-public sealed record GenesisOperation(AccountDeviceKey Device, ProcessModes Level) : AccountKeyOperation
+/// <param name="Consent">The listed device key's and request key's consent to join this chain at this level
+/// (bam.protocol#374), or null for none, which a verifier refuses as <see cref="AccountKeyRefusal.AddedKeyDidNotConsent"/>.</param>
+public sealed record GenesisOperation(AccountDeviceKey Device, ProcessModes Level, AddedKeyConsent? Consent) : AccountKeyOperation
 {
     /// <inheritdoc />
     public override AccountKeyOp Op => AccountKeyOp.Genesis;
@@ -97,7 +99,9 @@ public sealed record GenesisOperation(AccountDeviceKey Device, ProcessModes Leve
 
 /// <summary><c>add-device</c>: another device key.</summary>
 /// <param name="Device">The device key.</param>
-public sealed record AddDeviceOperation(AccountDeviceKey Device) : AccountKeyOperation
+/// <param name="Consent">The listed device key's and request key's consent to join this chain at its level
+/// (bam.protocol#374), or null for none, which a verifier refuses as <see cref="AccountKeyRefusal.AddedKeyDidNotConsent"/>.</param>
+public sealed record AddDeviceOperation(AccountDeviceKey Device, AddedKeyConsent? Consent) : AccountKeyOperation
 {
     /// <inheritdoc />
     public override AccountKeyOp Op => AccountKeyOp.AddDevice;
@@ -163,7 +167,9 @@ public sealed record MarkCompromisedOperation(string Fingerprint, long Since) : 
 /// <summary><c>reset-devices</c>: replaces every device key with this one, naming the cancelled recovery.</summary>
 /// <param name="Device">The device key that replaces the others.</param>
 /// <param name="CancelledSeq">The seq of the cancelled recovery <c>add-device</c>.</param>
-public sealed record ResetDevicesOperation(AccountDeviceKey Device, long CancelledSeq) : AccountKeyOperation
+/// <param name="Consent">The listed device key's and request key's consent to join this chain at its level
+/// (bam.protocol#374), or null for none, which a verifier refuses as <see cref="AccountKeyRefusal.AddedKeyDidNotConsent"/>.</param>
+public sealed record ResetDevicesOperation(AccountDeviceKey Device, long CancelledSeq, AddedKeyConsent? Consent) : AccountKeyOperation
 {
     /// <inheritdoc />
     public override AccountKeyOp Op => AccountKeyOp.ResetDevices;

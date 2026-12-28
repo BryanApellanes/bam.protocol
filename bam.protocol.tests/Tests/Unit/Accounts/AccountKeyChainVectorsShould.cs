@@ -118,7 +118,7 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 19);
+                because.ItsTrue($"the file held its refused chains ({outcome.Count})", outcome.Count == 33);
                 because.ItsTrue($"each is refused with its code at its seq ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()
@@ -158,8 +158,53 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
             .TheTest
             .ShouldPass<ListOutcome>((because, outcome) =>
             {
-                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 26);
+                because.ItsTrue($"the file held its malformed vectors ({outcome.Count})", outcome.Count == 30);
                 because.ItsTrue($"none of them decodes ({outcome.Wrong})", outcome.Wrong.Length == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RebuildEachConsentPayloadAndCheckItsTwoSignatures()
+    {
+        When.A<AccountKeyChainVectorsShould>("rebuilds the BAM-ACCOUNT-JOIN-1 payload of each entry that lists a device, and verifies its two signatures",
+            () => this,
+            _ =>
+            {
+                using JsonDocument document = Load();
+                JsonElement root = document.RootElement;
+                ProcessModes level = AccountKeyEntryCodec.LevelFromName(root.GetProperty("level").GetString()!)!.Value;
+                string accountId = root.GetProperty("accountId").GetString()!;
+                Dictionary<long, JsonElement> chain = root.GetProperty("chain").EnumerateArray().ToDictionary(item => item.GetProperty("seq").GetInt64());
+                List<string> wrong = new List<string>();
+                int count = 0;
+                foreach (JsonElement item in root.GetProperty("consent").GetProperty("entries").EnumerateArray())
+                {
+                    count++;
+                    long seq = item.GetProperty("seq").GetInt64();
+                    AccountKeyEntry entry = AccountKeyEntryCodec.Decode(Encoding.UTF8.GetBytes(chain[seq].GetProperty("payloadText").GetString()!)).Value!;
+                    AccountDeviceKey device = entry.Operation is GenesisOperation genesis ? genesis.Device : ((AddDeviceOperation)entry.Operation).Device;
+                    AddedKeyConsent consent = (entry.Operation is GenesisOperation listedAtGenesis ? listedAtGenesis.Consent : ((AddDeviceOperation)entry.Operation).Consent)!;
+                    byte[] payload = AddedKeyConsent.Payload(level, accountId, device, consent.Nonce).Value!;
+                    bool samePayload = Encoding.UTF8.GetString(payload) == item.GetProperty("payloadText").GetString();
+                    bool sameSignatures = Base64Url(consent.DeviceSignature) == item.GetProperty("deviceSignatureBase64Url").GetString()
+                        && Base64Url(consent.RequestSignature) == item.GetProperty("requestSignatureBase64Url").GetString();
+                    bool verifies = VerifiesUnder(device.DeviceSpki, payload, consent.DeviceSignature) && VerifiesUnder(device.RequestSpki, payload, consent.RequestSignature);
+                    if (!samePayload || !sameSignatures || !verifies)
+                    {
+                        wrong.Add($"seq {seq}: payload {samePayload}, signatures {sameSignatures}, verifies {verifies}");
+                    }
+                }
+
+                return new ConsentVectorOutcome(root.GetProperty("consent").GetProperty("tag").GetString()!, count, string.Join(" | ", wrong));
+            })
+            .TheTest
+            .ShouldPass<ConsentVectorOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the payload tag is BAM-ACCOUNT-JOIN-1 ({outcome.Tag})", outcome.Tag == AddedKeyConsent.Tag);
+                because.ItsTrue($"the file held a consent for genesis and both add-device entries ({outcome.Count})", outcome.Count == 3);
+                because.ItsTrue($"each payload is rebuilt byte for byte, and both its signatures verify ({outcome.Wrong})", outcome.Wrong.Length == 0);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -414,6 +459,15 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
 
     private static JsonDocument Load() => JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "vectors", "account-key-chain.json")));
 
+    private static bool VerifiesUnder(byte[] spki, byte[] payload, byte[] derSignature)
+    {
+        using ECDsa key = ECDsa.Create();
+        key.ImportSubjectPublicKeyInfo(spki, out int _);
+        return AccountKeyDerSignature.IsCanonical(derSignature) && key.VerifyData(payload, derSignature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+    }
+
+    private static string Base64Url(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
     private static string? NullableString(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetString();
 
     private static long? NullableLong(JsonElement element) => element.ValueKind == JsonValueKind.Null ? null : element.GetInt64();
@@ -422,6 +476,8 @@ public class AccountKeyChainVectorsShould : UnitTestMenuContainer
         bool LevelMatches, bool DevicesMatch, bool LinksMatch, bool RecoveriesMatch, string StatusMismatches);
 
     private sealed record ListOutcome(int Count, string Wrong);
+
+    private sealed record ConsentVectorOutcome(string Tag, int Count, string Wrong);
 
     private sealed record WebAuthnOutcome(bool IsWebAuthn, string? RpId, bool SameBytes);
 

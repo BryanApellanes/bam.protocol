@@ -29,7 +29,7 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
                 using TestDevice phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
                 using TestRecoveryPasskey passkey = new TestRecoveryPasskey();
                 AccountChainBuilder builder = new AccountChainBuilder(laptop)
-                    .Add(new AddDeviceOperation(phone.Key), laptop)
+                    .Add(new AddDeviceOperation(phone.Key, null), laptop)
                     .Add(passkey.AddRecovery(), phone)
                     .AddPasskey(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Compromised, Since), passkey)
                     .AddPasskey(new MarkCompromisedOperation(phone.Fingerprint, Since - 3600), passkey)
@@ -74,7 +74,7 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
 
                 string Passkeyed(AccountKeyOperation operation, TestRecoveryPasskey signer, string? origin = null, byte flags = 0x05, byte[]? afterHeader = null)
                 {
-                    AccountChainBuilder builder = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key), laptop).Add(passkey.AddRecovery(), phone);
+                    AccountChainBuilder builder = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key, null), laptop).Add(passkey.AddRecovery(), phone);
                     return Describe(verifier.Verify(builder.AddPasskey(operation, signer, origin, flags, afterHeader).Chain));
                 }
 
@@ -83,15 +83,15 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
                 AccountChainBuilder lastDevice = new AccountChainBuilder(laptop)
                     .Add(passkey.AddRecovery(), laptop)
                     .AddPasskey(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey);
-                AccountKeyChain passkeyGenesis = new AccountKeyChain(new[] { passkey.Envelope(new AccountKeyEntry(laptop.Fingerprint, 0, string.Empty, new GenesisOperation(laptop.Key, ProcessModes.Dev), passkey.Signer)) });
+                AccountKeyChain passkeyGenesis = new AccountKeyChain(new[] { passkey.Envelope(new AccountKeyEntry(laptop.Fingerprint, 0, string.Empty, AccountChainBuilder.Consented(new GenesisOperation(laptop.Key, ProcessModes.Dev, null), laptop.Fingerprint, ProcessModes.Dev), passkey.Signer)) });
                 return new RefusalsOutcome(
                     Describe(verifier.Verify(lastDevice.Chain)),
                     Passkeyed(new LinkOperation(AccountChainBuilder.Tag("domain"), AccountChainBuilder.Tag("handle"), "link-nonce-0000000001"), passkey),
                     Passkeyed(new UnlinkOperation(AccountChainBuilder.Tag("domain")), passkey),
                     Passkeyed(passkey.RemoveRecovery(), passkey),
                     Passkeyed(other.AddRecovery(), passkey),
-                    Passkeyed(new AddDeviceOperation(tablet.Key), passkey),
-                    Passkeyed(new ResetDevicesOperation(tablet.Key, 1), passkey),
+                    Passkeyed(new AddDeviceOperation(tablet.Key, null), passkey),
+                    Passkeyed(new ResetDevicesOperation(tablet.Key, 1, null), passkey),
                     Passkeyed(new RemoveDeviceOperation(tablet.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey),
                     Passkeyed(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), other),
                     Passkeyed(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), passkey, origin: "https://www.whoiam.is"),
@@ -132,11 +132,11 @@ public class AccountKeyPasskeyEntriesShould : UnitTestMenuContainer
                 using TestRecoveryPasskey passkey = new TestRecoveryPasskey();
                 using ECDsa p384 = ECDsa.Create(ECCurve.NamedCurves.nistP384);
                 byte[] es384 = CborWriter.Encode(CoseKey.FromEcc(new EccPublicKey(PublicKeyFactory.CreateKey(p384.ExportSubjectPublicKeyInfo())), CoseAlgorithm.ES384).ToCbor());
-                AccountChainBuilder withBrowser = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key), laptop);
-                AccountChainBuilder listed = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key), laptop).Add(passkey.AddRecovery(), laptop);
+                AccountChainBuilder withBrowser = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key, null), laptop);
+                AccountChainBuilder listed = new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key, null), laptop).Add(passkey.AddRecovery(), laptop);
                 AccountChainBuilder hardwareBoth = new AccountChainBuilder(laptop).Add(passkey.AddRecovery(), laptop).Add(passkey.RemoveRecovery(), laptop);
                 return new RecoveryRulesOutcome(
-                    Describe(AccountChainBuilder.Verifier().Verify(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key), laptop).Add(passkey.AddRecovery(), browser).Chain)),
+                    Describe(AccountChainBuilder.Verifier().Verify(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key, null), laptop).Add(passkey.AddRecovery(), browser).Chain)),
                     Describe(AccountChainBuilder.Verifier().Verify(listed.Add(passkey.RemoveRecovery(), browser).Chain)),
                     Describe(AccountChainBuilder.Verifier().Verify(withBrowser.Add(new AddRecoveryOperation(passkey.RpTag, passkey.CredentialId, es384), laptop).Chain)),
                     Describe(AccountChainBuilder.Verifier().Verify(hardwareBoth.Chain)),

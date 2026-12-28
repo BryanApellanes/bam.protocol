@@ -618,8 +618,43 @@ ACCOUNT_TAG = 'BAM-ACCOUNT-KEY-1'
 ENVELOPE_MAGIC = b'BAMAKE1'
 
 
+JOIN_TAG = 'BAM-ACCOUNT-JOIN-1'
+CONSENT_OPS = ('genesis', 'add-device', 'reset-devices')
+# Every account key chain test key, by its SPKI in base64url, so an entry's consent can be signed by the keys it lists.
+ACCOUNT_KEYS = {}
+
+
 def account_key(name):
-    return Key(name, 'Account key chain test key.')
+    key = Key(name, 'Account key chain test key.')
+    ACCOUNT_KEYS[b64url(key.spki)] = key
+    return key
+
+
+def join_payload(level, chain_id, device_b64, request_b64, protection, nonce):
+    """The BAM-ACCOUNT-JOIN-1 payload both listed keys sign (bam.protocol#374): level, chain, device, request, protection
+    and nonce, one key:value line each after the tag, joined by a line feed with none at the end."""
+    lines = ['level:' + level, 'chain:' + chain_id, 'device:' + device_b64, 'request:' + request_b64,
+             'protection:' + protection, 'nonce:' + nonce]
+    return (JOIN_TAG + '\n' + '\n'.join(lines)).encode('utf-8')
+
+
+def consent_fields(level, chain_id, device_b64, request_b64, protection, nonce=None, device_key=None, request_key=None):
+    """The consent's three lines, signed by the keys listed (or by the keys given, to sign for something else)."""
+    nonce = nonce or b64url(hashlib.sha256(('account consent nonce ' + chain_id + ' ' + device_b64).encode()).digest()[:16])
+    payload = join_payload(level, chain_id, device_b64, request_b64, protection, nonce)
+    device_key = device_key or ACCOUNT_KEYS[device_b64]
+    request_key = request_key or ACCOUNT_KEYS[request_b64]
+    return [('nonce', nonce), ('devicesig', b64url(der(*low_s_sign(device_key.d, payload)))),
+            ('requestsig', b64url(der(*low_s_sign(request_key.d, payload))))]
+
+
+def with_consent(op, fields, chain_id, level='dev'):
+    """An entry's fields with its listed keys' consent appended, for an op that lists a device and carries no consent
+    lines yet; any other fields as they are. Genesis's own level wins over `level`."""
+    if op not in CONSENT_OPS or any(key == 'nonce' for key, _ in fields):
+        return list(fields)
+    values = dict(fields)
+    return list(fields) + consent_fields(values.get('level', level), chain_id, values['device'], values['request'], values['protection'])
 
 
 def account_payload(lines):
@@ -670,6 +705,7 @@ def account_key_chain():
         return [('device', b64url(device.spki)), ('request', b64url(request.spki)), ('name', name), ('protection', protection)]
 
     def entry(seq, prev, op, fields, signer, of_account=None):
+        fields = with_consent(op, fields, of_account or account)
         lines = ['account:' + (of_account or account), 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
         lines += [key + ':' + value for key, value in fields]
         lines.append('signer:' + signer.fingerprint())
@@ -714,6 +750,47 @@ def account_key_chain():
     padded_r = b'\x02' + bytes([len(minimal_r) + 1]) + b'\x00' + minimal_r
     s_part = der(twin_r, twin_s)[2 + len(der_integer(twin_r)):]
     non_minimal = envelope_der(chain[1]['payload'], bytes([0x30, len(padded_r) + len(s_part)]) + padded_r + s_part)
+
+    # The consent (bam.protocol#374): device b's add-device at seq 1, with a consent missing, half signed or signed by
+    # device b's two keys for something other than what the entry lists.
+    phone_fields = device_fields(device_b, request_b, 'Phone', 'strongbox')
+    phone_spki, phone_request_spki = b64url(device_b.spki), b64url(request_b.spki)
+    good_consent = dict(consent_fields(level, account, phone_spki, phone_request_spki, 'strongbox'))
+    no_consent = [('nonce', ''), ('devicesig', ''), ('requestsig', '')]
+
+    def signed_for(lvl=level, chain_id=account, device_b64=phone_spki, request_b64=phone_request_spki, protection='strongbox'):
+        return consent_fields(lvl, chain_id, device_b64, request_b64, protection, device_key=device_b, request_key=request_b)
+
+    consent_r, consent_s = low_s_sign(device_b.d, join_payload(level, account, phone_spki, phone_request_spki, 'strongbox', good_consent['nonce']))
+    other_nonce = b64url(hashlib.sha256(b'account consent other nonce').digest()[:16])
+
+    def adding_phone(consent):
+        return after(1, 'add-device', phone_fields + consent, device_a)
+
+    genesis_fields = device_fields(device_a, request_a, 'Laptop', 'hardware') + [('level', level)]
+    genesis_consent = dict(consent_fields(level, account, b64url(device_a.spki), b64url(request_a.spki), 'hardware'))
+    reset_fields = device_fields(device_x, request_x, 'Tablet', 'hardware') + [('cancelled', '1')]
+    consent_refused = [
+        ('add-device without consent', adding_phone(no_consent), 'AddedKeyDidNotConsent', 1),
+        ("add-device with only the device key's signature", adding_phone([('nonce', good_consent['nonce']), ('devicesig', good_consent['devicesig']), ('requestsig', '')]),
+         'AddedKeyDidNotConsent', 1),
+        ("add-device with only the request key's signature", adding_phone([('nonce', good_consent['nonce']), ('devicesig', ''), ('requestsig', good_consent['requestsig'])]),
+         'AddedKeyDidNotConsent', 1),
+        ('a consent signed for another chain id', adding_phone(signed_for(chain_id=device_x.fingerprint())), 'AddedKeyDidNotConsent', 1),
+        ('a consent signed for another level', adding_phone(signed_for(lvl='test')), 'AddedKeyDidNotConsent', 1),
+        ('a consent signed for another device key', adding_phone(signed_for(device_b64=b64url(device_x.spki))), 'AddedKeyDidNotConsent', 1),
+        ('a consent signed for another request key', adding_phone(signed_for(request_b64=b64url(request_x.spki))), 'AddedKeyDidNotConsent', 1),
+        ('a consent signed for another protection', adding_phone(signed_for(protection='hardware')), 'AddedKeyDidNotConsent', 1),
+        ("an entry nonce that is not the consent's", adding_phone([('nonce', other_nonce), ('devicesig', good_consent['devicesig']), ('requestsig', good_consent['requestsig'])]),
+         'AddedKeyDidNotConsent', 1),
+        ('the high-S twin of a consent signature', adding_phone([('nonce', good_consent['nonce']), ('devicesig', b64url(der(consent_r, N - consent_s))),
+                                                                ('requestsig', good_consent['requestsig'])]), 'NonCanonicalSignature', 1),
+        ('genesis without consent', [entry(0, '', 'genesis', genesis_fields + no_consent, device_a)['envelope']], 'AddedKeyDidNotConsent', 0),
+        ("genesis with only the device key's signature", [entry(0, '', 'genesis', genesis_fields + [('nonce', genesis_consent['nonce']), ('devicesig', genesis_consent['devicesig']),
+                                                                                                    ('requestsig', '')], device_a)['envelope']], 'AddedKeyDidNotConsent', 0),
+        ('reset-devices without consent, refused for it before part C', after(2, 'reset-devices', reset_fields + no_consent, device_b), 'AddedKeyDidNotConsent', 2),
+        ('reset-devices with consent, refused as not yet supported (bam.protocol#253)', after(2, 'reset-devices', reset_fields, device_b), 'NotYetSupported', 2),
+    ]
     refused = [
         ('a Software key signs add-device', after(5, 'add-device', device_fields(device_x, request_x, 'Tablet', 'hardware'), device_s),
          'SoftwareKeyCannotAddDevice', 5),
@@ -748,7 +825,7 @@ def account_key_chain():
          'WrongLevel', 0),
         ('a prod chain where a dev chain is expected', [entry(0, '', 'genesis', device_fields(device_a, request_a, 'Laptop', 'hardware') + [('level', 'prod')], device_a)['envelope']],
          'WrongLevel', 0),
-    ]
+    ] + consent_refused
 
     genesis_payload = chain[0]['payload'].decode()
     genesis_lines = genesis_payload.split('\n')
@@ -777,6 +854,11 @@ def account_key_chain():
         ('a level on add-device', chain[1]['payload'].decode().replace('\nprotection:strongbox\n', '\nprotection:strongbox\nlevel:dev\n')),
         ('a level before protection', genesis_payload.replace('\nprotection:hardware\nlevel:dev\n', '\nlevel:dev\nprotection:hardware\n')),
         ('a level written twice', genesis_payload.replace('\nlevel:dev\n', '\nlevel:dev\nlevel:dev\n')),
+        ('add-device without its consent lines', re.sub('\nnonce:[^\n]*\ndevicesig:[^\n]*\nrequestsig:[^\n]*\n', '\n', chain[1]['payload'].decode())),
+        ('consent lines out of order', re.sub('\n(nonce:[^\n]*)\n(devicesig:[^\n]*)\n', '\n\\2\n\\1\n', chain[1]['payload'].decode())),
+        ('a consent signature with base64 padding', chain[1]['payload'].decode().replace(
+            'devicesig:' + chain[1]['fields']['devicesig'], 'devicesig:' + chain[1]['fields']['devicesig'] + '=')),
+        ('a consent nonce shorter than 16 characters', chain[1]['payload'].decode().replace('nonce:' + chain[1]['fields']['nonce'], 'nonce:short')),
     ]
 
     genesis_envelope = chain[0]['envelope']
@@ -868,6 +950,17 @@ def account_key_chain():
         },
         'refusedChains': [{'name': name, 'envelopesBase64': [b64(e) for e in envelopes], 'refusal': code, 'seq': seq}
                           for name, envelopes, code, seq in refused],
+        'consent': {
+            'note': 'The consent of each entry above that lists a device (bam.protocol#374): the BAM-ACCOUNT-JOIN-1 payload a '
+                    'verifier rebuilds from the entry (the level genesis names, the account id as the chain id, the listed '
+                    'device and request keys, their protection, and the entry nonce), which the entry devicesig and '
+                    'requestsig sign with the listed device key and request key. Low-S strict DER, RFC 6979 nonces.',
+            'tag': JOIN_TAG,
+            'entries': [{'seq': e['seq'], 'op': e['op'], 'payloadText': join_payload(level, account, e['fields']['device'], e['fields']['request'],
+                                                                                    e['fields']['protection'], e['fields']['nonce']).decode(),
+                         'deviceSignatureBase64Url': e['fields']['devicesig'], 'requestSignatureBase64Url': e['fields']['requestsig']}
+                        for e in chain if e['op'] in CONSENT_OPS],
+        },
         'malformedPayloads': [{'name': name, 'payloadText': text} for name, text in malformed_payloads],
         'malformedEnvelopes': [{'name': name, 'envelopeBase64': b64(data)} for name, data in malformed_envelopes],
         'chainRef': {
@@ -928,6 +1021,7 @@ def account_key_chain_passkeys():
                 'envelope': envelope, 'hash': hashlib.sha256(envelope).hexdigest()}
 
     def device_entry(seq, prev, op, fields, signer):
+        fields = with_consent(op, fields, account)
         payload = payload_of(seq, prev, op, fields, signer.fingerprint())
         return made(seq, op, fields, signer.fingerprint(), payload, envelope_der(payload, der(*low_s_sign(signer.d, payload))))
 
@@ -941,6 +1035,7 @@ def account_key_chain_passkeys():
 
     def passkey_entry(seq, prev, op, fields, signer_line=passkey_signer, key=recovery, envelope_rp_id=rp_id, envelope_salt=salt,
                       client=None, authenticator=None, high_s=False, padded=False, der_envelope=False):
+        fields = with_consent(op, fields, account)
         payload = payload_of(seq, prev, op, fields, signer_line)
         cdj = client(payload) if client else client_data_json(payload)
         ad = authenticator if authenticator is not None else authenticator_data()
@@ -1115,6 +1210,7 @@ def account_key_chain_push():
         return [('rptag', p['rpTag']), ('credential', b64url(p['credential'])), ('cosekey', b64url(cose_ec2(p['key'])))]
 
     def payload_of(seq, prev, op, fields, signer_line, account_id=None):
+        fields = with_consent(op, fields, account_id or account)
         lines = ['account:' + (account_id or account), 'seq:' + str(seq), 'prev:' + prev, 'op:' + op]
         lines += [key + ':' + value for key, value in fields]
         lines.append('signer:' + signer_line)

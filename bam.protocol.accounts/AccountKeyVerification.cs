@@ -115,6 +115,11 @@ public enum AccountKeyRefusal
     /// <summary>A <c>settle</c> entry was signed by a device key, names a fork at or after its own seq, or discards the
     /// chain's own entry at the fork (D4, bam.protocol#252).</summary>
     BadSettle = 33,
+
+    /// <summary>A <c>genesis</c>, <c>add-device</c> or <c>reset-devices</c> lists a device whose keys didn't both consent to
+    /// join this chain at this level (bam.protocol#374): its consent is missing, lacks the device key's or the request key's
+    /// signature, or was signed for another chain id, level, key, protection or nonce than the entry lists.</summary>
+    AddedKeyDidNotConsent = 34,
 }
 
 /// <summary>

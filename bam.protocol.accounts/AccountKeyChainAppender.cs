@@ -117,6 +117,11 @@ public sealed class AccountKeyChainAppender
             return new AccountKeyAppendResult.Refused(AccountKeyRefusal.SignerNotCurrent, 0, "The genesis entry must be signed by the device key it lists.");
         }
         AccountKeyEntry entry = new AccountKeyEntry(genesis.Device.DeviceFingerprint, 0, string.Empty, genesis, AccountKeySigner.Device(genesis.Device.DeviceFingerprint));
+        AccountKeyRuleBreak? withoutConsent = _verifier.CheckConsent(entry, genesis.Level);
+        if (withoutConsent != null)
+        {
+            return new AccountKeyAppendResult.Refused(withoutConsent.Code, 0, withoutConsent.Message);
+        }
         return await SignAndVerifyAsync(new AccountKeyChain(Array.Empty<byte[]>()), entry, key, promptReason, cancellationToken).ConfigureAwait(false);
     }
 
@@ -163,6 +168,11 @@ public sealed class AccountKeyChainAppender
                 : new AccountKeyAppendResult.Refused(AccountKeyRefusal.SignerNotCurrent, seq, "This key isn't a current device key of the account.");
         }
         AccountKeyEntry entry = new AccountKeyEntry(state.AccountId, seq, chain.NextPrev, operation, AccountKeySigner.Device(signer.DeviceFingerprint));
+        AccountKeyRuleBreak? withoutConsent = _verifier.CheckConsent(entry, state.Level);
+        if (withoutConsent != null)
+        {
+            return new AccountKeyAppendResult.Refused(withoutConsent.Code, seq, withoutConsent.Message);
+        }
         // The state from this verification is used only for this check, so the folder may change it.
         AccountKeyRuleBreak? rule = AccountKeyFolder.Apply(state, entry, signer);
         if (rule != null)

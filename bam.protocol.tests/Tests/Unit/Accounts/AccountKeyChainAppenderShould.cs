@@ -19,12 +19,12 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             DeviceKeyInfo phone = store.Create("phone");
             using TestDevice laptop = new TestDevice("Laptop");
             AccountKeyChainAppender appender = new AccountKeyChainAppender(AccountChainBuilder.Verifier(), store);
-            AccountKeyAppendResult begun = appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), ProcessModes.Dev), phone.Id, "Start your account").GetAwaiter().GetResult();
+            AccountKeyAppendResult begun = appender.BeginAsync(Genesis(store, phone, DeviceKeyProtection.Hardware, ProcessModes.Dev), phone.Id, "Start your account").GetAwaiter().GetResult();
             int signsAfterBegin = store.Signs;
             AccountKeyAppendResult.Appended? started = begun as AccountKeyAppendResult.Appended;
             AccountKeyAppendResult added = started == null
                 ? begun
-                : appender.AppendAsync(started.Chain, new AddDeviceOperation(laptop.Key), phone.Id, "Add your laptop").GetAwaiter().GetResult();
+                : appender.AppendAsync(started.Chain, Adding(laptop, phone.Fingerprint), phone.Id, "Add your laptop").GetAwaiter().GetResult();
             AccountKeyAppendResult.Appended? appended = added as AccountKeyAppendResult.Appended;
             bool independentlyVerified = appended != null && AccountChainBuilder.Verifier().Verify(new AccountKeyChain(appended.Chain.Envelopes)) is AccountKeyVerification.Verified;
             return new AppendOutcome(Describe(begun), Describe(added), signsAfterBegin, store.Signs, store.Reasons, started?.State.AccountId == phone.Fingerprint,
@@ -63,8 +63,8 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
 
             // The phone is listed with the store's "request" key as its request key.
             AccountDeviceKey listed = new AccountDeviceKey(phone.PublicKeySpki, request.PublicKeySpki, "Phone", DeviceKeyProtection.Hardware);
-            AccountKeyChain chain = ((AccountKeyAppendResult.Appended)appender.BeginAsync(new GenesisOperation(listed, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()).Chain;
-            AccountKeyChain softChain = ((AccountKeyAppendResult.Appended)appender.BeginAsync(new GenesisOperation(Listed(soft, DeviceKeyProtection.Software), ProcessModes.Dev), soft.Id).GetAwaiter().GetResult()).Chain;
+            AccountKeyChain chain = ((AccountKeyAppendResult.Appended)appender.BeginAsync(new GenesisOperation(listed, ProcessModes.Dev, store.Consent(phone, request, listed, phone.Fingerprint, ProcessModes.Dev)), phone.Id).GetAwaiter().GetResult()).Chain;
+            AccountKeyChain softChain = ((AccountKeyAppendResult.Appended)appender.BeginAsync(Genesis(store, soft, DeviceKeyProtection.Software, ProcessModes.Dev), soft.Id).GetAwaiter().GetResult()).Chain;
             int before = store.Signs;
             List<byte[]> tampered = chain.Envelopes.ToList();
             tampered[0] = tampered[0].ToArray();
@@ -72,18 +72,21 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
 
             List<string> results = new List<string>
             {
-                Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), stranger.Id).GetAwaiter().GetResult()),
-                Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), request.Id).GetAwaiter().GetResult()),
-                Describe(appender.AppendAsync(softChain, new AddDeviceOperation(laptop.Key), soft.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), stranger.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), request.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(softChain, Adding(laptop, soft.Fingerprint), soft.Id).GetAwaiter().GetResult()),
                 Describe(appender.AppendAsync(chain, new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), phone.Id).GetAwaiter().GetResult()),
-                Describe(appender.AppendAsync(new AccountKeyChain(tampered), new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
-                Describe(appender.AppendAsync(new AccountKeyChain(Array.Empty<byte[]>()), new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
-                Describe(appender.AppendAsync(chain, new GenesisOperation(laptop.Key, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()),
-                Describe(appender.BeginAsync(new GenesisOperation(laptop.Key, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()),
-                Describe(appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), ProcessModes.Prod), phone.Id).GetAwaiter().GetResult()),
-                Describe(appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), (ProcessModes)99), phone.Id).GetAwaiter().GetResult()),
-                Describe(Limited(store, new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEntries = 1 }).AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
-                Describe(Limited(store, new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEnvelopeBytes = chain.Envelopes[0].Length }).AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(new AccountKeyChain(tampered), Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(new AccountKeyChain(Array.Empty<byte[]>()), Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(chain, new GenesisOperation(laptop.Key, ProcessModes.Dev, null), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.BeginAsync(new GenesisOperation(laptop.Key, ProcessModes.Dev, null), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.BeginAsync(Genesis(store, phone, DeviceKeyProtection.Hardware, ProcessModes.Prod), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.BeginAsync(Genesis(store, phone, DeviceKeyProtection.Hardware, (ProcessModes)99), phone.Id).GetAwaiter().GetResult()),
+                Describe(Limited(store, new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEntries = 1 }).AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()),
+                Describe(Limited(store, new AccountKeyChainOptions { ExpectedLevel = ProcessModes.Dev, MaximumEnvelopeBytes = chain.Envelopes[0].Length }).AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key, null), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.AppendAsync(chain, Adding(laptop, soft.Fingerprint), phone.Id).GetAwaiter().GetResult()),
+                Describe(appender.BeginAsync(new GenesisOperation(listed, ProcessModes.Dev, null), phone.Id).GetAwaiter().GetResult()),
             };
             return new RefusalOutcome(results, store.Signs - before);
         })
@@ -104,6 +107,9 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
                 "refused WrongLevel at 0",
                 "refused TooManyEntries at 1",
                 "refused EnvelopeTooLarge at 1",
+                "refused AddedKeyDidNotConsent at 1",
+                "refused AddedKeyDidNotConsent at 1",
+                "refused AddedKeyDidNotConsent at 0",
             };
             because.ItsTrue($"each is refused with its rule ({string.Join(" | ", outcome.Results)})", outcome.Results.SequenceEqual(expected));
             because.ItsTrue($"and nobody was prompted ({outcome.Prompts})", outcome.Prompts == 0);
@@ -121,29 +127,29 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
             DeviceKeyInfo phone = store.Create("phone");
             using TestDevice laptop = new TestDevice("Laptop");
             AccountKeyChainAppender appender = new AccountKeyChainAppender(AccountChainBuilder.Verifier(), store);
-            AccountKeyChain chain = ((AccountKeyAppendResult.Appended)appender.BeginAsync(new GenesisOperation(Listed(phone, DeviceKeyProtection.Hardware), ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()).Chain;
+            AccountKeyChain chain = ((AccountKeyAppendResult.Appended)appender.BeginAsync(Genesis(store, phone, DeviceKeyProtection.Hardware, ProcessModes.Dev), phone.Id).GetAwaiter().GetResult()).Chain;
             List<string> results = new List<string>();
             foreach (DeviceKeyErrorCategory category in new[] { DeviceKeyErrorCategory.Cancelled, DeviceKeyErrorCategory.KeyInvalidated, DeviceKeyErrorCategory.UserVerificationFailed })
             {
                 store.FailSign = new DeviceKeyError(category, $"{category} from the platform");
-                results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
+                results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()));
             }
             store.FailSign = null;
-            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), new DeviceKeyId("account", "gone")).GetAwaiter().GetResult()));
+            results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), new DeviceKeyId("account", "gone")).GetAwaiter().GetResult()));
             using CancellationTokenSource cancelled = new CancellationTokenSource();
             cancelled.Cancel();
-            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id, null, cancelled.Token).GetAwaiter().GetResult()));
+            results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id, null, cancelled.Token).GetAwaiter().GetResult()));
             store.ThrowOnCancel = true;
-            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id, null, cancelled.Token).GetAwaiter().GetResult()));
+            results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id, null, cancelled.Token).GetAwaiter().GetResult()));
             store.ThrowOnCancel = false;
             store.SignAs = store.Create("impostor").Id;
-            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
+            results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()));
             store.SignAs = null;
             store.SignatureBytes = new byte[] { 0x30, 0x03, 0x02, 0x01, 0x00 };
-            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
+            results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()));
             store.SignatureBytes = null;
             store.CancelOnItsOwn = true;
-            results.Add(Describe(appender.AppendAsync(chain, new AddDeviceOperation(laptop.Key), phone.Id).GetAwaiter().GetResult()));
+            results.Add(Describe(appender.AppendAsync(chain, Adding(laptop, phone.Fingerprint), phone.Id).GetAwaiter().GetResult()));
             return new FailureOutcome(results);
         })
         .TheTest
@@ -167,12 +173,17 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
-    // Lists a store key as a device key, with a fresh key as its request key.
-    private static AccountDeviceKey Listed(DeviceKeyInfo key, DeviceKeyProtection protection)
+    // A genesis listing a store key as its device key, with a fresh store key as its request key, and both keys' consent
+    // (bam.protocol#374), signed without counting as prompts. A level outside the three gets no consent.
+    private static GenesisOperation Genesis(CountingStore store, DeviceKeyInfo key, DeviceKeyProtection protection, ProcessModes level)
     {
-        using System.Security.Cryptography.ECDsa requestKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
-        return new AccountDeviceKey(key.PublicKeySpki, CanonicalSpki.Canonicalize(requestKey.ExportSubjectPublicKeyInfo()).Value!, "Phone", protection);
+        DeviceKeyInfo request = store.Create("request-" + Guid.NewGuid().ToString("N"));
+        AccountDeviceKey listed = new AccountDeviceKey(key.PublicKeySpki, request.PublicKeySpki, "Phone", protection);
+        return new GenesisOperation(listed, level, store.Consent(key, request, listed, key.Fingerprint, level));
     }
+
+    // An add-device of a test device, with its consent to join the chain whose id is given, at dev.
+    private static AddDeviceOperation Adding(TestDevice device, string chainId) => new AddDeviceOperation(device.Key, device.Consent(chainId));
 
     private static AccountKeyChainAppender Limited(IDeviceKeyStore store, AccountKeyChainOptions options) => new AccountKeyChainAppender(AccountChainBuilder.Verifier(options), store);
 
@@ -202,6 +213,21 @@ public class AccountKeyChainAppenderShould : UnitTestMenuContainer
         public byte[]? SignatureBytes { get; set; }
 
         public bool CancelOnItsOwn { get; set; }
+
+        /// <summary>Both keys' consent, signed by the inner store so it doesn't count as a prompt; null when the payload
+        /// can't be built.</summary>
+        public AddedKeyConsent? Consent(DeviceKeyInfo device, DeviceKeyInfo request, AccountDeviceKey listed, string chainId, ProcessModes level)
+        {
+            string nonce = AddedKeyConsent.NewNonce();
+            AccountKeyCodecResult<byte[]> payload = AddedKeyConsent.Payload(level, chainId, listed, nonce);
+            if (!payload.Succeeded)
+            {
+                return null;
+            }
+            byte[] deviceSignature = _inner.SignAsync(device.Id, payload.Value!).GetAwaiter().GetResult().Value!.Der;
+            byte[] requestSignature = _inner.SignAsync(request.Id, payload.Value!).GetAwaiter().GetResult().Value!.Der;
+            return AddedKeyConsent.FromSignatures(nonce, deviceSignature, requestSignature).Value;
+        }
 
         public DeviceKeyInfo Create(string alias)
             => _inner.CreateAsync(new DeviceKeyCreateRequest { Scope = "account", Alias = alias, MinimumProtection = DeviceKeyProtection.Software }).GetAwaiter().GetResult().Value!;
