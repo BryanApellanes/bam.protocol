@@ -30,7 +30,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 byte[] coseKey = CoseKeyFor(other.DeviceKey);
                 List<AccountKeyOperation> operations = new List<AccountKeyOperation>
                 {
-                    new AddDeviceOperation(other.Key),
+                    new AddDeviceOperation(other.Key, null),
                     new RemoveDeviceOperation(other.Fingerprint, AccountKeyRemovalReason.Retired, null),
                     new RemoveDeviceOperation(other.Fingerprint, AccountKeyRemovalReason.Compromised, 1764460800),
                     new AddRecoveryOperation(DomainTag, credential, coseKey),
@@ -38,7 +38,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     new LinkOperation(DomainTag, HandleTag, Nonce),
                     new UnlinkOperation(DomainTag),
                     new MarkCompromisedOperation(other.Fingerprint, 1764460800),
-                    new ResetDevicesOperation(other.Key, 3),
+                    new ResetDevicesOperation(other.Key, 3, null),
                 };
                 int roundTripped = 0;
                 foreach (AccountKeyOperation operation in operations)
@@ -54,7 +54,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     }
                 }
 
-                AccountKeyEntry genesis = new AccountKeyEntry(device.Fingerprint, 0, string.Empty, new GenesisOperation(device.Key, ProcessModes.Dev), AccountKeySigner.Device(device.Fingerprint));
+                AccountKeyEntry genesis = new AccountKeyEntry(device.Fingerprint, 0, string.Empty, new GenesisOperation(device.Key, ProcessModes.Dev, null), AccountKeySigner.Device(device.Fingerprint));
                 bool genesisRoundTrips = AccountKeyEntryCodec.Decode(AccountKeyEntryCodec.Encode(genesis).Value!).Succeeded;
                 return new RoundTripOutcome(operations.Count * 2, roundTripped, genesisRoundTrips);
             })
@@ -82,11 +82,11 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 compressed = CompressedFormOf(compressed);
                 List<string?> errors = new List<string?>
                 {
-                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { Name = new string('n', 65) }), signer)),
-                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { Name = " padded" }), signer)),
-                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { DeviceSpki = compressed }), signer)),
-                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { RequestSpki = device.Key.DeviceSpki }), signer)),
-                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new GenesisOperation(device.Key, ProcessModes.Dev), signer)),
+                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { Name = new string('n', 65) }, null), signer)),
+                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { Name = " padded" }, null), signer)),
+                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { DeviceSpki = compressed }, null), signer)),
+                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new AddDeviceOperation(device.Key with { RequestSpki = device.Key.DeviceSpki }, null), signer)),
+                    Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new GenesisOperation(device.Key, ProcessModes.Dev, null), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 0, string.Empty, new UnlinkOperation(DomainTag), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new LinkOperation(DomainTag, HandleTag, "short"), signer)),
                     Encode(new AccountKeyEntry(device.Fingerprint, 1, prev, new RemoveDeviceOperation(device.Fingerprint, AccountKeyRemovalReason.Retired, 5), signer)),
@@ -114,7 +114,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 using TestDevice laptop = new TestDevice("Laptop");
                 using TestDevice phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
                 AccountChainBuilder builder = new AccountChainBuilder(laptop)
-                    .Add(new AddDeviceOperation(phone.Key), laptop)
+                    .Add(new AddDeviceOperation(phone.Key, null), laptop)
                     .Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Compromised, 1764460800), phone);
                 AccountKeyState? state = (AccountChainBuilder.Verifier().Verify(builder.Chain) as AccountKeyVerification.Verified)?.State;
                 AccountDeviceKey? genesis = state?.DeviceListedAt(0);
@@ -151,8 +151,8 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 using TestDevice browser = new TestDevice("Browser", DeviceKeyProtection.Software);
                 byte[] credential = RandomNumberGenerator.GetBytes(16);
                 AccountChainBuilder builder = new AccountChainBuilder(laptop)
-                    .Add(new AddDeviceOperation(phone.Key), laptop)
-                    .Add(new AddDeviceOperation(browser.Key), phone)
+                    .Add(new AddDeviceOperation(phone.Key, null), laptop)
+                    .Add(new AddDeviceOperation(browser.Key, null), phone)
                     .Add(new AddRecoveryOperation(DomainTag, credential, CoseKeyFor(phone.DeviceKey)), phone)
                     .Add(new LinkOperation(DomainTag, HandleTag, Nonce), browser)
                     .Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), phone)
@@ -202,16 +202,16 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
             {
                 using TestDevice laptop = new TestDevice("Laptop");
                 using TestDevice phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
-                AccountChainBuilder test = new AccountChainBuilder(laptop, ProcessModes.Test).Add(new AddDeviceOperation(phone.Key), laptop);
+                AccountChainBuilder test = new AccountChainBuilder(laptop, ProcessModes.Test).Add(new AddDeviceOperation(phone.Key, null), laptop);
                 AccountKeyVerification atTest = VerifierAt(ProcessModes.Test).Verify(test.Chain);
                 ProcessModes? stateLevel = atTest is AccountKeyVerification.Verified verified ? verified.State.Level : null;
 
                 string genesisText = Text(test.Envelopes[0]);
                 string addText = Text(test.Envelopes[1]);
                 string resetText = Text(AccountChainBuilder.Envelope(new AccountKeyEntry(laptop.Fingerprint, 2, new string('a', 64),
-                    new ResetDevicesOperation(phone.Key, 1), AccountKeySigner.Passkey("whoiam.is", new byte[] { 1, 2, 3 })), laptop.DeviceKey));
+                    new ResetDevicesOperation(phone.Key, 1, null), AccountKeySigner.Passkey("whoiam.is", new byte[] { 1, 2, 3 })), laptop.DeviceKey));
 
-                AccountKeyEntry badLevel = new AccountKeyEntry(laptop.Fingerprint, 0, string.Empty, new GenesisOperation(laptop.Key, (ProcessModes)7), AccountKeySigner.Device(laptop.Fingerprint));
+                AccountKeyEntry badLevel = new AccountKeyEntry(laptop.Fingerprint, 0, string.Empty, new GenesisOperation(laptop.Key, (ProcessModes)7, null), AccountKeySigner.Device(laptop.Fingerprint));
                 return new LevelOutcome(
                     Describe(atTest),
                     stateLevel,
@@ -223,7 +223,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     Describe(VerifierAt(ProcessModes.Test).Verify(new AccountKeyChain(new[] { Signed(genesisText.Replace("\nlevel:test\n", "\nlevel:Test\n"), laptop) }))),
                     Describe(VerifierAt(ProcessModes.Test).Verify(new AccountKeyChain(new[] { test.Envelopes[0], Signed(addText.Replace("\nprotection:strongbox\n", "\nprotection:strongbox\nlevel:prod\n"), laptop) }))),
                     AccountKeyEntryCodec.Decode(Encoding.UTF8.GetBytes(resetText.Replace("\nprotection:strongbox\n", "\nprotection:strongbox\nlevel:prod\n"))).Succeeded,
-                    genesisText.Contains("\nprotection:hardware\nlevel:test\nsigner:", StringComparison.Ordinal),
+                    genesisText.Contains("\nprotection:hardware\nlevel:test\nnonce:", StringComparison.Ordinal),
                     Encode(badLevel),
                     Throws(() => VerifierAt((ProcessModes)7)),
                     new[] { "staging", "Dev", "", " dev" }.All(name => AccountKeyEntryCodec.LevelFromName(name) is null));
@@ -263,7 +263,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 using TestDevice stranger = new TestDevice("Stranger");
                 List<string> results = new List<string>
                 {
-                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key), laptop).Add(new AddDeviceOperation(phone.Key), browser)),
+                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(browser.Key, null), laptop).Add(new AddDeviceOperation(phone.Key, null), browser)),
                     Refusal(new AccountChainBuilder(laptop).Add(new LinkOperation(DomainTag, HandleTag, Nonce), laptop.RequestKey, laptop.RequestFingerprint)),
                     Refusal(new AccountChainBuilder(laptop).Add(new LinkOperation(DomainTag, HandleTag, Nonce), stranger)),
                     Refusal(new AccountChainBuilder(laptop).Add(new LinkOperation(DomainTag, HandleTag, Nonce), laptop, seq: 2)),
@@ -273,13 +273,13 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                     Refusal(new AccountChainBuilder(laptop).Add(new LinkOperation(DomainTag, HandleTag, Nonce), laptop).Add(new LinkOperation(DomainTag, HandleTag, Nonce), laptop)),
                     Refusal(new AccountChainBuilder(laptop).Add(new RemoveRecoveryOperation(DomainTag, new byte[] { 1, 2 }), laptop)),
                     Refusal(new AccountChainBuilder(laptop).Add(new MarkCompromisedOperation(laptop.Fingerprint, 5), laptop)),
-                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key), laptop)
+                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key, null), laptop)
                         .Add(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Compromised, 100), laptop)
                         .Add(new MarkCompromisedOperation(phone.Fingerprint, 100), laptop)),
-                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key), laptop)
+                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(phone.Key, null), laptop)
                         .Add(new RemoveDeviceOperation(phone.Fingerprint, AccountKeyRemovalReason.Retired, null), laptop)
-                        .Add(new AddDeviceOperation(phone.Key), laptop)),
-                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(laptop.Key with { DeviceSpki = phone.Key.DeviceSpki }), laptop)),
+                        .Add(new AddDeviceOperation(phone.Key, null), laptop)),
+                    Refusal(new AccountChainBuilder(laptop).Add(new AddDeviceOperation(laptop.Key with { DeviceSpki = phone.Key.DeviceSpki }, null), laptop)),
                 };
                 return new RulesOutcome(results);
             })
@@ -311,7 +311,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 using TestDevice phone = new TestDevice("Phone");
                 AccountChainBuilder builder = new AccountChainBuilder(laptop).Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), laptop);
                 AccountKeyVerification removed = AccountChainBuilder.Verifier().Verify(builder.Chain);
-                string afterwards = Refusal(builder.Add(new AddDeviceOperation(phone.Key), laptop));
+                string afterwards = Refusal(builder.Add(new AddDeviceOperation(phone.Key, null), laptop));
                 return new LastDeviceOutcome(removed.IsVerified, ((removed as AccountKeyVerification.Verified)?.State.Devices.Count) ?? -1, afterwards);
             })
             .TheTest
@@ -337,7 +337,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 AccountKeyEntry passkeyEntry = passkey.Next(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), AccountKeySigner.Passkey("whoiam.is", new byte[] { 1, 2, 3 }));
                 passkey.AddEnvelope(AccountChainBuilder.Envelope(passkeyEntry, laptop.DeviceKey));
 
-                AccountChainBuilder reset = new AccountChainBuilder(laptop).Add(new ResetDevicesOperation(phone.Key, 0), laptop);
+                AccountChainBuilder reset = new AccountChainBuilder(laptop).Add(new ResetDevicesOperation(phone.Key, 0, null), laptop);
 
                 AccountChainBuilder wrongKind = new AccountChainBuilder(laptop);
                 byte[] payload = AccountKeyEntryCodec.Encode(wrongKind.Next(new UnlinkOperation(DomainTag), AccountKeySigner.Device(laptop.Fingerprint))).Value!;
@@ -385,7 +385,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 using TestDevice laptop = new TestDevice("Laptop");
                 using TestDevice phone = new TestDevice("Phone");
                 AccountChainBuilder builder = new AccountChainBuilder(laptop);
-                AccountKeyEntry entry = builder.Next(new AddDeviceOperation(phone.Key), AccountKeySigner.Device(laptop.Fingerprint));
+                AccountKeyEntry entry = builder.Next(new AddDeviceOperation(phone.Key, null), AccountKeySigner.Device(laptop.Fingerprint));
                 byte[] payload = AccountKeyEntryCodec.Encode(entry).Value!;
                 byte[] high = Array.Empty<byte>();
                 for (int attempt = 0; attempt < 64 && high.Length == 0; attempt++)
@@ -432,7 +432,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
             {
                 using TestDevice device = new TestDevice("Laptop");
                 string key = char.ConvertFromUtf32(0x1F511);
-                string? Named(string name) => Encode(new AccountKeyEntry(device.Fingerprint, 1, new string('a', 64), new AddDeviceOperation(device.Key with { Name = name }), AccountKeySigner.Device(device.Fingerprint)));
+                string? Named(string name) => Encode(new AccountKeyEntry(device.Fingerprint, 1, new string('a', 64), new AddDeviceOperation(device.Key with { Name = name }, null), AccountKeySigner.Device(device.Fingerprint)));
                 return new NameOutcome(
                     Named(string.Concat(Enumerable.Repeat(key, 64))),
                     Named(string.Concat(Enumerable.Repeat(key, 65))),
@@ -463,7 +463,7 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
             _ =>
             {
                 using TestDevice device = new TestDevice("Laptop");
-                AccountKeyEntry Entry(string name) => new AccountKeyEntry(device.Fingerprint, 1, new string('a', 64), new AddDeviceOperation(device.Key with { Name = name }), AccountKeySigner.Device(device.Fingerprint));
+                AccountKeyEntry Entry(string name) => new AccountKeyEntry(device.Fingerprint, 1, new string('a', 64), new AddDeviceOperation(device.Key with { Name = name }, null), AccountKeySigner.Device(device.Fingerprint));
                 string? line = Encode(Entry("phone" + (char)0x2028 + "laptop"));
                 string? paragraph = Encode(Entry("phone" + (char)0x2029 + "laptop"));
                 string? control = Encode(Entry("phone laptop"));
@@ -539,9 +539,9 @@ public class AccountKeyChainVerifierShould : UnitTestMenuContainer
                 using TestDevice browser = new TestDevice("Browser", DeviceKeyProtection.Software);
                 using TestDevice tablet = new TestDevice("Tablet", DeviceKeyProtection.Software);
                 AccountChainBuilder Start() => new AccountChainBuilder(laptop)
-                    .Add(new AddDeviceOperation(phone.Key), laptop)
-                    .Add(new AddDeviceOperation(browser.Key), laptop)
-                    .Add(new AddDeviceOperation(tablet.Key), laptop);
+                    .Add(new AddDeviceOperation(phone.Key, null), laptop)
+                    .Add(new AddDeviceOperation(browser.Key, null), laptop)
+                    .Add(new AddDeviceOperation(tablet.Key, null), laptop);
                 List<string> results = new List<string>
                 {
                     Refusal(Start().Add(new RemoveDeviceOperation(laptop.Fingerprint, AccountKeyRemovalReason.Retired, null), browser)),

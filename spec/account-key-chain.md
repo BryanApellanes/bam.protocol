@@ -17,7 +17,8 @@ verifier refuses the delayed entries with `NotYetSupported` rather than half che
 push against a domain's accepted chain, and the `settle` entry that decides a fork, came with
 bam.protocol#252 ("Pushing a chain", below). The vectors for passkey-signed entries are in
 [`vectors/account-key-chain-passkeys.json`](vectors/account-key-chain-passkeys.json), and those for pushes in
-[`vectors/account-key-chain-push.json`](vectors/account-key-chain-push.json).
+[`vectors/account-key-chain-push.json`](vectors/account-key-chain-push.json). Every entry that lists a device
+carries both its keys' consent to join (bam.protocol#374, "Consent" below).
 
 ## Entries
 
@@ -68,23 +69,23 @@ that doesn't come back byte for byte is refused.
 
 | `op` | Fields, in order | Who may sign it |
 |---|---|---|
-| `genesis` | `device`, `request`, `name`, `protection`, `level` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
-| `add-device` | `device`, `request`, `name`, `protection` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
+| `genesis` | `device`, `request`, `name`, `protection`, `level`, `nonce`, `devicesig`, `requestsig` | The device key it lists. Only at seq 0, and seq 0 is always genesis. |
+| `add-device` | `device`, `request`, `name`, `protection`, `nonce`, `devicesig`, `requestsig` | A current device key whose protection isn't `software` (D8). A recovery passkey after a delay (part C). |
 | `remove-device` | `fingerprint`, `reason`, `since` | Any current device key, including the one removed, except that a `software` key may remove only `software` keys (D8). A recovery passkey, unless the key is the last current device key. |
 | `add-recovery` | `rptag`, `credential`, `cosekey` | A current device key whose protection isn't `software`. |
 | `remove-recovery` | `rptag`, `credential` | A current device key whose protection isn't `software`. |
 | `link` | `domaintag`, `handletag`, `nonce` | A current device key. |
 | `unlink` | `domaintag` | A current device key. |
 | `mark-compromised` | `fingerprint`, `since` | A current device key, except that a `software` key may mark only `software` keys (D8). A recovery passkey. |
-| `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled` | A recovery passkey on the home domain (part C). |
+| `reset-devices` | `device`, `request`, `name`, `protection`, `cancelled`, `nonce`, `devicesig`, `requestsig` | A recovery passkey on the home domain (part C). |
 | `settle` | `forkseq`, `discarded` | A recovery passkey. It changes no keys: it decides a fork when the chain is pushed (see "Pushing a chain"). |
 
 | Field | Form |
 |---|---|
 | `device` | The device key: base64url of its canonical SubjectPublicKeyInfo. It signs entries and profiles. |
-| `request` | The request key, in the same form and different from `device`. It signs request proofs and issues process certificates, and never signs an entry (D7). |
+| `request` | The request key, in the same form and different from `device`. It signs request proofs and issues process certificates, and never signs an entry (D7). The one thing in the chain it signs is its own consent to be listed (see Consent). |
 | `name` | A name for people: 1 to 64 Unicode scalar values (code points, not UTF-16 units or bytes), whose first and last are not Unicode White_Space: U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. It holds no U+2028 or U+2029 anywhere, as for every field (see Entries), so it can't be shown as two lines. |
-| `protection` | `software`, `hardware` or `strongbox`, as the device's store reported it. |
+| `protection` | `software`, `hardware` or `strongbox`, as the device's store reported it. `software` means limited: the key may not change the account (D8), whatever it is kept in. It promises nothing about where the key is kept. The key of an agent, a server or the `bam` CLI is always listed as `software`, even when hardware holds it (see Consent). |
 | `level` | `dev`, `test` or `prod`: the deployment level the chain belongs to (bam.protocol#235; threeheadz-tracker#45, "Deployment levels"). Only `genesis` carries it. Every later entry inherits it through the hash links, so no entry can change it: `reset-devices` replaces the devices, not genesis, and keeps the level. A certificate whose `chainRef` points into the chain belongs to the same level. |
 | `fingerprint` | A device key's fingerprint. |
 | `reason` | `retired`, or `compromised` (D11). |
@@ -92,10 +93,68 @@ that doesn't come back byte for byte is refused.
 | `rptag`, `domaintag`, `handletag` | `HMAC-SHA256(salt, value)` with a random 16-byte salt per entry (D6). The salts stay on the device and the home domain. |
 | `credential` | A passkey's credential id: 1 to 1023 bytes. |
 | `cosekey` | The passkey's public key as an encoded COSE_Key, at most 1024 bytes. A verifier accepts only ES256 on P-256 (`kty` 2, `alg` -7, `crv` 1) in `add-recovery`, else `UnsupportedRecoveryKey`, so no recovery that can never sign gets listed. |
-| `nonce` | The domain's single-use link nonce: 16 to 128 base64url characters. |
+| `nonce` | 16 to 128 base64url characters. In `link`, the domain's single-use link nonce. In `genesis`, `add-device` and `reset-devices`, the consent's nonce, which the joining device chose (see Consent); empty only when the entry carries no consent, which a verifier refuses. |
+| `devicesig`, `requestsig` | The consent's two signatures, by the listed device key and the listed request key: base64url of a strict DER ECDSA P-256 signature with a low S, at most 72 bytes. Either is empty when it is missing, which a verifier refuses. |
 | `cancelled` | The seq of the cancelled recovery `add-device`. |
 | `forkseq` | The seq at which two branches of the chain first differ: a decimal, at least 1 (two branches of one account share its genesis; chains that differ at genesis are never settled). |
 | `discarded` | The envelope hash, in lowercase hex, of the losing branch's entry at `forkseq`. |
+
+### Consent
+
+A chain lists a device key and its request key only if both keys agreed to join that chain at that level (bam.protocol#374,
+threeheadz-tracker#62 design revision 15, "the two-key consent"). So a key is never listed, and never matched to an
+account, without its own signature: a stolen device key can't list someone else's keys in its chain, and a device can't
+be added to a chain it didn't ask to join. `genesis`, `add-device` and `reset-devices` each carry a consent in three
+lines after their other fields: `nonce`, `devicesig` and `requestsig`.
+
+**The payload.** Both listed keys sign the same bytes, a `BAM-ACCOUNT-JOIN-1` payload: UTF-8 text, the tag, then one
+`key:value` line per field, joined by a line feed with none at the end, in this order and with the spellings an entry
+gives them:
+
+```
+BAM-ACCOUNT-JOIN-1
+level:<dev, test or prod: the level genesis names>
+chain:<the chain id: the account id, the genesis device key's fingerprint>
+device:<the listed device key>
+request:<the listed request key>
+protection:<the listed protection>
+nonce:<the consent's nonce>
+```
+
+For `genesis`, the chain id is the genesis device key's own fingerprint and the level is genesis's own `level`. The
+device's `name` isn't signed: it is for people, and the entry's signer vouches for it.
+
+**The entry carries the nonce and both signatures, and nothing else of the payload.** A verifier rebuilds the payload
+from the entry: the chain's level, the entry's `account`, its `device`, `request` and `protection`, and its `nonce`. Then
+it checks `devicesig` with the listed device key and `requestsig` with the listed request key, ECDSA P-256 over
+SHA-256 of the payload. A consent signed for another chain id, level, key, protection or nonce therefore fails its
+signature check. The consent doesn't name the previous entry's hash: the owner's ruling on bam.protocol#374 left it out,
+because binding the consent to its place in the chain gains nothing now.
+
+**The rule.** For each `genesis`, `add-device` and `reset-devices`, in Verifying's step 3, right after the entry's place,
+whoever signed the entry, checked in this order:
+- the `nonce`, `devicesig` and `requestsig` are all present, else `AddedKeyDidNotConsent` (an entry with no consent, or
+  with only one of the two signatures);
+- both signatures are strict DER with a low S, else `NonCanonicalSignature`: a second form would give the entry a second
+  envelope hash;
+- both verify over the rebuilt payload, else `AddedKeyDidNotConsent`.
+
+**Who signs.** The joining device signs its own consent with both its keys before the entry is written, and hands the
+nonce and the two signatures to whoever writes the entry: the app on a new phone, an agent, a server or the `bam` CLI
+joining as a device (the design's Q11). Those non-human joiners are always listed with protection `software`, even when
+a TPM or other hardware holds their keys, and they sign `software` in their own consent, so an entry that lists one as
+`hardware` or `strongbox` fails the consent check. The app that approves a join refuses to list one that claims more. A
+request key signs only this consent, never a chain entry, so threeheadz-tracker#45's
+D7 reads "a request key never signs, except its own consent". In C#, `AddedKeyConsent.Payload` builds the bytes,
+`AddedKeyConsent.NewNonce` makes a nonce and `AddedKeyConsent.FromSignatures` puts both signatures in their one form;
+`AccountKeyChainAppender` refuses an entry without a valid consent before it prompts.
+
+**`reset-devices`** isn't verified yet (bam.protocol#253), but its consent is: the check runs before the delayed-entry
+refusal, so a `reset-devices` without its new device's consent is refused as `AddedKeyDidNotConsent`, and one with it as
+`NotYetSupported` until bam.protocol#253 lands.
+
+Chains written before this rule (bam.protocol#374) don't decode: their device entries lack the three lines, so they are
+refused as `MalformedEntry`. No server stored chains then; dev and test sample chains and profiles made before it are remade.
 
 **A recovery passkey is named by its `rptag` and `credential` together**, the pair `add-recovery` lists it
 under and `remove-recovery` removes it by. Its credential id alone never names it. A credential id is
@@ -171,7 +230,10 @@ For each entry, in order:
      the verifier runs at, else `WrongLevel`. A host says which level it accepts, and a verifier has no default:
      a test chain pushed to the prod key repository is refused there, and so is everything signed under it.
    - After seq 0, `account` is the same as genesis, and `prev` is the hash of the envelope before.
-3. **Signer.**
+3. **Consent.** A `genesis`, `add-device` or `reset-devices` carries both listed keys' consent to join this chain at its
+   level (see Consent), whoever signed it, else `AddedKeyDidNotConsent`, or `NonCanonicalSignature` for a consent
+   signature not in its one form.
+4. **Signer.**
    - Genesis is signed by the key it lists.
    - Every other entry is signed by a device key that is current at that point, or by a listed
      recovery passkey. A request key is refused as `RequestKeyCannotSign`, and a passkey signing
@@ -179,7 +241,7 @@ For each entry, in order:
    - A device key's signature is DER, is in its one form (strict DER, low S), and verifies with
      SHA-256 over the payload.
    - A recovery passkey's assertion passes the checks in "Passkey-signed entries", below.
-4. **The operation's rules.**
+5. **The operation's rules.**
    - `add-device`:
      - The signer's protection isn't `software`.
      - Neither key has been listed before. A removed key never comes back.
@@ -250,7 +312,8 @@ Then the operation's rules for a passkey:
 - `settle` names a `forkseq` before its own seq, and a `discarded` hash other than the chain's own
   entry at `forkseq`, else `BadSettle`. It changes no keys.
 - `add-device` and `reset-devices` are delayed, and refused as `NotYetSupported` until
-  bam.protocol#253.
+  bam.protocol#253. Their consent is checked first (Verifying, step 3), so one without it is refused as
+  `AddedKeyDidNotConsent`.
 - `genesis`, `add-recovery`, `remove-recovery`, `link` and `unlink` are refused as `PasskeyCannotSign`.
 
 **Removal never rewrites history.** Removing a key, or marking it compromised, never undoes an entry
@@ -424,6 +487,7 @@ The codes are:
 - `RpIdNotAllowed`, `OriginNotAllowed`, `BadAssertion`, `RpTagMismatch`;
 - `PasskeyCannotSign`, `PasskeyCannotRemoveLastDevice`;
 - `BadSettle`;
+- `AddedKeyDidNotConsent`;
 - `NotYetSupported`.
 
 A refusal of the whole chain (`EmptyChain`, `TooManyEntries`) reports seq -1. Every other refusal

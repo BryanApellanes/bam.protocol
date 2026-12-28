@@ -37,9 +37,9 @@ internal sealed class KeyBindingFamily : IDisposable
         Tablet = new TestDevice("tablet");
         Bot = new TestDevice("bot", DeviceKeyProtection.Software);
         Chain = new AccountChainBuilder(Laptop, level)
-            .Add(new AddDeviceOperation(Phone.Key), Laptop)
-            .Add(new AddDeviceOperation(Tablet.Key), Laptop)
-            .Add(new AddDeviceOperation(Bot.Key), Laptop);
+            .Add(new AddDeviceOperation(Phone.Key, null), Laptop)
+            .Add(new AddDeviceOperation(Tablet.Key, null), Laptop)
+            .Add(new AddDeviceOperation(Bot.Key, null), Laptop);
     }
 
     public ProcessModes Level { get; }

@@ -829,7 +829,7 @@ public class HttpAccountChainSourcePushShould : UnitTestMenuContainer
             Laptop = new TestDevice("Laptop");
             Phone = new TestDevice("Phone", DeviceKeyProtection.StrongBox);
             Passkey = new TestRecoveryPasskey();
-            _start = new AccountChainBuilder(Laptop).Add(new AddDeviceOperation(Phone.Key), Laptop).Add(Passkey.AddRecovery(), Laptop);
+            _start = new AccountChainBuilder(Laptop).Add(new AddDeviceOperation(Phone.Key, null), Laptop).Add(Passkey.AddRecovery(), Laptop);
         }
 
         public TestDevice Laptop { get; }

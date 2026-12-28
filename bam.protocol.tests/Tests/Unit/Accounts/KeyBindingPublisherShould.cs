@@ -99,7 +99,7 @@ public class KeyBindingPublisherShould : UnitTestMenuContainer
                 using KeyBindingFamily family = new KeyBindingFamily();
                 using TestDevice branchOnly = new TestDevice("branch phone");
                 using TestPublisher publisher = new TestPublisher();
-                AccountChainBuilder branch = family.Chain.Fork(family.Chain.Envelopes.Count).Add(new AddDeviceOperation(branchOnly.Key), family.Laptop);
+                AccountChainBuilder branch = family.Chain.Fork(family.Chain.Envelopes.Count).Add(new AddDeviceOperation(branchOnly.Key, null), family.Laptop);
                 KeyBindingLog log = family.Log(receiptKeys: publisher);
                 KeyBindingSet set = new KeyBindingSet();
                 byte[] key = KeyBindingFamily.SshKey("a");

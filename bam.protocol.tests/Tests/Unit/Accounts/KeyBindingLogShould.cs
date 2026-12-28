@@ -243,7 +243,7 @@ public class KeyBindingLogShould : UnitTestMenuContainer
                 using KeyBindingFamily family = new KeyBindingFamily();
                 using TestDevice branchOnly = new TestDevice("branch phone");
                 using TestPublisher publisher = new TestPublisher();
-                AccountChainBuilder discarded = family.Chain.Fork(family.Chain.Envelopes.Count).Add(new AddDeviceOperation(branchOnly.Key), family.Laptop);
+                AccountChainBuilder discarded = family.Chain.Fork(family.Chain.Envelopes.Count).Add(new AddDeviceOperation(branchOnly.Key, null), family.Laptop);
                 byte[] key = KeyBindingFamily.SshKey("a");
                 byte[] bind = family.Bind(family.Tablet, key);
                 byte[] unbind = family.Unbind(branchOnly, key);

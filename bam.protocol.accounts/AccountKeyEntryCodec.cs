@@ -200,9 +200,9 @@ public static class AccountKeyEntryCodec
         switch (operation)
         {
             case GenesisOperation genesis:
-                return DeviceLines(genesis.Device).Append("level:" + LevelName(genesis.Level));
+                return DeviceLines(genesis.Device).Append("level:" + LevelName(genesis.Level)).Concat(ConsentLines(genesis.Consent));
             case AddDeviceOperation add:
-                return DeviceLines(add.Device);
+                return DeviceLines(add.Device).Concat(ConsentLines(add.Consent));
             case RemoveDeviceOperation remove:
                 return new[]
                 {
@@ -221,7 +221,7 @@ public static class AccountKeyEntryCodec
             case MarkCompromisedOperation mark:
                 return new[] { "fingerprint:" + mark.Fingerprint, "since:" + AccountKeyText.Decimal(mark.Since) };
             case ResetDevicesOperation reset:
-                return DeviceLines(reset.Device).Append("cancelled:" + AccountKeyText.Decimal(reset.CancelledSeq));
+                return DeviceLines(reset.Device).Append("cancelled:" + AccountKeyText.Decimal(reset.CancelledSeq)).Concat(ConsentLines(reset.Consent));
             case SettleOperation settle:
                 return new[] { "forkseq:" + AccountKeyText.Decimal(settle.ForkSeq), "discarded:" + settle.DiscardedHash };
             default:
@@ -236,6 +236,46 @@ public static class AccountKeyEntryCodec
         "name:" + device.Name,
         "protection:" + ProtectionName(device.Protection),
     };
+
+    /// <summary>
+    /// The consent's three lines (bam.protocol#374): <c>nonce</c>, <c>devicesig</c> and <c>requestsig</c>. A missing
+    /// consent, or a missing signature, is an empty value, so the entry still decodes and the verifier refuses it as
+    /// <see cref="AccountKeyRefusal.AddedKeyDidNotConsent"/> rather than as a malformed entry.
+    /// </summary>
+    private static IEnumerable<string> ConsentLines(AddedKeyConsent? consent) => new[]
+    {
+        "nonce:" + (consent?.Nonce ?? string.Empty),
+        "devicesig:" + (consent is null ? string.Empty : AccountKeyText.Base64Url(consent.DeviceSignature)),
+        "requestsig:" + (consent is null ? string.Empty : AccountKeyText.Base64Url(consent.RequestSignature)),
+    };
+
+    /// <summary>Reads the consent's three lines: null when all three are empty.</summary>
+    private static AddedKeyConsent? ReadConsent(FieldReader reader, ref string? problem)
+    {
+        string nonce = reader.Next("nonce");
+        string deviceSignature = reader.Next("devicesig");
+        string requestSignature = reader.Next("requestsig");
+        if (reader.Problem is not null)
+        {
+            return null;
+        }
+
+        if (nonce.Length == 0 && deviceSignature.Length == 0 && requestSignature.Length == 0)
+        {
+            return null;
+        }
+
+        byte[] device = Array.Empty<byte>();
+        byte[] request = Array.Empty<byte>();
+        if ((deviceSignature.Length != 0 && !AccountKeyText.TryBase64Url(deviceSignature, out device))
+            || (requestSignature.Length != 0 && !AccountKeyText.TryBase64Url(requestSignature, out request)))
+        {
+            problem = "devicesig and requestsig must be empty or base64url without padding.";
+            return null;
+        }
+
+        return new AddedKeyConsent(nonce, device, request);
+    }
 
     private static AccountKeyCodecResult<AccountKeyOperation> ReadOperation(AccountKeyOp op, FieldReader reader)
     {
@@ -259,7 +299,8 @@ public static class AccountKeyEntryCodec
                     {
                         if (AccountKeyText.TryDecimal(cancelled, out long cancelledSeq))
                         {
-                            operation = new ResetDevicesOperation(device, cancelledSeq);
+                            AddedKeyConsent? resetConsent = ReadConsent(reader, ref problem);
+                            operation = reader.Problem is null && problem is null ? new ResetDevicesOperation(device, cancelledSeq, resetConsent) : null;
                         }
                         else
                         {
@@ -279,13 +320,15 @@ public static class AccountKeyEntryCodec
                         }
                         else
                         {
-                            operation = new GenesisOperation(device, parsedLevel.Value);
+                            AddedKeyConsent? genesisConsent = ReadConsent(reader, ref problem);
+                            operation = reader.Problem is null && problem is null ? new GenesisOperation(device, parsedLevel.Value, genesisConsent) : null;
                         }
                     }
                 }
                 else
                 {
-                    operation = new AddDeviceOperation(device);
+                    AddedKeyConsent? addConsent = ReadConsent(reader, ref problem);
+                    operation = reader.Problem is null && problem is null ? new AddDeviceOperation(device, addConsent) : null;
                 }
 
                 break;
@@ -514,8 +557,8 @@ public static class AccountKeyEntryCodec
 
         return entry.Operation switch
         {
-            GenesisOperation genesis => LevelNameOrEmpty(genesis.Level).Length == 0 ? "level is not dev, test or prod." : CheckDevice(genesis.Device),
-            AddDeviceOperation add => CheckDevice(add.Device),
+            GenesisOperation genesis => LevelNameOrEmpty(genesis.Level).Length == 0 ? "level is not dev, test or prod." : CheckDevice(genesis.Device) ?? CheckConsent(genesis.Consent),
+            AddDeviceOperation add => CheckDevice(add.Device) ?? CheckConsent(add.Consent),
             RemoveDeviceOperation remove => !AccountKeyText.IsHex64(remove.Fingerprint)
                 ? "fingerprint must be 64 lowercase hex characters."
                 : (remove.Reason == AccountKeyRemovalReason.Compromised) != remove.CompromisedSince.HasValue || remove.CompromisedSince < 0
@@ -536,12 +579,39 @@ public static class AccountKeyEntryCodec
             MarkCompromisedOperation mark => !AccountKeyText.IsHex64(mark.Fingerprint)
                 ? "fingerprint must be 64 lowercase hex characters."
                 : mark.Since < 0 ? "since can't be negative." : null,
-            ResetDevicesOperation reset => reset.CancelledSeq < 0 ? "cancelled can't be negative." : CheckDevice(reset.Device),
+            ResetDevicesOperation reset => reset.CancelledSeq < 0 ? "cancelled can't be negative." : CheckDevice(reset.Device) ?? CheckConsent(reset.Consent),
             SettleOperation settle => settle.ForkSeq < 1
                 ? "forkseq must be at least 1: two branches always share genesis."
                 : AccountKeyText.IsHex64(settle.DiscardedHash) ? null : "discarded must be 64 lowercase hex characters.",
             _ => "Not an operation.",
         };
+    }
+
+    /// <summary>
+    /// A consent's form, not whether it holds (the verifier checks that): the nonce empty or 16 to 128 base64url
+    /// characters, and each signature empty or at most <see cref="AddedKeyConsent.MaximumSignatureBytes"/> bytes. Empty
+    /// values are allowed so an entry with a missing consent or signature still encodes, and is refused for it.
+    /// </summary>
+    private static string? CheckConsent(AddedKeyConsent? consent)
+    {
+        if (consent is null)
+        {
+            return null;
+        }
+
+        if (consent.Nonce is null || consent.DeviceSignature is null || consent.RequestSignature is null)
+        {
+            return "A consent's nonce and signatures are never null; a missing one is empty.";
+        }
+
+        if (consent.Nonce.Length != 0 && !AccountKeyText.IsNonce(consent.Nonce))
+        {
+            return "nonce must be 16 to 128 base64url characters.";
+        }
+
+        return consent.DeviceSignature.Length > AddedKeyConsent.MaximumSignatureBytes || consent.RequestSignature.Length > AddedKeyConsent.MaximumSignatureBytes
+            ? $"devicesig and requestsig are at most {AddedKeyConsent.MaximumSignatureBytes} bytes."
+            : null;
     }
 
     private static string? CheckDevice(AccountDeviceKey device)
