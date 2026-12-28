@@ -22,10 +22,11 @@ namespace Bam.Protocol.Claims;
 /// have landed. The caller repeats the same call or reads the row; every write documents what its repeat gives, and a
 /// repeat whose row already is what the call asks for gives <see cref="NameClaimResult.Applied"/> with the current
 /// row.</para>
-/// <para>A TenantId is refused with <see cref="NameClaimRefusal.InvalidTenantId"/> when it is malformed (not a lowercase
-/// 26-character ULID) or is already used by another holder, past or present, of this name or any other. The only
-/// sharing allowed is between an organization and its own brands, which are claimed with the organization's
-/// TenantId.</para>
+/// <para>A TenantId is refused with <see cref="NameClaimRefusal.InvalidTenantId"/> when it is malformed (when
+/// <see cref="TenantIds.IsValid"/> is false for it: not a lowercase 26-character ULID) or is already used by another
+/// holder, past or present, of this name or any other. The only sharing allowed is between an organization and its own
+/// brands, which are claimed with the organization's TenantId. This is an interface, so the store that implements it
+/// applies <see cref="TenantIds.IsValid"/>; onboarding makes new TenantIds with <see cref="TenantIds.New"/>.</para>
 /// <para>Once the caller is allowed to make the call, every write on a row in <see cref="NameClaimState.Retired"/>
 /// gives <see cref="NameClaimRefusal.Retired"/>, whatever tenant, order or undo it names, before any other condition
 /// of the row is checked. A caller that isn't allowed gets <see cref="NameClaimRefusal.CallerNotAllowed"/> with a null
@@ -40,9 +41,9 @@ public interface INameClaims
     /// organization holds (<see cref="NameClaimRefusal.HeldByOrganization"/>), a name claimed by a different tenant or
     /// order or kind (<see cref="NameClaimRefusal.AlreadyClaimed"/>), a held name (<see cref="NameClaimRefusal.Held"/>,
     /// even for the tenant and order that hold it), and an invalid TenantId
-    /// (<see cref="NameClaimRefusal.InvalidTenantId"/>): malformed, or already used by another holder, past or present,
-    /// including the holder of this name before it was released. A brand is claimed with its organization's TenantId,
-    /// which is allowed.
+    /// (<see cref="NameClaimRefusal.InvalidTenantId"/>): malformed (<see cref="TenantIds.IsValid"/>), or already used
+    /// by another holder, past or present, including the holder of this name before it was released. A brand is
+    /// claimed with its organization's TenantId, which is allowed.
     /// </summary>
     /// <remarks>Repeat: on a row still <see cref="NameClaimState.Claimed"/> by the same tenant, order and kind, gives
     /// <see cref="NameClaimResult.Applied"/> with the current row. A claim on a released row is never a repeat: the
@@ -182,10 +183,10 @@ public interface INameClaims
     /// (<see cref="NameClaimRefusal.NotClaimed"/>, <see cref="NameClaimRefusal.NotHeld"/>,
     /// <see cref="NameClaimRefusal.WrongOrder"/> otherwise), and refused with
     /// <see cref="NameClaimRefusal.UndoUnfinished"/> between <see cref="HoldAsync"/> and <see cref="FinishUndoAsync"/>.
-    /// The new holder gets a new TenantId (<see cref="NameClaimRefusal.InvalidTenantId"/> for a malformed one or one
-    /// used by an earlier holder, the old one included). The row returns to <see cref="NameClaimState.Claimed"/> and
-    /// keeps its <see cref="NameMark.Published"/> mark, so a name that is already public can't later be released. For
-    /// the identity service's onboarding only.
+    /// The new holder gets a new TenantId (<see cref="NameClaimRefusal.InvalidTenantId"/> for a malformed one by
+    /// <see cref="TenantIds.IsValid"/> or one used by an earlier holder, the old one included). The row returns to
+    /// <see cref="NameClaimState.Claimed"/> and keeps its <see cref="NameMark.Published"/> mark, so a name that is
+    /// already public can't later be released. For the identity service's onboarding only.
     /// </summary>
     /// <remarks>Repeat: on a row already claimed by the same new tenant and order, gives
     /// <see cref="NameClaimResult.Applied"/> with the current row.</remarks>
