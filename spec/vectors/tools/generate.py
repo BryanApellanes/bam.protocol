@@ -791,6 +791,33 @@ def account_key_chain():
         ('reset-devices without consent, refused for it before part C', after(2, 'reset-devices', reset_fields + no_consent, device_b), 'AddedKeyDidNotConsent', 2),
         ('reset-devices with consent, refused as not yet supported (bam.protocol#253)', after(2, 'reset-devices', reset_fields, device_b), 'NotYetSupported', 2),
     ]
+
+    def one_wrong(fields, chain_id, which, by=None, over_nonce=None):
+        """The entry's own consent with exactly one signature wrong: made by another key (`by`), or by the right key over
+        the payload for another nonce (`over_nonce`). The payload the entry names, and the other signature, are right."""
+        values = dict(fields)
+        good = dict(consent_fields(values.get('level', level), chain_id, values['device'], values['request'], values['protection']))
+        key = by or ACCOUNT_KEYS[values['device' if which == 'devicesig' else 'request']]
+        payload = join_payload(values.get('level', level), chain_id, values['device'], values['request'], values['protection'], over_nonce or good['nonce'])
+        good[which] = b64url(der(*low_s_sign(key.d, payload)))
+        return [('nonce', good['nonce']), ('devicesig', good['devicesig']), ('requestsig', good['requestsig'])]
+
+    consent_refused += [
+        ('add-device whose device signature is by another key', adding_phone(one_wrong(phone_fields, account, 'devicesig', by=device_x)), 'AddedKeyDidNotConsent', 1),
+        ('add-device whose request signature is by another key', adding_phone(one_wrong(phone_fields, account, 'requestsig', by=request_x)), 'AddedKeyDidNotConsent', 1),
+        ('add-device whose device signature is over another payload', adding_phone(one_wrong(phone_fields, account, 'devicesig', over_nonce=other_nonce)),
+         'AddedKeyDidNotConsent', 1),
+        ('add-device whose request signature is over another payload', adding_phone(one_wrong(phone_fields, account, 'requestsig', over_nonce=other_nonce)),
+         'AddedKeyDidNotConsent', 1),
+        ('genesis whose device signature is by another key', [entry(0, '', 'genesis', genesis_fields + one_wrong(genesis_fields, account, 'devicesig', by=device_x), device_a)['envelope']],
+         'AddedKeyDidNotConsent', 0),
+        ('genesis whose request signature is by another key', [entry(0, '', 'genesis', genesis_fields + one_wrong(genesis_fields, account, 'requestsig', by=request_x), device_a)['envelope']],
+         'AddedKeyDidNotConsent', 0),
+        ('reset-devices whose device signature is by another key', after(2, 'reset-devices', reset_fields + one_wrong(reset_fields, account, 'devicesig', by=device_s), device_b),
+         'AddedKeyDidNotConsent', 2),
+        ('reset-devices whose request signature is by another key', after(2, 'reset-devices', reset_fields + one_wrong(reset_fields, account, 'requestsig', by=request_s), device_b),
+         'AddedKeyDidNotConsent', 2),
+    ]
     refused = [
         ('a Software key signs add-device', after(5, 'add-device', device_fields(device_x, request_x, 'Tablet', 'hardware'), device_s),
          'SoftwareKeyCannotAddDevice', 5),

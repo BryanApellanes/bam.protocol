@@ -19,7 +19,8 @@ public class AddedKeyConsentShould : UnitTestMenuContainer
 
     private static readonly string[] Ops = { "genesis", "add-device", "reset-devices" };
 
-    private static readonly string[] Refusals = { "no consent", "the device key's signature only", "the request key's signature only", "another chain id", "another level", "another device key", "another request key", "another protection", "another nonce" };
+    private static readonly string[] Refusals = { "no consent", "the device key's signature only", "the request key's signature only", "another chain id", "another level", "another device key", "another request key", "another protection", "another nonce",
+        "a device signature by another key", "a request signature by another key", "a device signature over another payload", "a request signature over another payload" };
 
     [UnitTest]
     public void RefuseAnEntryWhoseListedKeysDidNotBothConsent()
@@ -294,6 +295,10 @@ public class AddedKeyConsentShould : UnitTestMenuContainer
             "another request key" => SignedFor(device, device.Key with { RequestSpki = stranger.Key.RequestSpki }, chainId),
             "another protection" => SignedFor(device, device.Key with { Protection = device.Key.Protection == DeviceKeyProtection.Software ? DeviceKeyProtection.Hardware : DeviceKeyProtection.Software }, chainId),
             "another nonce" => valid with { Nonce = AddedKeyConsent.NewNonce() },
+            "a device signature by another key" => valid with { DeviceSignature = SignedOver(stranger.DeviceKey, device.Key, chainId, valid.Nonce) },
+            "a request signature by another key" => valid with { RequestSignature = SignedOver(stranger.RequestKey, device.Key, chainId, valid.Nonce) },
+            "a device signature over another payload" => valid with { DeviceSignature = SignedOver(device.DeviceKey, device.Key, chainId, AddedKeyConsent.NewNonce()) },
+            "a request signature over another payload" => valid with { RequestSignature = SignedOver(device.RequestKey, device.Key, chainId, AddedKeyConsent.NewNonce()) },
             _ => throw new ArgumentOutOfRangeException(nameof(variant), variant, "Not a variant."),
         };
     }
@@ -305,6 +310,11 @@ public class AddedKeyConsentShould : UnitTestMenuContainer
         byte[] payload = AddedKeyConsent.Payload(ProcessModes.Dev, chainId, signedFor, nonce).Value!;
         return new AddedKeyConsent(nonce, AccountChainBuilder.SignLowS(device.DeviceKey, payload), AccountChainBuilder.SignLowS(device.RequestKey, payload));
     }
+
+    /// <summary>One signature by <paramref name="key"/> over the payload for <paramref name="listed"/> in the chain, at dev, with
+    /// <paramref name="nonce"/>: the right payload with another key, or the right key over another nonce's payload.</summary>
+    private static byte[] SignedOver(System.Security.Cryptography.ECDsa key, AccountDeviceKey listed, string chainId, string nonce)
+        => AccountChainBuilder.SignLowS(key, AddedKeyConsent.Payload(ProcessModes.Dev, chainId, listed, nonce).Value!);
 
     /// <summary>The high-S twin of a low-S DER signature: (r, n - s), which verifies just the same.</summary>
     private static byte[] HighS(byte[] der)
