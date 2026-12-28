@@ -87,10 +87,10 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
     private static readonly TimeSpan MatchLimit = TimeSpan.FromSeconds(1);
 
     // bambot's approval endings (McpToolBridge): each is the whole answer, one line, naming the tool in quotes.
-    private static readonly Regex DidntRun = new Regex(@"\A'[^'\r\n]{1,256}' didn't run: (?<how>[^\r\n]+)\z", RegexOptions.CultureInvariant, MatchLimit);
-    private static readonly Regex AlreadyRanSentence = new Regex(@"\AThis approved call to '[^'\r\n]{1,256}' already ran\. Call again to ask for a new approval\.\z", RegexOptions.CultureInvariant, MatchLimit);
-    private static readonly Regex SignInEndedSentence = new Regex(@"\AYour sign-in ended before '[^'\r\n]{1,256}' ran\. Nothing ran; sign in again and call with the same arguments\.\z", RegexOptions.CultureInvariant, MatchLimit);
-    private static readonly Regex StillWaitingSentence = new Regex(@"\A'[^'\r\n]{1,256}' (is still waiting for your approval at [^\r\n]{1,2048}|is waiting for the owner's approval)\. Nothing has run; call again (later )?with the same arguments\.\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex DidntRun = new Regex(@"\A'(?<tool>[^'\r\n]{1,256})' didn't run: (?<how>[^\r\n]+)\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex AlreadyRanSentence = new Regex(@"\AThis approved call to '(?<tool>[^'\r\n]{1,256})' already ran\. Call again to ask for a new approval\.\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex SignInEndedSentence = new Regex(@"\AYour sign-in ended before '(?<tool>[^'\r\n]{1,256})' ran\. Nothing ran; sign in again and call with the same arguments\.\z", RegexOptions.CultureInvariant, MatchLimit);
+    private static readonly Regex StillWaitingSentence = new Regex(@"\A'(?<tool>[^'\r\n]{1,256})' (is still waiting for your approval at [^\r\n]{1,2048}|is waiting for the owner's approval)\. Nothing has run; call again (later )?with the same arguments\.\z", RegexOptions.CultureInvariant, MatchLimit);
     private const string NotWaitingSentence = "That approval isn't waiting any more: it ended (bambot may have restarted), or it isn't for this call. Call again to ask for a new approval.";
 
     /// <summary>Whether the call ended without the tool running and answering.</summary>
@@ -104,8 +104,9 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
     /// </summary>
     /// <param name="result">The answer.</param>
     /// <param name="waitedForApproval">Whether the call waited for an approval (it was sent a link or an "input required" answer).</param>
+    /// <param name="tool">The tool that was called; when given, a sentence naming another tool isn't this call's ending.</param>
     /// <returns>The ending.</returns>
-    public static McpCallEnding EndingOf(McpToolResult result, bool waitedForApproval)
+    public static McpCallEnding EndingOf(McpToolResult result, bool waitedForApproval, string? tool = null)
     {
         ArgumentNullException.ThrowIfNull(result);
         if (!result.IsError)
@@ -124,15 +125,15 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
             Match refused = DidntRun.Match(text);
             if (refused.Success)
             {
-                return How(refused.Groups["how"].Value);
+                return Names(refused, tool) ? How(refused.Groups["how"].Value) : McpCallEnding.Failed;
             }
 
-            if (AlreadyRanSentence.IsMatch(text))
+            if (Names(AlreadyRanSentence.Match(text), tool))
             {
                 return McpCallEnding.AlreadyRan;
             }
 
-            if (SignInEndedSentence.IsMatch(text))
+            if (Names(SignInEndedSentence.Match(text), tool))
             {
                 return McpCallEnding.SignInEnded;
             }
@@ -142,7 +143,7 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
                 return McpCallEnding.NotWaiting;
             }
 
-            if (StillWaitingSentence.IsMatch(text))
+            if (Names(StillWaitingSentence.Match(text), tool))
             {
                 return McpCallEnding.StillWaiting;
             }
@@ -160,8 +161,9 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
     /// link, so the client only learns it waited from this answer.
     /// </summary>
     /// <param name="result">The answer.</param>
+    /// <param name="tool">The tool that was called; the sentence must name it.</param>
     /// <returns>True for an error answer that is exactly one of those sentences.</returns>
-    internal static bool IsWaitingSentence(McpToolResult result)
+    internal static bool IsWaitingSentence(McpToolResult result, string? tool)
     {
         if (!result.IsError || result.Content.Count != 1)
         {
@@ -170,13 +172,16 @@ public sealed record McpToolCallOutcome(McpToolResult Result, McpCallEnding Endi
 
         try
         {
-            return StillWaitingSentence.IsMatch((result.Content[0].Text ?? string.Empty).Trim());
+            return Names(StillWaitingSentence.Match((result.Content[0].Text ?? string.Empty).Trim()), tool);
         }
         catch (RegexMatchTimeoutException)
         {
             return false;
         }
     }
+
+    // A match whose quoted tool is the one called (any tool when none was given).
+    private static bool Names(Match match, string? tool) => match.Success && (tool is null || string.Equals(match.Groups["tool"].Value, tool, StringComparison.Ordinal));
 
     // The reason after "didn't run:"; every one of them means nothing ran.
     private static McpCallEnding How(string how)
@@ -278,7 +283,8 @@ public sealed class McpToolCallRunner
     /// <param name="arguments">Its arguments.</param>
     /// <param name="cancellationToken">
     /// Stops the wait.  A call waiting for an approval then tells the server once: on 2026-07-28 a retry answering
-    /// <c>cancel</c>, on 2025-11-25 <c>notifications/cancelled</c> for the held request.
+    /// <c>cancel</c>.  On 2025-11-25, whenever the runner leaves its own sent <c>tools/call</c> unanswered (stopped,
+    /// timed out or failed, with or without a link), it sends <c>notifications/cancelled</c> for that call's id, once.
     /// </param>
     /// <returns>How the call ended.</returns>
     /// <exception cref="McpClientException">The server refused, sent a link this client won't open, or the wait ran past its bounds.</exception>
@@ -298,11 +304,13 @@ public sealed class McpToolCallRunner
                 McpClientException? slowDown = null;
                 try
                 {
-                    round = await _client.CallToolRoundAsync(name, arguments, retry, (link, token) => AnswerElicitation(state, link), cancellationToken).ConfigureAwait(false);
+                    round = await _client.CallToolRoundAsync(name, arguments, retry, (link, token) => AnswerElicitation(state, link), id => state.PendingId = id, cancellationToken).ConfigureAwait(false);
+                    state.PendingId = null;
                 }
-                catch (McpClientException ex) when (_client.TakesInputRounds && state.Waiting && SlowDown(ex) && !state.LinkRefused && !state.TooManyLinks)
+                catch (McpClientException ex) when (_client.TakesInputRounds && retry is not null && state.Waiting && SlowDown(ex) && !state.LinkRefused && !state.TooManyLinks)
                 {
                     // Only a 2026-07-28 retry carries the state; on 2025-11-25 a second call would be a new call, so the 429 is thrown.
+                    state.PendingId = null;
                     slowDown = ex;
                 }
 
@@ -330,8 +338,8 @@ public sealed class McpToolCallRunner
                     // It waited when a link was shown or an "input required" answer came (Waiting), or, on 2025-11-25,
                     // when a call held without a link (a production call, waiting for the owner) ends with one of the
                     // server's fixed waiting sentences.  Nothing else turns a tool's error into an approval's ending.
-                    bool heldForApproval = state.Waiting || (!_client.TakesInputRounds && McpToolCallOutcome.IsWaitingSentence(result));
-                    return new McpToolCallOutcome(result, McpToolCallOutcome.EndingOf(result, heldForApproval), state.Rounds);
+                    bool heldForApproval = state.Waiting || (!_client.TakesInputRounds && McpToolCallOutcome.IsWaitingSentence(result, name));
+                    return new McpToolCallOutcome(result, McpToolCallOutcome.EndingOf(result, heldForApproval, name), state.Rounds);
                 }
 
                 if (!_client.TakesInputRounds)
@@ -397,13 +405,23 @@ public sealed class McpToolCallRunner
                 retry = new McpToolRetry(state.RequestState, answers);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && (state.Waiting || state.LinkShown))
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && (state.Waiting || state.LinkShown || OlderCallUnanswered(state)))
         {
             _presenter.Cancelling();
             await CancelAsync(name, arguments, state, McpElicitationAction.Cancel).ConfigureAwait(false);
             throw;
         }
+        catch (Exception) when (OlderCallUnanswered(state))
+        {
+            // A 2025-11-25 call left with no answer (a timeout, a 429 on the elicitation's answer, a broken stream): the
+            // server is told, as the spec asks on a timeout, since a dropped connection isn't a cancel there.
+            await CancelAsync(name, arguments, state, McpElicitationAction.Cancel).ConfigureAwait(false);
+            throw;
+        }
     }
+
+    // A 2025-11-25 tools/call this runner sent and is leaving without its answer.
+    private bool OlderCallUnanswered(CallState state) => !_client.TakesInputRounds && state.PendingId is not null && !state.CancelSent;
 
     // A 429 during the wait: back off for Retry-After, capped to the wait that's left, and stop (with the one cancel) when
     // the wait or the back-offs run out.
@@ -470,8 +488,8 @@ public sealed class McpToolCallRunner
 
     // Sent once, under its own time limit, never the cancelled token; a failure is ignored (the approval still ends by its
     // own time).  On 2026-07-28: a retry with the state as received, answering each input request the server last made.  On
-    // 2025-11-25 the held request was already stopped; the server is told with notifications/cancelled, never a second
-    // tools/call.
+    // 2025-11-25 the held request was already left; the server is told with notifications/cancelled for its id, never a
+    // second tools/call.
     private async Task CancelAsync(string name, JsonObject arguments, CallState state, McpElicitationAction action)
     {
         if (state.CancelSent)
@@ -490,9 +508,10 @@ public sealed class McpToolCallRunner
                     Dictionary<string, McpElicitationAction> answers = keys.ToDictionary(key => key, key => action, StringComparer.Ordinal);
                     await _client.CallToolRoundAsync(name, arguments, new McpToolRetry(state.RequestState, answers), (link, token) => McpElicitationAction.Cancel, limit.Token).ConfigureAwait(false);
                 }
-                else if (_client.LastToolCallId is int requestId)
+                else if (state.PendingId is int requestId)
                 {
-                    await _client.NotifyCancelledAsync(requestId, "The person stopped the command.", limit.Token).ConfigureAwait(false);
+                    // This call's own id, as its round reported it: never another call's on the same client.
+                    await _client.NotifyCancelledAsync(requestId, "The client stopped waiting for this call.", limit.Token).ConfigureAwait(false);
                 }
             }
             catch (McpClientException)
@@ -534,6 +553,9 @@ public sealed class McpToolCallRunner
         public DateTimeOffset LastNotice { get; set; }
 
         public string? RequestState { get; set; }
+
+        // The id of this call's tools/call while it is sent and not yet answered.
+        public int? PendingId { get; set; }
 
         public IReadOnlyList<string> Keys { get; set; } = Array.Empty<string>();
 

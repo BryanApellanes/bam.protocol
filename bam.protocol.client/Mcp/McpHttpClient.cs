@@ -53,7 +53,6 @@ public sealed class McpHttpClient : IAsyncDisposable
     private string? _negotiatedVersion;
     private bool _stateless;
     private int _nextId;
-    private int _lastToolCallId;
 
     /// <summary>Makes the client.</summary>
     /// <param name="http">The client to post with, carrying whatever authentication the server needs.</param>
@@ -96,12 +95,6 @@ public sealed class McpHttpClient : IAsyncDisposable
 
     /// <summary>Whether the server answered in 2026-07-28 or later, so a tool call can come back "input required".</summary>
     public bool TakesInputRounds => _negotiatedVersion is { Length: 10 } version && string.CompareOrdinal(version, ProtocolVersion) >= 0;
-
-    /// <summary>
-    /// The JSON-RPC id of the <c>tools/call</c> this client sent most recently, or null before the first.  A caller that
-    /// stops a held call on a 2025-11-25 session names it in <see cref="NotifyCancelledAsync"/>.
-    /// </summary>
-    public int? LastToolCallId => Volatile.Read(ref _lastToolCallId) > 0 ? Volatile.Read(ref _lastToolCallId) : null;
 
     /// <summary>The server's session id, once it has handed one out.</summary>
     public string? SessionId => _sessionId;
@@ -282,7 +275,25 @@ public sealed class McpHttpClient : IAsyncDisposable
     /// <param name="elicitation">Answers an older server's URL elicitation; null declines it.</param>
     /// <param name="cancellationToken">Cancels the round.</param>
     /// <returns>The tool's answer, or the "input required" answer.</returns>
-    public async Task<McpToolRound> CallToolRoundAsync(string name, JsonObject arguments, McpToolRetry? retry, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation, CancellationToken cancellationToken = default)
+    public Task<McpToolRound> CallToolRoundAsync(string name, JsonObject arguments, McpToolRetry? retry, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation, CancellationToken cancellationToken = default)
+    {
+        return CallToolRoundAsync(name, arguments, retry, elicitation, null, cancellationToken);
+    }
+
+    /// <summary>
+    /// One round of a tool call, as <see cref="CallToolRoundAsync(string, JsonObject, McpToolRetry?, Func{McpUrlElicitation, CancellationToken, McpElicitationAction}?, CancellationToken)"/>,
+    /// telling the caller the JSON-RPC id of its <c>tools/call</c> just before it is sent.  A caller that leaves a
+    /// 2025-11-25 call unanswered names that id in <see cref="NotifyCancelledAsync"/>: the id is this round's own, never
+    /// another call's on the same client.
+    /// </summary>
+    /// <param name="name">The tool's name.</param>
+    /// <param name="arguments">The tool's arguments, the same on every round.</param>
+    /// <param name="retry">The retry's state and answers, or null for the first round.</param>
+    /// <param name="elicitation">Answers an older server's URL elicitation; null declines it.</param>
+    /// <param name="sent">Given the request's id just before it is sent; null for none.</param>
+    /// <param name="cancellationToken">Cancels the round.</param>
+    /// <returns>The tool's answer, or the "input required" answer.</returns>
+    public async Task<McpToolRound> CallToolRoundAsync(string name, JsonObject arguments, McpToolRetry? retry, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation, Action<int>? sent, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(arguments);
@@ -307,7 +318,7 @@ public sealed class McpHttpClient : IAsyncDisposable
             }
         }
 
-        JsonElement result = await CallAsync("tools/call", parameters, cancellationToken, ToolCallTimeout, elicitation).ConfigureAwait(false);
+        JsonElement result = await CallAsync("tools/call", parameters, cancellationToken, ToolCallTimeout, elicitation, sent).ConfigureAwait(false);
         if (string.Equals(Text(result, "resultType"), "input_required", StringComparison.Ordinal))
         {
             return new McpToolRound(null, InputRequired(result));
@@ -494,13 +505,10 @@ public sealed class McpHttpClient : IAsyncDisposable
         }
     }
 
-    private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken, TimeSpan? timeout = null, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation = null)
+    private async Task<JsonElement> CallAsync(string method, JsonObject parameters, CancellationToken cancellationToken, TimeSpan? timeout = null, Func<McpUrlElicitation, CancellationToken, McpElicitationAction>? elicitation = null, Action<int>? sent = null)
     {
         int id = Interlocked.Increment(ref _nextId);
-        if (method == "tools/call")
-        {
-            Volatile.Write(ref _lastToolCallId, id);
-        }
+        sent?.Invoke(id);
         if (_stateless)
         {
             // 2026-07-28 has no session: every request says which revision it speaks and what the client can do.
@@ -542,7 +550,7 @@ public sealed class McpHttpClient : IAsyncDisposable
     /// tool call on a 2025-11-25 session uses this: that revision has no request state, so a second <c>tools/call</c>
     /// would be a new call.
     /// </summary>
-    /// <param name="requestId">The JSON-RPC id of the stopped request, such as <see cref="LastToolCallId"/>.</param>
+    /// <param name="requestId">The JSON-RPC id of the stopped request, as the round reported it when it was sent.</param>
     /// <param name="reason">Why, for the server's log.</param>
     /// <param name="cancellationToken">Cancels the notification.</param>
     /// <returns>A task that completes when the server has taken the notification.</returns>

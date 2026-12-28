@@ -344,7 +344,8 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
             {
                 List<EndingRow> rows = new List<EndingRow>();
                 string[] toolErrors = { "Access to the path is denied.", "Permission denied", "access denied", "Service restart failed", "The operation timed out.", "The tool timed out or was cancelled from inside",
-                    "Request cancelled by the user; it was declined upstream.", "'t' didn't run: it was denied. Nothing ran.\nand then some" };
+                    "Request cancelled by the user; it was declined upstream.", "'t' didn't run: it was denied. Nothing ran.\nand then some", "'other' didn't run: it was denied. Nothing ran.",
+                    "This approved call to 'other' already ran. Call again to ask for a new approval." };
                 foreach (string text in toolErrors)
                 {
                     // No approval: the tool answered at once.
@@ -513,6 +514,126 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void CancelItsOwnOlderCallWheneverItLeavesItUnanswered()
+    {
+        When.A<RoundsScenario>("on 2025-11-25 sends notifications/cancelled once, for its own tools/call, whenever it leaves that call unanswered, and nothing for an answered call", (scenario) =>
+            {
+                List<OwnCancelRow> rows = new List<OwnCancelRow>();
+
+                // 1. Stopped after a link was shown (the round-2 control row).
+                StandInApprovalServer linked = new StandInApprovalServer { Latest = false, HoldLegacyForever = true };
+                using (CancellationTokenSource stop = new CancellationTokenSource())
+                {
+                    RecordingPresenter presenter = new RecordingPresenter { OnLink = () => stop.CancelAfter(TimeSpan.FromMilliseconds(300)) };
+                    string thrown = Thrown(() => OlderRunner(linked, presenter).CallAsync("t", new JsonObject(), stop.Token));
+                    rows.Add(new OwnCancelRow("stopped after a link was shown", thrown, linked.ToolCallIds.ToList(), linked.Cancelled.ToList(), new List<int>(), presenter.Cancellings, linked.Runs));
+                }
+
+                // 2. Two calls on one client, the first stopped: the cancel names the first call, not the newest.
+                StandInApprovalServer shared = new StandInApprovalServer { Latest = false, Production = true, HoldLegacyForever = true };
+                McpHttpClient client = new McpHttpClient(new HttpClient(shared), StandInApprovalServer.Endpoint) { PreferLatestProtocol = false, ToolCallTimeout = TimeSpan.FromSeconds(30) };
+                using (CancellationTokenSource first = new CancellationTokenSource())
+                using (CancellationTokenSource second = new CancellationTokenSource())
+                {
+                    RecordingPresenter presenter = new RecordingPresenter();
+                    Task<McpToolCallOutcome> one = OlderRunner(client, presenter).CallAsync("t", new JsonObject { ["n"] = 1 }, first.Token);
+                    WaitFor(() => shared.ToolCallIds.Count == 1);
+                    Task<McpToolCallOutcome> two = OlderRunner(client, new RecordingPresenter()).CallAsync("t", new JsonObject { ["n"] = 2 }, second.Token);
+                    WaitFor(() => shared.ToolCallIds.Count == 2);
+                    first.Cancel();
+                    string thrown = Thrown(() => one);
+                    List<int> afterFirst = shared.Cancelled.ToList();
+                    second.Cancel();
+                    Thrown(() => two);
+                    rows.Add(new OwnCancelRow("two calls on one client, the first stopped", thrown, shared.ToolCallIds.ToList(), afterFirst, shared.Cancelled.ToList(), presenter.Cancellings, shared.Runs));
+                }
+
+                // 3. A production call held with no link, stopped.
+                StandInApprovalServer production = new StandInApprovalServer { Latest = false, Production = true, HoldLegacyForever = true };
+                using (CancellationTokenSource stop = new CancellationTokenSource())
+                {
+                    RecordingPresenter presenter = new RecordingPresenter();
+                    Task<McpToolCallOutcome> held = OlderRunner(production, presenter).CallAsync("t", new JsonObject(), stop.Token);
+                    WaitFor(() => production.ToolCallIds.Count == 1);
+                    stop.Cancel();
+                    string thrown = Thrown(() => held);
+                    rows.Add(new OwnCancelRow("a production call held with no link, stopped", thrown, production.ToolCallIds.ToList(), production.Cancelled.ToList(), new List<int>(), presenter.Cancellings, production.Runs));
+                }
+
+                // 4. A link shown, then the request timed out.
+                StandInApprovalServer slow = new StandInApprovalServer { Latest = false, HoldLegacyForever = true };
+                RecordingPresenter slowPresenter = new RecordingPresenter();
+                McpHttpClient slowClient = new McpHttpClient(new HttpClient(slow), StandInApprovalServer.Endpoint) { PreferLatestProtocol = false, ToolCallTimeout = TimeSpan.FromSeconds(1) };
+                string timedOut = Thrown(() => OlderRunner(slowClient, slowPresenter).CallAsync("t", new JsonObject()));
+                rows.Add(new OwnCancelRow("a link shown, then the request timed out", timedOut, slow.ToolCallIds.ToList(), slow.Cancelled.ToList(), new List<int>(), slowPresenter.Cancellings, slow.Runs));
+
+                // 5. A link shown, then a 429 on the accept.
+                StandInApprovalServer limited = new StandInApprovalServer { Latest = false, TooManyOnElicitationAnswer = true };
+                RecordingPresenter limitedPresenter = new RecordingPresenter();
+                string refused = Thrown(() => OlderRunner(limited, limitedPresenter).CallAsync("t", new JsonObject()));
+                rows.Add(new OwnCancelRow("a link shown, then a 429 on the accept", refused, limited.ToolCallIds.ToList(), limited.Cancelled.ToList(), new List<int>(), limitedPresenter.Cancellings, limited.Runs));
+
+                // An answered call: nothing is sent.
+                StandInApprovalServer answered = new StandInApprovalServer { Latest = false };
+                RecordingPresenter answeredPresenter = new RecordingPresenter();
+                string ran = Thrown(() => OlderRunner(answered, answeredPresenter).CallAsync("t", new JsonObject()));
+                return new OwnCancelOutcome(rows, ran, answered.Cancelled.Count, answered.Runs);
+            })
+            .TheTest
+            .ShouldPass<OwnCancelOutcome>((because, outcome) =>
+            {
+                foreach (OwnCancelRow row in outcome.Rows)
+                {
+                    because.ItsTrue($"{row.Case}: the call ends without an answer ({row.Thrown})", row.Thrown != "nothing");
+                    because.ItsTrue($"{row.Case}: one notifications/cancelled, for its own call ({string.Join(",", row.Cancelled)} for {string.Join(",", row.ToolCallIds)})",
+                        row.Cancelled.Count == 1 && row.Cancelled[0] == row.ToolCallIds[0]);
+                    because.ItsTrue($"{row.Case}: never a second tools/call for the call ({row.ToolCallIds.Count})", row.ToolCallIds.Count == (row.Case.StartsWith("two calls", StringComparison.Ordinal) ? 2 : 1));
+                    because.ItsTrue($"{row.Case}: nothing ran ({row.Runs})", row.Runs == 0);
+                }
+
+                OwnCancelRow shared = outcome.Rows.Single(row => row.Case.StartsWith("two calls", StringComparison.Ordinal));
+                because.ItsTrue($"stopping the second call later names the second call ({string.Join(",", shared.CancelledAtEnd)})", shared.CancelledAtEnd.SequenceEqual(shared.ToolCallIds));
+                because.ItsTrue("a stop tells the person once, link or not",
+                    outcome.Rows.Where(row => row.Case.Contains("stopped", StringComparison.Ordinal)).All(row => row.Cancellings == 1));
+                because.ItsTrue($"an answered call sends nothing ({outcome.AnsweredCancels}) and runs ({outcome.Answered}, {outcome.AnsweredRuns})", outcome.AnsweredCancels == 0 && outcome.AnsweredRuns == 1 && outcome.Answered == "nothing");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private static McpToolCallRunner OlderRunner(StandInApprovalServer server, RecordingPresenter presenter)
+    {
+        return OlderRunner(new McpHttpClient(new HttpClient(server), StandInApprovalServer.Endpoint) { PreferLatestProtocol = false, ToolCallTimeout = TimeSpan.FromSeconds(30) }, presenter);
+    }
+
+    private static McpToolCallRunner OlderRunner(McpHttpClient client, RecordingPresenter presenter)
+    {
+        return new McpToolCallRunner(client, presenter, TimeProvider.System) { Delay = (delay, token) => Task.CompletedTask, MaxWait = TimeSpan.FromSeconds(30) };
+    }
+
+    private static string Thrown(Func<Task<McpToolCallOutcome>> call)
+    {
+        try
+        {
+            call().GetAwaiter().GetResult();
+            return "nothing";
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name + ": " + ex.Message;
+        }
+    }
+
+    private static void WaitFor(Func<bool> condition)
+    {
+        DateTime until = DateTime.UtcNow.AddSeconds(15);
+        while (!condition() && DateTime.UtcNow < until)
+        {
+            Thread.Sleep(20);
+        }
+    }
+
     private static McpToolCallRunner Runner(StandInApprovalServer server, RecordingPresenter presenter)
     {
         McpHttpClient client = new McpHttpClient(new HttpClient(server), StandInApprovalServer.Endpoint) ;
@@ -615,6 +736,10 @@ public class McpApprovalRoundsShould : UnitTestMenuContainer
     private sealed record OlderOutcome(List<OlderRow> Rows);
 
     private sealed record BackOffOutcome(string Ending, List<TimeSpan> BackOffs, int TwoSecondDelays, bool StateKept, int Runs, string FirstError, int FirstBackOffs);
+
+    private sealed record OwnCancelRow(string Case, string Thrown, List<int> ToolCallIds, List<int> Cancelled, List<int> CancelledAtEnd, int Cancellings, int Runs);
+
+    private sealed record OwnCancelOutcome(List<OwnCancelRow> Rows, string Answered, int AnsweredCancels, int AnsweredRuns);
 
     private sealed record ToolErrorsOutcome(List<EndingRow> Rows, string Unwaited, string OlderOwner, int OlderOwnerCalls, string OlderOwnerError, string OlderRefusal);
 
