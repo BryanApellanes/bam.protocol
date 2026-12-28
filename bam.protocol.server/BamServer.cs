@@ -442,7 +442,7 @@ namespace Bam.Protocol.Server
                 string correlationId = NewCorrelationId();
                 try
                 {
-                    Logger?.AddEntry("Error processing http request (CorrelationId={0}, RequestId={1}): {2}", ex, correlationId, requestId ?? "none", ex.Message);
+                    Logger?.AddEntry("Error processing http request (CorrelationId={0}, RequestId={1}): {2}", ex, correlationId, requestId ?? "none", LogText.Escape(ex.Message));
                 }
                 catch
                 {
@@ -532,7 +532,7 @@ namespace Bam.Protocol.Server
                     }
                     catch (Exception ex)
                     {
-                        Logger.AddEntry("Error parsing tcp request (CorrelationId={0}): {1}", ex, requestId, ex.Message);
+                        Logger.AddEntry("Error parsing tcp request (CorrelationId={0}): {1}", ex, requestId, LogText.Escape(ex.Message));
                     }
                 });
             }
@@ -559,7 +559,7 @@ namespace Bam.Protocol.Server
             catch (Exception ex)
             {
                 FireEvent(RequestExceptionThrown, new ErrorEventArgs(ex));
-                Logger.AddEntry("Error processing tcp request (CorrelationId={0}): {1}", ex, requestId, ex.Message);
+                Logger.AddEntry("Error processing tcp request (CorrelationId={0}): {1}", ex, requestId, LogText.Escape(ex.Message));
             }
             finally
             {

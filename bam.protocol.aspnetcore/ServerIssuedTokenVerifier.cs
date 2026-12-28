@@ -55,7 +55,7 @@ public sealed class ServerIssuedTokenVerifier : IActorTokenVerifier
 
         if (!string.Equals(token.Issuer, _options.Issuer, StringComparison.Ordinal))
         {
-            return ActorTokenVerification.Failed($"Token issuer '{token.Issuer}' is not this host's issuer.");
+            return ActorTokenVerification.Failed($"Token issuer '{LogText.Escape(token.Issuer)}' is not this host's issuer.");
         }
 
         string? timing = TokenTiming.Check(token, _options.ClockSkewAllowance);
@@ -72,7 +72,7 @@ public sealed class ServerIssuedTokenVerifier : IActorTokenVerifier
         byte[]? serverPem = _keys.GetNamedKey(_options.ServerKeyName);
         if (serverPem is null || serverPem.Length == 0)
         {
-            return ActorTokenVerification.Failed($"No server signing key is stored under '{_options.ServerKeyName}'.");
+            return ActorTokenVerification.Failed($"No server signing key is stored under '{LogText.Escape(_options.ServerKeyName)}'.");
         }
 
         bool signatureValid;
@@ -94,7 +94,7 @@ public sealed class ServerIssuedTokenVerifier : IActorTokenVerifier
         PublicKeySetData? keySet = _keySets.ResolveByHandle(token.ActorHandle);
         if (keySet is null)
         {
-            return ActorTokenVerification.Failed($"No active key set is registered for handle '{token.ActorHandle}'.");
+            return ActorTokenVerification.Failed($"No active key set is registered for handle '{LogText.Escape(token.ActorHandle)}'.");
         }
 
         string? activeFingerprint = PublicKeyFingerprint.Of(keySet.PublicEccKey);

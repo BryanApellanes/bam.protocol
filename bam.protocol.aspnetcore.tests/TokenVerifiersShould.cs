@@ -68,6 +68,27 @@ public class SignedActorTokenVerifierShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void EscapeALineBreakInTheHandleItReports()
+    {
+        EccKeyPair pair = TestKeys.NewEcc();
+        FakeKeySetResolver resolver = new FakeKeySetResolver().Add(TestKeys.KeySet("alice", pair));
+
+        When.A<SignedActorTokenVerifier>("reports an unknown handle that carries a line break (bam.protocol#383)",
+            () => new SignedActorTokenVerifier(resolver, Options),
+            (verifier) => verifier.Verify(TestKeys.ClientToken(pair, "nobody\r\n[ERROR] forged entry")))
+            .TheTest
+            .ShouldPass<ActorTokenVerification>((because, verification) =>
+            {
+                string message = verification.Messages[0];
+                because.ItsTrue("the token is rejected", !verification.Success);
+                because.ItsTrue($"the message is one line ({message})", TokenMessages.IsOneLine(message));
+                because.ItsTrue($"and shows the escape ({message})", message.Contains("handle 'nobody\\r\\n[ERROR] forged entry'", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private sealed record RejectionOutcome(
         ActorTokenVerification Malformed,
         ActorTokenVerification OverLifetime,
@@ -165,6 +186,42 @@ public class ServerIssuedTokenVerifierShould : UnitTestMenuContainer
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void EscapeALineBreakInTheIssuerOrHandleItReports()
+    {
+        EccKeyPair clientPair = TestKeys.NewEcc();
+        EccKeyPair serverPair = TestKeys.NewEcc();
+        FakeKeySetResolver resolver = new FakeKeySetResolver().Add(TestKeys.KeySet("alice", clientPair));
+        InMemoryNamedKeyStorage storage = StorageWithServerKey(serverPair);
+        string fingerprint = Bam.Protocol.Profile.PublicKeyFingerprint.Of(clientPair.PublicPem)!;
+
+        When.A<ServerIssuedTokenVerifier>("reports an issuer and a handle that carry line breaks (bam.protocol#383)",
+            () => new ServerIssuedTokenVerifier(resolver, storage, Options),
+            (verifier) =>
+            {
+                BamJwtToken badIssuer = new BamJwtToken("sid", "alice", "elsewhere\n[ERROR] forged entry", TimeSpan.FromMinutes(5)) { KeyFingerprint = fingerprint };
+                BamJwtToken badHandle = new BamJwtToken("sid", "nobody\r\n[ERROR] forged entry", Options.Issuer, TimeSpan.FromMinutes(5)) { KeyFingerprint = fingerprint };
+                return new EscapedClaimOutcome(
+                    verifier.Verify(badIssuer.Encode(serverPair.PrivateKey.Value)),
+                    verifier.Verify(badHandle.Encode(serverPair.PrivateKey.Value)));
+            })
+            .TheTest
+            .ShouldPass<EscapedClaimOutcome>((because, outcome) =>
+            {
+                string issuerMessage = outcome.Issuer.Messages[0];
+                string handleMessage = outcome.Handle.Messages[0];
+                because.ItsTrue("both tokens are rejected", !outcome.Issuer.Success && !outcome.Handle.Success);
+                because.ItsTrue($"the issuer message is one line ({issuerMessage})", TokenMessages.IsOneLine(issuerMessage));
+                because.ItsTrue($"and shows the escape ({issuerMessage})", issuerMessage.Contains("issuer 'elsewhere\\n[ERROR] forged entry'", StringComparison.Ordinal));
+                because.ItsTrue($"the handle message is one line ({handleMessage})", TokenMessages.IsOneLine(handleMessage));
+                because.ItsTrue($"and shows the escape ({handleMessage})", handleMessage.Contains("handle 'nobody\\r\\n[ERROR] forged entry'", StringComparison.Ordinal));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    private sealed record EscapedClaimOutcome(ActorTokenVerification Issuer, ActorTokenVerification Handle);
+
     private sealed record HybridRejectionOutcome(
         ActorTokenVerification Rotated,
         ActorTokenVerification Revoked,
@@ -237,4 +294,12 @@ public class ServerActorTokenIssuerShould : UnitTestMenuContainer
     }
 
     private sealed record IssueOutcome(bool VerifiesWithServerKey, bool KfpMatches, string Subject, TimeSpan Lifetime);
+}
+
+internal static class TokenMessages
+{
+    internal static bool IsOneLine(string message)
+    {
+        return message.IndexOfAny(['\r', '\n', '\u0085', '\u2028', '\u2029']) < 0;
+    }
 }
