@@ -4,7 +4,6 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Bam.Data.Repositories;
-using MongoDB.Bson.Serialization.IdGenerators;
 using Newtonsoft.Json;
 
 namespace Bam.Protocol.Data.Common
