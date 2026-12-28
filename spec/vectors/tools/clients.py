@@ -464,6 +464,9 @@ def write_all():
                        'and next; a statement signed after next became current verifies.', 'accepted', signer=HOST_NEXT,
                        pin_set=[HOST.fingerprint(), HOST_NEXT.fingerprint()]),
     ]
+    # The README names this case as the one with a high S (signatures are not normalized); keep it so.
+    high_s = [case for case in accepted if case['name'] == 'a list named all'][0]
+    assert parse_der(b64url_decode(high_s['header'].split('.')[1]))[1] > g.N // 2, 'a list named all lost its high S'
     refused = [
         statement_case('a tampered description', 'The body served is not the body signed: one operation\'s access '
                        'was changed after signing. Check 4.', 'refused', 'body-hash', body=tampered_body,
@@ -582,7 +585,27 @@ def write_all():
          'A client with one last list for everything reports the wrong change at each step.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),
           step(NOW + 10, NOW + 10, js_body, 'illustrative js source', 'accepted', language='js', list_name='Read'),
-          step(NOW + 20, NOW + 20, older_body, 'previous', 'accepted', list_name='Read')]),
+          step(NOW + 20, NOW + 20, older_body, 'previous', 'accepted', list_name='Read'),
+          step(NOW + 30, NOW + 30, older_body, 'previous', 'accepted', service='OtherService'),
+          step(NOW + 40, NOW + 40, older_body, 'previous', 'accepted', list_name='Read',
+               audience='https://other.example.test')]),
+        ('a statement has no maximum age', 'Both are hours old by the client\'s clock (NOW) and both are accepted: '
+         'check 5 limits only the future. The remembered time is NOW - 86400, the statement\'s, not the clock\'s, so '
+         'the second, signed later, is not older.',
+         [step(NOW - 86400, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 43200, NOW, older_body, 'previous', 'accepted')]),
+        ('the remembered time is signed at, even ahead of the clock', 'served at NOW + 200 (within five minutes) is '
+         'accepted and remembered as NOW + 200, not as the clock\'s NOW, so previous at NOW + 100 is older.',
+         [step(NOW + 200, NOW, current_body, 'served', 'accepted'),
+          step(NOW + 100, NOW, older_body, 'previous', 'refused', 'older')]),
+        ('a replay one second older is refused', 'Check 6 has no tolerance.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW - 1, NOW, older_body, 'previous', 'refused', 'older')]),
+        ('a refused statement does not change the last list', 'The Read statement is refused (signature), so the '
+         'last list stays Execute and the next Execute statement reports no change.',
+         [step(NOW, NOW, current_body, 'served', 'accepted'),
+          step(NOW + 5, NOW + 5, older_body, 'previous', 'refused', 'signature', list_name='Read', signer=STRANGER),
+          step(NOW + 10, NOW + 10, current_body, 'served', 'accepted')]),
         ('times are remembered per language', 'json and js are kept apart: an older js statement is judged against '
          'js only.',
          [step(NOW, NOW, current_body, 'served', 'accepted'),

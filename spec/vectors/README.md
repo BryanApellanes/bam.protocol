@@ -76,7 +76,7 @@ What each part pins, by design section:
 | `client-statement.json` `accepted`, first case | Signing: the eight lines, the header, ECDSA P-256 with SHA-256 in DER, the body and description hashes |
 | `accepted` source file, `all`, expected list, five minutes ahead, round trip, `next` | Signing: `language`, `list` and check 3, check 5, check 4 over `servedSpaced`, Keys and pins (a planned key change) |
 | `refused` | Signing, What a client checks: each of checks 1 to 5 failing alone; a tampered description (check 4); a wrong statement version; bad signatures (check 1); a missing statement (bam.js#35 and bam.py#7); malformed headers and statements, padding included |
-| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered; an older statement with the same body; an older one with another body; the newest time kept; the same body again raising the time; an equal time, and the later body kept; a return to an older body; a source file (`js`) judged by body hash; a refused replay sent twice; a change of list, compared within one audience, service and language, and a return to an earlier list (bam.protocol#237); times kept per list, language, service and audience; statements refused for their signature or body hash not remembered |
+| `sequences` | Signing, check 6 and "What rule 6 covers": a time too far ahead not remembered; an older statement with the same body; an older one with another body; the newest time kept; the same body again raising the time; no maximum age; signed at remembered even ahead of the clock; a replay one second older; an equal time, and the later body kept; a return to an older body; a source file (`js`) judged by body hash; a refused replay sent twice; a change of list, compared within one audience, service and language and not changed by a refusal, and a return to an earlier list (bam.protocol#237); times kept per list, language, service and audience; statements refused for their signature or body hash not remembered |
 
 **Pinned by these vectors; design silent.** Each of these is a choice the design doesn't make. The
 C# stories either keep it or change these files:
@@ -130,7 +130,7 @@ C# stories either keep it or change these files:
 - **Statement encodings**: base64url without padding (as everywhere on this wire); the header splits
   at its one `.`, and a padded header is refused; the signature is verified over the decoded
   statement bytes before they are parsed. Signatures are not normalized: a high S is accepted (the
-  first accepted case has one), unlike the account key chain, which requires a low S.
+  case "a list named all" has one, and the generator asserts it stays so), unlike the account key chain, which requires a low S.
 - **Statement parsing**: exactly eight lines, no `\r`, no trailing newline; `signed at` has no
   leading zero; any other first line is refused as a wrong version.
 - **Where the verifying key comes from.** A client gets the public key for a pinned fingerprint
@@ -142,7 +142,9 @@ C# stories either keep it or change these files:
   `client-statement.json` gives `spkiBase64url` (the `publicKey` form) with its `fingerprint`, and
   `keys.json` pins the fingerprint rule across encodings.
 - **Limits**: "no more than five minutes ahead" is inclusive (`now + 300` is accepted); check 6's
-  "not older than" accepts an equal time, even for another body.
+  "not older than" accepts an equal time, even for another body. **A statement has no maximum
+  age**: check 5 limits only how far ahead it is (the design: "This version doesn't do that"), so a
+  statement signed a day ago is accepted. Check 6 has no tolerance: one second older is older.
 - **The remembered time is the newest accepted**, kept per audience, service, language and list.
   Accepting an older statement with the same body doesn't lower it, and a refused statement, for
   any reason, is never remembered. This settles the design's "unless the body hash is the one it
