@@ -199,7 +199,8 @@ public interface IProfileRepository
     /// Deletes a person and their group memberships, memberships first. Groups, which other people share, stay. Their
     /// agents are separate; see <see cref="DeleteAgentsOfPerson"/>. The person's account id is retired, kept with only a
     /// date, so it is never assigned again (bam.protocol#355). Each of the handle's person rows is read strictly first, so
-    /// when a stored id can't be read, or retiring it fails, it throws before deleting anything that holds the id.
+    /// when a stored id can't be read, a listed row can't be found by a strict read, or retiring an id fails, it throws
+    /// before deleting anything that holds the id.
     /// </summary>
     /// <param name="handle">The person's handle.</param>
     /// <returns>How many person rows were deleted.</returns>

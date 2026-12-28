@@ -494,11 +494,20 @@ public class EncryptedProfileRepository : IProfileRepository
             // Read each of the handle's rows strictly before deleting anything, so an id that can't be read throws here
             // rather than being deleted unretired. Only this handle's rows are read strictly, so a damaged row elsewhere
             // doesn't stop a delete.
-            List<PersonData> people = Repository.Query<PersonData>(p => p.Handle == handle)
-                .Select(person => Repository.RetrieveStrict<PersonData>(person.Uuid))
-                .Where(person => person != null && person.Handle == handle)
-                .Select(person => person!)
-                .ToList();
+            List<PersonData> people = new List<PersonData>();
+            foreach (PersonData listed in Repository.Query<PersonData>(p => p.Handle == handle))
+            {
+                // A row the scan lists but the strict read can't find (its uuid index entry is missing, as a crash
+                // between the two index writes leaves it) refuses the delete, rather than being skipped while its row
+                // and id stay behind a result of 0.
+                PersonData? person = Repository.RetrieveStrict<PersonData>(listed.Uuid);
+                if (person == null || person.Handle != handle)
+                {
+                    throw new UnreadableObjectDataException(new ObjectDataKey<PersonData>(), null,
+                        $"a person row listed for the handle (uuid {listed.Uuid}) isn't found by a strict read of its uuid; nothing was deleted.");
+                }
+                people.Add(person);
+            }
 
             // Memberships next, while the person row still marks whose they are.
             DeleteAll(MembershipsOf(handle));

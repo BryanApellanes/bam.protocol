@@ -643,6 +643,49 @@ public class AccountIdShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RefuseToDeleteAPersonWhoseRowCannotBeFoundByItsUuid()
+    {
+        ObjectDataStoreParts? storeParts = null;
+        ObjectDataRepository store = PublicKeySetRegistrarShould.CreateObjectDataRepository(nameof(RefuseToDeleteAPersonWhoseRowCannotBeFoundByItsUuid), parts =>
+        {
+            storeParts = parts;
+            return parts.Build();
+        });
+        EncryptedProfileRepository profiles = new EncryptedProfileRepository(store);
+
+        When.A<EncryptedProfileRepository>("saves alice in a group, removes her uuid index entry, then deletes her",
+            () => profiles,
+            (repository) =>
+            {
+                PersonData alice = repository.SavePerson(new PersonData { Handle = "alice", Name = "Alice", FirstName = "Alice", LastName = "Indexed" });
+                repository.AddPersonToGroup("alice", "readers");
+
+                // The uuid index entry, which the store writes after the id index entry, so a crash between the two leaves it out.
+                List<string> uuidIndexPath = new List<string> { storeParts!.StorageManager.GetRootStorageHolder().FullName!, "index-uuid" };
+                uuidIndexPath.AddRange(typeof(PersonData).FullName!.Split('.'));
+                uuidIndexPath.Add(alice.Uuid);
+                string entry = Path.Combine(uuidIndexPath.ToArray());
+                bool entryExisted = File.Exists(entry);
+                File.Delete(entry);
+
+                string? refusal = Refusal(() => repository.DeletePerson("alice"));
+                return new MissingUuidDeleteOutcome(entryExisted, alice.AccountId, refusal, repository.FindPersonByHandle("alice")?.AccountId,
+                    store.RetrieveAll<GroupMembershipData>().Count(m => m.PersonHandle == "alice"), store.RetrieveAll<RetiredAccountIdData>().Count());
+            })
+        .TheTest
+        .ShouldPass<MissingUuidDeleteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("alice's uuid index entry existed and was removed", outcome.EntryExisted);
+            because.ItsTrue($"the delete was refused ({outcome.Refusal})", outcome.Refusal == nameof(UnreadableObjectDataException));
+            because.ItsTrue($"alice is still there with her id ({outcome.KeptId})", outcome.KeptId == outcome.Id && AccountIds.IsAccountId(outcome.Id));
+            because.ItsTrue($"her membership is still there ({outcome.Memberships})", outcome.Memberships == 1);
+            because.ItsTrue($"nothing was retired ({outcome.Retired})", outcome.Retired == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     // The file holding a person's stored AccountId value, found the way the store finds it: the property's latest
     // revision pointer names the value's hash, and the raw storage slot for that hash holds it.
     private static string AccountIdValuePath(ObjectDataStoreParts parts, PersonData person)
@@ -736,7 +779,9 @@ public class AccountIdShould : UnitTestMenuContainer
     // A person row written straight to the store, as a row from before saves overwrote would be.
     private static PersonData PlantedPerson(string handle, string lastName, string uuid, DateTime created, string? accountId)
     {
-        return new PersonData { Handle = handle, Name = handle, FirstName = handle, LastName = lastName, Uuid = uuid, Created = created, AccountId = accountId };
+        // Cuid is set too, because the object key the test indexer sorts by is a hash of Handle, Uuid and Cuid: a random
+        // Cuid would make the listing order differ from run to run.
+        return new PersonData { Handle = handle, Name = handle, FirstName = handle, LastName = lastName, Uuid = uuid, Cuid = uuid, Created = created, AccountId = accountId };
     }
 
     private static bool AgentRefused(ProfileManager manager, string handle)
@@ -792,6 +837,8 @@ public class AccountIdShould : UnitTestMenuContainer
     private sealed record TakeoverOutcome(string? OriginalId, bool TakenCheckMissed, string? Refusal, int Rows, string? FirstName, string? StoredId, int Profiles);
 
     private sealed record UnreadableCreateOutcome(string? OriginalId, string? LockedRefusal, string? ReadableRefusal, int Rows, string? FirstName, string? StoredId);
+
+    private sealed record MissingUuidDeleteOutcome(bool EntryExisted, string? Id, string? Refusal, string? KeptId, int Memberships, int Retired);
 
     private sealed record UnreadableDeleteOutcome(string? Id, string? Refusal, string? KeptId, int KeptMemberships, bool RetiredWhileUnreadable, int Deleted, bool GoneAfter, bool RetiredAfter);
 
