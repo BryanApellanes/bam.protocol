@@ -44,7 +44,8 @@ public class McpClientSignInShould : UnitTestMenuContainer
                         string.Join(",", tools.Select(tool => tool.Name)),
                         result.IsError, result.Content.Single().Text,
                         signedCalls.All(call => call.Scheme == "DPoP" && call.HasProof),
-                        signedCalls.Skip(1).All(call => call.SessionId == "session-1"),
+                        // server/discover (refused by this 2025-11-25 stand-in) and initialize carry no session; every later call does.
+                        signedCalls.Take(2).All(call => call.SessionId is null) && signedCalls.Skip(2).All(call => call.SessionId == "session-1"),
                         mcp.Server?.Name);
                 }
             })
@@ -126,7 +127,7 @@ public class McpClientSignInShould : UnitTestMenuContainer
             .ShouldPass<NonceOutcome>((because, outcome) =>
             {
                 because.ItsTrue($"two token requests: asked, then with the nonce ({outcome.TokenRequests})", outcome.TokenRequests == 2);
-                because.ItsTrue($"initialize asked once and every later call reused the nonce ({outcome.ResourceCalls} calls for 3 messages)", outcome.ResourceCalls == 4);
+                because.ItsTrue($"the first request (server/discover) asked once, and every later call reused the nonce ({outcome.ResourceCalls} calls for 4 messages: discover, initialize, initialized, tools/list)", outcome.ResourceCalls == 5);
                 because.ItsTrue("and the tools were listed", outcome.Tools == 2);
             })
             .SoBeHappy()
